@@ -1,0 +1,10 @@
+`verilator_config
+// What the page shows from inside the chip: when a voice judges a letter, which one it hears
+// and how many ticks are wrong. Reading these signals changes nothing in the chip.
+public_flat_rd -module "voice" -var "judge"
+public_flat_rd -module "voice" -var "heard"
+public_flat_rd -module "voice" -var "gap"
+public_flat_rd -module "voice" -var "legal"
+public_flat_rd -module "voice" -var "locks"
+public_flat_rd -module "voice" -var "b1"
+public_flat_rd -module "voice" -var "d1"
