@@ -21,6 +21,8 @@ The clock is 60 MHz. The host is the RP2350 of the demo board, over SPI mode 0 a
 3. Set the run bit of the thread in control word 0.
 4. Exchange words with the program through the mailboxes in space 2.
 
+To see what the chip does before you have one, open `docs/play.html` of the repository in a browser. It runs the Verilog of this chip.
+
 A first check without any wires: read control word 12. The answer is `4c50` hex.
 
 A second check with one wire: join P8 out (`uo[2]`) to P8 in (`ui[3]`), load the UART sender in thread 0 and the UART receiver in thread 1, and send bytes to the mailbox of thread 0. They come back in the mailbox of thread 1.

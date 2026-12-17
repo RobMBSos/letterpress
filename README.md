@@ -10,6 +10,10 @@ One comparison replaces the sampler of a UART, the decoder of Manchester code, t
 
 Made for the [Jane Street protocol emulator competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on IHP SG13CMOS5L through Tiny Tapeout, 8x4 tiles, 60 MHz.
 
+## Try it
+
+Open [docs/play.html](docs/play.html) in a browser. It needs no network. The page holds the chip itself, its Verilog compiled for the browser. Draw three letters, spoil the wire between the chip and itself, and watch what it hears and how close it was.
+
 ## A receiver in nine lines
 
 This is the UART receiver. The alphabet has two letters: 0 is a low wire, 1 is a high wire.
@@ -58,7 +62,7 @@ The programmer's manual is [docs/ISA.md](docs/ISA.md).
 | UART | send, receive | 16, 19 |
 | SPI, modes 0 to 3 | controller, target | 26, 26 or 27 |
 | I2C, 400 kHz, clock stretching | controller, target | 37, 48 |
-| USB low speed | host, device | 56, 53 |
+| USB low speed | host, device | 65, 75 |
 | 10BASE-T | send, receive | 35, 55 |
 
 Each count includes the 10 words that load the alphabet, which the programs on one chip share. These programs are in [tools/programs.py](tools/programs.py).
@@ -71,7 +75,7 @@ The chip was laid out with the five protocols above in mind. Then we froze it an
 
 | Protocol | What it does | Words of program |
 |---|---|---|
-| CAN 2.0, 500 kb/s and 1 Mb/s | Sends and receives, acknowledges, gives way in arbitration, reports errors. Uses two threads | 250 |
+| CAN 2.0, 500 kb/s and 1 Mb/s | Sends and receives, acknowledges, gives way in arbitration, reports errors. Uses two threads | 257 |
 | SWD, the debug port of Arm | Reads and writes registers, with parity, WAIT and the turnaround | 95 |
 | JTAG | Reads the identities of a chain, loads instructions, exchanges registers | 73 |
 | PS/2 | Host for a keyboard: commands, answers and keys | 54 |
@@ -86,6 +90,8 @@ The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the
 
 - **A second chip, written from the manual only.** The golden model in `model/` was written without seeing the RTL. Random programs, random alphabets and shaken wires run on both, and every result is compared.
 - **Devices written from the standards only.** `test/standards.py` knows nine of the protocols and imports nothing of ours. It found an error that the chip and the model shared.
+- **Proofs.** No program in one thread can change what another thread does, or when. The matcher always reports the nearest letter. An abort lets go of the wires on the next clock. These hold for every program and every alphabet, not only for the ones we tried.
+- **Damaged signals.** Bursts, spikes, silences and cuts on 10BASE-T, USB and CAN. Nothing wrong is ever reported as good, and the next clean frame comes in.
 - **Everything goes through the pins**, so the same tests run on the gates of the finished layout.
 
 ## Run it
@@ -96,6 +102,8 @@ Docker is the only thing to install.
 tools/test.sh                  # every test, in Verilator
 tools/test.sh four_protocols   # one test
 python3 -m unittest discover -s model
+fv/run.sh                      # the proofs
+web/build.sh                   # docs/play.html from the Verilog
 tools/harden.sh mine           # the layout, with the official tool version
 tools/precheck.sh mine         # the official precheck
 ```
