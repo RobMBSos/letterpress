@@ -1,0 +1,35 @@
+## How it works
+
+Letterpress is a protocol emulator that stores waveforms, not protocols.
+
+A **letter** is a drawing of two wires over 1 to 16 ticks. Every protocol becomes a small alphabet of letters plus a 16 state spelling table. UART has two letters. 10BASE-T has a falling and a rising edge in the middle of a bit. USB has K, J and SE0. Both the letters and the table are loaded after fabrication.
+
+![The letters of five protocols](alphabets.svg)
+
+The chip has four **voices**. A voice can say letters on its wires with exact timing. It can also hear them: on every tick it compares the last 16 ticks of both wires with all eight letters at once, and reports the nearest letter and the number of wrong ticks. Clock recovery is the same comparison made one tick early and one tick late, so it works for any alphabet.
+
+Four **threads**, one for each voice, run small programs that handle bytes, addresses and answers. They share a 512 word program memory and a 1024 word data memory. CRC, bit stuffing, NRZI, Manchester coding, open drain wires and clock stretching need no code in the thread.
+
+The full description of the instructions and of the 59 configuration words is in [ISA.md](ISA.md).
+
+## How to test
+
+The clock is 60 MHz. The host is the RP2350 of the demo board, over SPI mode 0 at up to 10 MHz, 16 bit words, most significant bit first.
+
+1. Hold `ui[2]` (select) low and write the program to space 0 and the alphabet to space 1. `tools/asm.py` assembles the program, `tools/alphabet.py` turns the drawings into words.
+2. Write the start address of the thread to control word 4, 5, 6 or 7.
+3. Set the run bit of the thread in control word 0.
+4. Exchange words with the program through the mailboxes in space 2.
+
+A first check without any wires: read control word 12. The answer is `4c50` hex.
+
+A second check with one wire: join P8 out (`uo[2]`) to P8 in (`ui[3]`), load the UART sender in thread 0 and the UART receiver in thread 1, and send bytes to the mailbox of thread 0. They come back in the mailbox of thread 1.
+
+`tools/programs.py` holds working programs for UART, SPI controller and target in the four modes, I2C controller and target, a USB low speed host and device, and 10BASE-T in both directions. `test/` runs all of them.
+
+## External hardware
+
+- UART and SPI: none, 3.3 V levels.
+- I2C: pull-up resistors on both wires.
+- USB low speed: series resistors, and the 1.5 kilohm pull-up on D- when the chip is the device.
+- 10BASE-T: a line driver, a line receiver and the transformer. The chip gives and takes logic levels.

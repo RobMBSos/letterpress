@@ -1,0 +1,92 @@
+# Letterpress
+
+**A protocol chip that you teach an alphabet.** One design, written once, speaks UART, SPI, I2C, USB low speed and 10BASE-T Ethernet, four at a time, and can learn others after it is made.
+
+![The letters of five protocols](docs/alphabets.svg)
+
+Most protocol engines count time: wait so many clocks, look at the wire, decide. Letterpress compares shapes. You draw the letters of a protocol, two wires over up to 16 ticks, and load them. The chip can say them, and it can recognise them in what arrives.
+
+One comparison replaces the sampler of a UART, the decoder of Manchester code, the clock recovery of USB and the bit engine of I2C. It also measures. Every letter comes back with its number of wrong ticks, the **wear**, so the same chip that speaks a protocol says how healthy the wire is.
+
+Made for the [Jane Street protocol emulator competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on IHP SG13CMOS5L through Tiny Tapeout, 8x4 tiles, 60 MHz.
+
+## A receiver in nine lines
+
+This is the UART receiver. The alphabet has two letters: 0 is a low wire, 1 is a high wire.
+
+```
+again:  hunt 1 1        ; a start bit with at most one wrong tick
+        read 8          ; eight data bits
+        read 1 raw      ; the stop bit, as a letter
+        geth r0 pop
+        geth r1 pop
+        bnl 1 again     ; not a stop bit: framing error or break
+        shr r0 8
+        out r0          ; to the host
+        jmp again
+```
+
+The 10BASE-T receiver uses the same three commands with another alphabet:
+
+```
+        hunt 3 1        ; lock on either bit
+        sync 1 1        ; two ones in a row end the delimiter
+        read 32 crc     ; data, with the check sum on the way
+```
+
+No line of it knows that the code is Manchester. That is in the two drawings.
+
+## What is inside
+
+| Block | What it does |
+|---|---|
+| 4 threads | One instruction every 4 clocks each, 16 bit registers. Order, bytes and answers. Never an edge that needs exact timing |
+| 4 voices | Say and hear letters on up to two wires each, any pin. Own tick rate, or ticks from a pin for SPI and I2C targets |
+| Matcher | 32 ticks against 8 letters on every clock. The nearest letter, and how far it is |
+| Tracking | The same comparison one tick early and one tick late moves the phase. It works for any alphabet |
+| Speller | 16 states, used in both directions. NRZI and bit stuffing are only its contents |
+| CRC | One per voice, up to 32 bits, any polynomial |
+| Memories | 512 words of program and 1024 words of data, IHP SRAM |
+| Host port | SPI up to 10 MHz. One thread can be reloaded while the other three run |
+
+The programmer's manual is [docs/ISA.md](docs/ISA.md).
+
+## Programs
+
+| Protocol | Roles | Words of program |
+|---|---|---|
+| UART | send, receive | 16, 19 |
+| SPI, modes 0 to 3 | controller, target | 26, 26 or 27 |
+| I2C, 400 kHz, clock stretching | controller, target | 37, 48 |
+| USB low speed | host, device | 56, 53 |
+| 10BASE-T | send, receive | 35, 55 |
+
+Each count includes the 10 words that load the alphabet, which the programs on one chip share. All the programs are in [tools/programs.py](tools/programs.py).
+
+## How it was checked
+
+The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the method, the errors that each step found, and what is not covered.
+
+- **A second chip, written from the manual only.** The golden model in `model/` was written without seeing the RTL. Random programs, random alphabets and shaken wires run on both, and every result is compared.
+- **Devices written from the standards only.** `test/standards.py` knows 10BASE-T, USB and I2C and imports nothing of ours. It found an error that the chip and the model shared.
+- **Everything goes through the pins**, so the same tests run on the gates of the finished layout.
+
+## Run it
+
+Docker is the only thing to install.
+
+```sh
+tools/test.sh                  # every test, in Verilator
+tools/test.sh four_protocols   # one test
+python3 -m unittest discover -s model
+tools/harden.sh mine           # the layout, with the official tool version
+tools/precheck.sh mine         # the official precheck
+```
+
+## How AI was used
+
+The architecture, the RTL, the model, the tests and this text were written with AI models (Claude and Codex) under the direction of the author. Two models proposed an architecture each without seeing the other's. The golden model and the RTL were written by different models, and the only thing they shared was the manual. Where they disagreed, the manual was made clearer first, and then the side that was wrong was fixed.
+
+## Licence
+
+Apache 2.0. The step that powers the memories (`odb_stripes.py`, `librelane_plugin_sram_pdn.py`) comes from [Ken Pettit's PRISM entry](https://github.com/kdp1965/ihp-um-janestreet-prism). The memory models in `test/sram_model` are from IHP.

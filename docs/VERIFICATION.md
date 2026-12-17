@@ -1,0 +1,64 @@
+# How Letterpress was checked
+
+The chip has one property that makes it hard to check: it has no list of protocols. Its user draws them. So the tests do not only ask whether UART works. They ask whether any alphabet is said and heard as the manual says.
+
+## Four judges
+
+**1. A golden model written from the manual.** `model/letterpress.py` was written only from `docs/ISA.md`, by another AI model than the RTL, and without access to the RTL. Every open question of the manual is kept in `model/QUESTIONS.md` with its answer. These tests compare the two on random input:
+
+| Test | What is random | What is compared |
+|---|---|---|
+| `random_threads` | Four programs at once, data, pin changes | The whole data memory |
+| `random_voices` | Alphabets, tables, commands, with echo | Every result: data, bad flag, last letter, bit count |
+| `random_ears` | Alphabets, shaken edges, wrong ticks, with and without tracking | Every result of HUNT, SYNC and READ |
+| `model_peer` | Data and clock offset up to 1 % | The chip on one side and the model on the other, four protocols at once, both ways |
+
+**2. Devices written from the standards.** `test/standards.py` describes 10BASE-T, USB low speed and I2C and imports nothing of ours. It checks every edge time, check sum and bit order. `test/links.py` puts those devices at the other end of the wires: clock error, shaken edges, clock stretching, wrong addresses and damaged frames. `test/test_standards.py` damages good signals one by one and expects each to be refused, so the judge is judged too.
+
+**3. Directed tests.** The host port, every instruction, every wait that could last for ever, four protocols at once, and the SPI roles in their four modes.
+
+**4. The factory flow.** The layout is checked for timing at three corners after extraction, for the factory rules with the official precheck, and against its own netlist (LVS).
+
+All chip tests use the pins only. The same files run on the RTL and on the gates of the layout. There every flip-flop and latch starts at a random value, so no test can pass by depending on how the chip wakes up. The gates simulate about a hundred times slower, so there each test runs once. All 16 pass on the gates of the layout, in about 41 minutes of simulation.
+
+## What each judge found
+
+A test that never failed proves little. These errors were in the chip or in the manual, and are fixed.
+
+| Found by | Error |
+|---|---|
+| `random_threads` | The manual did not say who wins when a load with increment writes its own address register |
+| `random_voices` | The default delay for hearing an echo was one tick late |
+| `random_voices` | After a bad echoed letter the voice still took its bit |
+| `random_voices` | A bad echo of SAY did not stop the command |
+| `random_voices` | The status word showed the bad flag of a result that had already been read |
+| `random_ears` | A result that arrived in the clock in which the last one was taken was lost |
+| `random_ears` | The model kept an old candidate letter after HUNT |
+| `random_ears` | The chip and the model disagreed on the first letter of SYNC. The chip was right, and the manual now says so |
+| USB device from the standard | **A packet whose last six bits are ones needs a stuffed zero before its end. The chip and the model both left it out.** Two sides written from one manual share its omissions. Only the third one, written from the standard, could see it |
+| USB device from the standard | Good packets with edges shaken by 80 ns were refused |
+| Ethernet transmitter from the standard | Frames with edges shaken by more than 8 ns were lost. This led to calm tracking |
+| Gate level run | The test bench joined power pins that the netlist of this process does not have |
+| Gate level run | The test bench left the registers unknown at power-up, which no chip does. It now starts them at real values |
+
+One comparison was itself wrong. `random_ears` first counted a difference when a result had been replaced by a newer one in the moment of reading. The manual allows both answers there, so the rule now checks for that case alone.
+
+## Margins
+
+In the model, 1,514 byte frames of 10BASE-T with every edge moved at random:
+
+| Edges moved by up to | Frames received |
+|---|---|
+| 12 ns | 400 of 400 |
+| 13.5 ns | 397 of 400 |
+| 15 ns | 360 of 400 |
+
+USB low speed takes every packet with edges moved by up to 120 ns, in 40 of 40 trials.
+
+## What is not covered
+
+- Metastability is not simulated. Every input passes two flip-flops.
+- Simulation uses no analog levels. The line driver, the pull-ups and the transformer are outside.
+- There are no formal proofs yet.
+- 10BASE-T receives in one direction for each voice. There are no link pulses and no collision handling.
+- The power drop report of the flow stops at the memories, for the official memory example too. The connection is confirmed by LVS, but the voltage drop is not measured.
