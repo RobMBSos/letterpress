@@ -63,14 +63,15 @@ The examples provide useful checks but cannot settle all of them.
   then late. I carry samples after the winning tick into the next decision.
   I exclude the previous winning tick itself for length one. A tracked
   decision gets at most one judgment per clock.
-* READ without HUNT counts from command start. Across idle gaps I keep the
+* READ without HUNT: the manual now asks for a HUNT first. The model counts from command start, the chip judges on the next tick.
+  Here the model counts from command start. Across idle gaps I keep the
   phase count paused while the input window continues sampling. The ISA
   could instead keep a running letter boundary after lock.
 * Echo lag could delay only the decision or delay the samples too. I sample
   each tick end after lag, including external edges, and judge at the last
   delayed sample. I do not track echo. The next command can start on that
-  judgment clock. A bad echo stops further transmission and holds the
-  current output codes. It does not undo bits sent during lag.
+  judgment clock. A bad echo stops further transmission after the letter
+  that is already on the wires, as the manual now says. It does not undo bits sent during lag.
 * I count accepted bits only, including for a partial bad result. The bad
   letter contributes to wear but does not shift data. All muted gives
   distance 63 and letter 0. I ignore mask bits beyond the configured length.

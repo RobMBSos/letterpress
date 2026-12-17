@@ -43,6 +43,7 @@ class Voice:
         self.tx = self.rx = self.buffer = self.received = self.crc = 0
         self.phase = self.wear = self.last = self.clock = self.votes = self.prev = 0
         self.window = [WORD, WORD]
+        self.judged = self.before = (63, 0)  # nearest letter at the last tick, and at the one before
         self.patterns = None
         self.result = None
         self.pending = deque()
@@ -51,12 +52,17 @@ class Voice:
 
     def configure(self, k, value):
         if k < 59:
+            # a tick is judged with the words that were there when it came
+            if self.judged is None:
+                self.judged = self.nearest()
+            if isinstance(self.before, list):
+                self.before = self.nearest(self.before)
             self.cfg[k] = value
             self.patterns = None
 
     @property
     def busy(self):
-        return self.queue is not None or self.cmd is not None
+        return self.queue is not None or self.cmd is not None or self.tail
 
     @property
     def length(self):
@@ -67,7 +73,7 @@ class Voice:
         self.pending.clear()
         self.echoes = deque()
         self.level = [2, 2]
-        self.waiting = self.listening = self.locked = False
+        self.waiting = self.listening = self.locked = self.tail = False
         self.age = 0
         self.candidates = []
 
@@ -77,7 +83,7 @@ class Voice:
         if feedback:
             self.crc ^= pair(self.cfg, 51)
 
-    def nearest(self):
+    def nearest(self, window=None):
         if self.patterns is None:
             self.patterns = []
             for i in range(8):
@@ -93,7 +99,7 @@ class Voice:
                             mask |= 1 << at
                             value |= code << at
                 self.patterns.append((i, mask, value))
-        sample = pair(self.window, 0)
+        sample = pair(window or self.window, 0)
         best = (63, 0)
         for i, mask, value in self.patterns:
             x = (sample ^ value) & mask
@@ -103,7 +109,7 @@ class Voice:
         return best
 
     def start(self, continuous=False):
-        if self.cmd is not None or self.queue is None or self.ready > self.clock:
+        if self.cmd is not None or self.tail or self.queue is None or self.ready > self.clock:
             return
         w, self.queue = self.queue, None
         self.cmd = w
@@ -114,7 +120,7 @@ class Voice:
         self.raw = self.op == 0 or self.op == 2 and bool(w & 64)
         self.left = ((w >> 7) & 31) + 1 if self.op else (w >> 10) + 1
         self.count = self.index = 0
-        self.hunt = None
+        self.hunt, self.fresh = None, True
         self.data = self.buffer
         if self.op < 2:
             self.locked = False
@@ -182,7 +188,10 @@ class Voice:
         bit = int(letter != row & 7)
         invalid = bit and (not take or letter != row >> 7 & 7)
         if distance > (self.cfg[49] >> 4 & 15) or (not self.raw and invalid):
+            # a letter that is already on the wires is said to its end, and nobody judges it
+            waiting, self.tail = self.waiting, self.op < 2 and self.pos >= 0
             self.report(True, letter)
+            self.waiting = waiting and self.tail
             return
         if not self.raw:
             self.rx = row >> (3 + 7*bit) & 15
@@ -210,6 +219,11 @@ class Voice:
             d, i = self.nearest()
             hit = d <= (self.cmd & 15) and self.cmd >> (4+i) & 1
             if track:
+                if self.fresh:
+                    # the letter may have ended on the last tick before the command
+                    e, j = self.nearest(self.before) if isinstance(self.before, list) else self.before
+                    self.hunt = (e, j) if e <= (self.cmd & 15) and self.cmd >> (4+j) & 1 else None
+                self.fresh = False
                 old, self.hunt = self.hunt, (d, i) if hit else None
                 if old is None or old[0] > d:
                     return
@@ -254,6 +268,7 @@ class Voice:
             self.judge(*best)
 
     def sample(self, inputs):
+        self.before, self.judged = self.judged or self.window.copy(), None     # worked out only if needed
         for j in (0, 1):
             p = self.cfg[50] >> (8+4*j) & 15
             self.window[j] = (self.window[j] << 1 & WORD) | pin(inputs, p)
@@ -308,6 +323,11 @@ class Voice:
                             if not self.echo:
                                 self.cmd = None
                                 continuous = True
+                elif self.tail:
+                    if self.pos:
+                        self.drive()
+                    else:
+                        self.pos, self.tail = -1, False
             while self.echoes and self.echoes[0][0] <= self.clock:
                 _, end, final = self.echoes.popleft()
                 self.sample(inputs)
