@@ -92,6 +92,8 @@ def encode(f, pc, names, number):
         return 2 << 12 | num(args[0], 0, 7) << 9 | 1 << 6 | 1 << 4 | num(args[1], 0, 7)
     if op == "hunt":
         return 3 << 12 | num(args[0], 1, 255, "letter mask") << 4 | num(args[1], 0, 15, "distance")
+    if op == "br" and args[0] == "flag":  # br flag 2 label, the same as br flag2 label
+        return 4 << 12 | 12 + num(args[1], 0, 3, "signal") << 8 | offset(args[2])
     if op == "br":
         return 4 << 12 | CONDITIONS.index(args[0]) << 8 | offset(args[1])
     if op in ("bl", "bnl"):

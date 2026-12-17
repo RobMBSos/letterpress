@@ -149,5 +149,148 @@ class I2c(unittest.TestCase):
             s.i2c_events(i2c_wave(self.talk), target=True)
 
 
+class LedStrip(unittest.TestCase):
+    @staticmethod
+    def wave(data, high=(400, 800), low=(850, 450), reset=300_000):
+        t, trace = reset, [(0, 0)]
+        for bit in [byte >> 7 - k & 1 for byte in data for k in range(8)]:
+            trace += [(t, 1), (t + high[bit], 0)]
+            t += high[bit] + low[bit]
+        return trace
+
+    def test_good(self):
+        self.assertEqual(s.led_bytes(self.wave(b"\x00\xFF\x5A")), b"\x00\xFF\x5A")
+
+    def test_damage(self):
+        for wave, text in (
+            (self.wave(b"abc", reset=100_000), "not been reset"), (self.wave(b"abc", high=(600, 800)), "high for"),
+            (self.wave(b"abc", low=(1100, 450)), "low for"), (self.wave(b"ab"), "not whole lamps"),
+            (self.wave(b"abc")[:-1], "stays high"),
+        ):  # fmt: skip
+            with self.assertRaisesRegex(s.Wrong, text):
+                s.led_bytes(wave)
+
+
+class Sums(unittest.TestCase):
+    """Values of the public catalogue of check sums, and the example of the DS18B20 maker."""
+
+    def test_one_wire(self):
+        self.assertEqual(s.one_wire_sum(b"123456789"), 0xA1)
+        self.assertEqual(s.one_wire_sum(bytes.fromhex("021cb801000000")), 0xA2)
+
+    def test_can(self):
+        bits = [b for byte in b"123456789" for b in s.number(byte, 8)]
+        self.assertEqual(s.can_sum(bits), s.number(0x059E, 15))
+
+    def test_keyboard(self):
+        self.assertEqual(s.ps2_bits(0xF4), [0, 0, 0, 1, 0, 1, 1, 1, 1, 0, 1])
+
+
+class Jtag(unittest.TestCase):
+    def shift(self, device, tms, tdi=0):
+        out = []
+        for k, level in enumerate(tms):
+            out.append(device.tdo)
+            device.rise(level, tdi >> k & 1)
+            device.fall()
+        return out
+
+    def test_five_ones_reset(self):
+        for state in s.TAP:
+            device = s.JtagDevice(0x149511C3, 0)
+            device.state = state
+            self.shift(device, [1] * 5)
+            self.assertEqual(device.state, "reset")
+            self.shift(device, [0, 1, 0, 0])
+            out = self.shift(device, [0] * 31 + [1])
+            self.assertEqual(sum(b << k for k, b in enumerate(out)), 0x149511C3)
+
+
+class Swd(unittest.TestCase):
+    def talk(self, port, bits):
+        out = []
+        for bit in bits:
+            drive = port.rise(bit if port.drive is None else port.drive)
+            out.append(drive)
+        return out
+
+    def connect(self):
+        port = s.SwdTarget({(0, 0): 0x2BA01477})
+        self.talk(port, [1] * 56 + [0xE79E >> k & 1 for k in range(16)] + [1] * 56 + [0] * 8)
+        return port
+
+    def test_identity(self):
+        port = self.connect()
+        out = self.talk(port, s.bits_of([0xA5]) + [1] * 39)
+        self.assertEqual(out[8:11], [1, 0, 0])
+        self.assertEqual(sum(b << k for k, b in enumerate(out[11:43])), 0x2BA01477)
+        self.assertEqual(out[43], bin(0x2BA01477).count("1") % 2)
+        self.assertEqual(out[44:], [None] * len(out[44:]))
+
+    def test_refuses(self):
+        for request in (0x85, 0xE5, 0x25, 0x81):           # parity, stop, park, a write before the identity
+            port = self.connect()
+            self.assertEqual(self.talk(port, s.bits_of([request]) + [1] * 10), [None] * 18)
+        port = s.SwdTarget({})                             # nobody switched from JTAG
+        self.talk(port, [1] * 56 + [0] * 8)
+        self.assertEqual(self.talk(port, s.bits_of([0xA5]) + [1] * 10), [None] * 18)
+
+
+class Can(unittest.TestCase):
+    @staticmethod
+    def run_bus(nodes, bits, noise=()):
+        bus = 1
+        for t in range(16 * bits):
+            bus = min(node.tick(bus) for node in nodes) ^ (t // 16 in noise)
+
+    def test_nodes(self):
+        """Two nodes start together, the smaller identifier goes first, and all hear both frames."""
+        for seed in range(100):
+            rng = random.Random(seed)
+            a, b, c = nodes = [s.CanNode() for _ in range(3)]
+            self.run_bus(nodes, 12)
+            data = [bytes(rng.choice([0, 255, rng.randrange(256)]) for _ in range(rng.randrange(9))) for _ in "ab"]
+            one, two = rng.randrange(1 << 11), rng.randrange(1 << 29)
+            a.waiting.append(s.can_body(one, data[0]))
+            b.waiting.append(s.can_body(two, data[1], long=True))
+            self.run_bus(nodes, 400)
+            frames = [(one, False, False, len(data[0]), data[0]), (two, True, False, len(data[1]), data[1])]
+            self.assertEqual(c.heard, frames if one <= two >> 18 else frames[::-1])
+            self.assertEqual(a.errors + b.errors + c.errors, [])
+
+    def test_noise(self):
+        """One wrong bit: every node reports it, and the frame is sent again."""
+        for bit in range(3, 50):
+            a, b, c = nodes = [s.CanNode() for _ in range(3)]
+            self.run_bus(nodes, 12)
+            a.waiting.append(s.can_body(0x2A5, b"\x0F\x33"))
+            self.run_bus(nodes, 300, noise=(bit,))
+            self.assertEqual(c.heard, [(0x2A5, False, False, 2, b"\x0F\x33")])
+            self.assertTrue(a.errors and b.errors, bit)
+
+    def test_alone(self):
+        a = s.CanNode()
+        a.waiting.append(s.can_body(1))
+        self.run_bus([a], 200)
+        self.assertEqual(a.errors[0], "no acknowledge")
+        self.assertEqual(a.sent, [])
+
+    def test_transmission(self):
+        body = s.can_body(0, b"\x00\xFF")
+        bits = s.can_stuff(body + s.can_sum(body))
+        trace = [(0, 0)]
+        for k in range(1, len(bits)):
+            if bits[k] != bits[k - 1]:
+                trace.append((2000 * k, bits[k]))
+        if bits[-1] == 0:
+            trace.append((2000 * len(bits), 1))
+        self.assertEqual(s.can_transmission(trace, 500e3, len(body) + 15), body + s.can_sum(body))
+        late = trace[:3] + [(t + 400, level) for t, level in trace[3:]]
+        with self.assertRaisesRegex(s.Wrong, "an edge at"):
+            s.can_transmission(late, 500e3, len(body) + 15)
+        with self.assertRaisesRegex(s.Wrong, "six equal"):
+            s.can_transmission([trace[0], trace[3]], 500e3, 10)
+
+
 if __name__ == "__main__":
     unittest.main()
