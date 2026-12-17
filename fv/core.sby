@@ -1,0 +1,31 @@
+# Four threads, one datapath: fv/run.sh core
+[tasks]
+thread0
+thread1
+thread2
+thread3
+broken
+
+[options]
+mode prove
+depth 4
+broken: expect fail
+
+[engines]
+smtbmc yices
+
+[script]
+thread0: read -formal -DWHO=0 -DVIEW=369 core.sv core_top.sv
+thread1: read -formal -DWHO=1 -DVIEW=369 core.sv core_top.sv
+thread2: read -formal -DWHO=2 -DVIEW=369 core.sv core_top.sv
+thread3: read -formal -DWHO=3 -DVIEW=369 core.sv core_top.sv
+# The same proof on a chip with a planted fault: a result is written without looking at the thread.
+broken: read -formal -DWHO=0 -DVIEW=369 core_broken.sv core_top.sv
+hierarchy -top pair
+prep -top pair -flatten
+memory_map
+
+[files]
+core_top.sv
+../build/fv/core.sv
+../build/fv/core_broken.sv

@@ -59,7 +59,7 @@ Voice commands wait in a queue of one. SAY, SPELL, READ and HUNT wait only for t
 
 ## 4. Voice configuration
 
-59 words of 16 bits.
+59 words of 16 bits. Change them while the voice is idle, and words 49 and 53 at least 18 clocks after its last letter.
 
 | Word | Content |
 |---|---|
@@ -99,7 +99,7 @@ Tick codes: 00 low, 01 high, 10 released (x), 11 released and waiting (w).
 - A legal letter moves the hearing state. If take is 1 it also gives one data bit. An illegal letter ends the command as bad and drops the queued command.
 - READ ends after n data bits, raw READ after n letters, SYNC when letter q is heard directly after letter p. The letter that HUNT found, or the last one of the command before, counts as p.
 - Received bits enter a 32 bit register from the top, or from the bottom if most significant bit first. The register is not cleared between commands.
-- **Echo** (SAY or SPELL): every said letter is judged at its end, `lag` clocks later to allow for the pins and their synchroniser. 3 is the delay inside the chip: the inputs are then read on the last clock of each tick, so the wires may be late by up to one clock less than a tick. A larger value suits slower wires. `lag` only applies to ticks from the rate. SAY echo is raw. After a bad echo the letter that is already on the wires is said to its end, and nobody judges it. An echoing command starts only after the one before it has ended, and the next starts only after its last letter was judged.
+- **Echo** (SAY or SPELL): every said letter is judged at its end, `lag` clocks later to allow for the pins and their synchroniser. 3 is the delay inside the chip: the inputs are then read on the last clock of each tick, so the wires may be late by up to one clock less than a tick. A larger value suits slower wires. `lag` only applies to ticks from the rate. SAY echo is raw. After a bad echo the letter that is already on the wires is said to its end, and nobody judges it. An abort or a break forgets the letters that wait for their judgement, but the end of a letter from before may still be on its way for `lag` clocks. So with ticks from the rate, give the next echoing command `lag` clocks after an abort or a break. After an ABORT instruction that is always so up to a lag of 3. An echoing command starts only after the one before it has ended, and the next starts only after its last letter was judged.
 - READ, SYNC and echo leave one result: register, bad, last letter, bit count. A new result replaces one that was not popped.
 - Wear is the largest distance judged since the last HUNT.
 

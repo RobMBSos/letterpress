@@ -1,0 +1,23 @@
+# The matcher of a voice: fv/run.sh hear
+[tasks]
+nearest
+margin
+
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc yices
+
+[script]
+nearest: read -formal -DTICKS=16 hear.sv hear_proof.sv
+nearest: prep -top hear_proof
+# Sixteen ticks take the solver hours. Eight take a minute.
+margin: read -formal -DTICKS=8 hear.sv margin_proof.sv
+margin: prep -top margin_proof
+
+[files]
+../src/hear.sv
+nearest: hear_proof.sv
+margin: margin_proof.sv

@@ -1,0 +1,33 @@
+# One voice: fv/run.sh voice
+# "early" leaves out the rule about commands after an abort, and has to fail.
+[tasks]
+proof
+reach
+early
+
+[options]
+proof: mode prove
+proof: depth 6
+reach: mode cover
+reach: depth 40
+early: mode bmc
+early: depth 30
+early: expect fail
+
+[engines]
+smtbmc yices
+
+[script]
+proof: read -formal hear.sv voice.sv
+reach: read -formal hear.sv voice.sv
+early: read -formal -DEARLY hear.sv voice.sv
+hierarchy -top voice
+proc
+# The 48 words of latches: the alphabet may be anything at any time, the table anything that stays.
+cutpoint w:letters w:spelling
+prep -top voice
+chtype -set $anyconst t:$anyseq r:WIDTH=256 %i
+
+[files]
+../src/hear.sv
+../build/fv/voice.sv
