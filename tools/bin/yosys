@@ -1,0 +1,8 @@
+#!/bin/sh
+# LibreLane 3.1.0rc1 opens a pipe for this one call and never reads it, so Yosys stops when the pipe is full.
+# The text goes to a file nobody needs; every other call passes through unchanged.
+real=$(PATH=${PATH#/w/tools/bin:} command -v yosys)
+case "$1$2" in
+  -p*blackbox*) exec "$real" "$@" >/dev/null 2>&1 ;;
+esac
+exec "$real" "$@"
