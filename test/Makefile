@@ -13,7 +13,8 @@ SRAM_MODEL = $(PWD)/sram_model/RM_IHPSG13_1P_512x16_c2_bm_bist.v $(PWD)/sram_mod
 VERILOG_SOURCES += $(SRAM_MODEL)
 COMPILE_ARGS += -DFUNCTIONAL -DSIM
 ifeq ($(SIM),verilator)
-COMPILE_ARGS += --timing --no-assert -O3 -Wno-fatal -Wno-WIDTH -Wno-TIMESCALEMOD -Wno-DECLFILENAME -Wno-UNOPTFLAT --timescale 1ns/1ps
+COMPILE_ARGS += --timing --no-assert -O3 -Wno-fatal -Wno-WIDTH -Wno-TIMESCALEMOD -Wno-DECLFILENAME -Wno-UNOPTFLAT --timescale 1ns/1ps --x-initial unique
+PLUSARGS += +verilator+rand+reset+2 +verilator+seed+$(or $(WAKE),1)
 endif
 
 ifneq ($(GATES),yes)
@@ -50,7 +51,7 @@ VERILOG_SOURCES += $(PWD)/tb.v
 TOPLEVEL = tb
 
 # List test modules to run, separated by commas and without the .py suffix:
-COCOTB_TEST_MODULES = test,links
+COCOTB_TEST_MODULES = test,links,learned
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim

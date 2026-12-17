@@ -39,4 +39,27 @@ module tb;
       .ui_in({link ? to_peer : peer_in, peer_spi}), .uo_out(peer_uo),
       .uio_in(bus), .uio_out(peer_uio_out), .uio_oe(peer_uio_oe), .ena(ena), .clk(peer_clk), .rst_n(peer_rst_n)
   );
+
+`ifdef GL_TEST
+  // Memory wakes up with arbitrary words, as it does on silicon, not with the unknown of the
+  // simulator. A new `wake` fills both chips again, so no test can lean on an old word.
+  // On the RTL, Verilator starts memory and registers at random by itself (see the Makefile).
+  `define DATA_WORDS(chip) chip.\data_memory.sram .i_SRAM_1P_behavioral_bm_bist.memory
+  `define PROGRAM_WORDS(chip) chip.\program_memory.sram .i_SRAM_1P_behavioral_bm_bist.memory
+  reg [31:0] wake = 0;
+  reg [31:0] noise;
+  integer word;
+  always @(wake) begin
+    noise = wake;
+    for (word = 0; word < 1024; word = word + 1) begin
+      noise = noise * 32'd1664525 + 32'd1013904223;
+      `DATA_WORDS(user_project)[word] = noise[31:16];
+      `DATA_WORDS(peer)[word] = ~noise[30:15];
+      if (word < 512) begin
+        `PROGRAM_WORDS(user_project)[word] = noise[29:14];
+        `PROGRAM_WORDS(peer)[word] = ~noise[28:13];
+      end
+    end
+  end
+`endif
 endmodule

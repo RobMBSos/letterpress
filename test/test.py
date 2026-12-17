@@ -51,6 +51,8 @@ async def power_up(dut, ppm=0, link=0):
     dut.link.value = link
     dut.rst_n.value = dut.peer_rst_n.value = 0
     settle(dut, link)
+    if GATES:
+        dut.wake.value = random.getrandbits(32) | 1
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = dut.peer_rst_n.value = 1
     await ClockCycles(dut.clk, 10)
@@ -341,15 +343,20 @@ async def random_voices(dut):
         dut._log.info(f"seed {seed}: {legal} of 48 commands without a bad letter, {model.clocks} clocks")
 
 
-def random_ear(rng, n):
-    """A random alphabet to hear on the pins of voice n, its bursts, and the levels on its two wires."""
-    length = rng.choice([6, 6, 7, 8, 10, 12, 16])
+def random_alphabet(rng, lengths):
+    length = rng.choice(lengths)
     letters = [tuple("".join(rng.choices("00111x" if wire == 0 else "01x", k=length)) for wire in range(2)) for _ in range(8)]
     table = []
     for state in range(16):
         take = int(state == 15 or rng.randrange(5) != 0)
         zero, after, one = rng.randrange(8), rng.randrange(16) if take else state + 1, rng.randrange(8)
         table.append((zero, after, one, rng.randrange(16), 1) if take else (zero, after, zero, after, 0))
+    return length, letters, table
+
+
+def random_ear(rng, n):
+    """A random alphabet to hear on the pins of voice n, its bursts, and the levels on its two wires."""
+    length, letters, table = random_alphabet(rng, [6, 6, 7, 8, 10, 12, 16])
     mask = rng.choice([0xFFFFFFFF, 0xFFFFFFFF, rng.getrandbits(32) | rng.getrandbits(32)])
     mute = rng.choice([(), (), (rng.randrange(8),)])
     config = alphabet.voice(
@@ -542,8 +549,286 @@ async def random_ears(dut):
                 if a[:size] != b[:size]:
                     wrong.append(f"seed {seed} voice {n} burst {k}: chip {[hex(x) for x in a]}, model {[hex(x) for x in b]}")
         dut._log.info(f"seed {seed}: {good} of {total} commands without a bad letter so far, {replaced} results replaced unread, {raced} bad at once")
-    assert not wrong, "\n".join(wrong[:20])
     dut.ext_oe.value, strobe.value = 0, 0x1F
+    assert not wrong, "\n".join(wrong[:20])
+
+
+# One round of `random_ticks`: the clocks begin, the watch ends what still runs, the programs note
+# their results, and the wires take the levels of the next round.
+ROUNDS, TICKS_FROM, TICKS_TO, WATCH_AT, ROUND_OVER, ROUND_NEXT, ROUND = 4, 400, 2400, 2608, 2900, 3300, 3500
+TICK_COMMON = p.LOADER + """
+feed:   ld r0 r2 +
+        putl r0
+        ld r0 r2 +
+        puth r0
+        ret
+heard:  getl r0
+        st r0 r3 +
+        geth r0 pop
+        st r0 r3 +
+        stat r0
+        st r0 r3 +
+        ret
+fresh:  br break old
+        ret
+old:    wait break
+        ret
+close:  timer set r0
+        abort
+        wear r0
+        st r0 r3 +
+        crcl r0
+        st r0 r3 +
+        crch r0
+        st r0 r3 +
+        ldi r0 0
+        br break flag
+        jmp note
+flag:   ldi r0 1
+note:   st r0 r3 +
+        ret
+"""
+
+
+def random_clock(rng, least):
+    """The levels of one clock wire in a round, its edges, and a wire that breaks between them."""
+    level, at = rng.randrange(2), TICKS_FROM
+    wave, edges = [level] * ROUND, []
+    slow = least + rng.choice([0, 3, 20])
+    while at < TICKS_TO:
+        level ^= 1
+        wave[at:] = [level] * (ROUND - at)
+        edges.append((at, level))
+        at += rng.randint(120, 200) if rng.randrange(25) == 0 else rng.randint(least, slow)
+    breaks, at = [0] * ROUND, TICKS_FROM
+    for _ in range(rng.choice([0, 0, 1, 2])):
+        # six clocks or more from every edge of the clock, in a short gap or in a pause
+        room = [(a, b) for (a, _), (b, _) in zip(edges, edges[1:]) if b - a >= 12 and a > at]
+        pauses = [(a, b) for a, b in room if b - a >= 120]
+        if not room:
+            break
+        a, b = rng.choice(pauses if pauses and rng.randrange(2) else room)
+        rise = rng.randint(a + 6, b - 6)
+        at = rise + rng.randint(1, 60)
+        breaks[rise:at] = [1] * (at - rise)
+    return wave, edges, breaks
+
+
+def clear_letters(rng, length):
+    """Eight letters that differ from each other in three ticks or more."""
+    letters = []
+    while len(letters) < 8:
+        new = tuple("".join(rng.choices("01", k=length)) for _ in range(2))
+        if all(sum(a != b for a, b in zip("".join(new), "".join(old))) > 2 for old in letters):
+            letters.append(new)
+    return letters
+
+
+class Ticker:
+    """A voice with its ticks from a wire: what it is set to, its program, and the wires it hears."""
+
+    def __init__(self, rng, n, clocks):
+        self.rng, self.n = rng, n
+        self.says = rng.randrange(2) == 0
+        self.clock = 0 if self.says else rng.randrange(2)          # the fast clock is only for ears
+        self.source = rng.choice(["rise", "fall", "both"])
+        self.own_break = not self.says and self.source != "both" and rng.randrange(2) == 0
+        breaks = rng.randrange(4) != 0
+        if self.says:
+            self.config = random_voice(rng, n)
+            length = (self.config[49] & 15) + 1
+            if length >= 6 and rng.randrange(4):                   # letters that cannot be taken for each other
+                for i, drawn in enumerate(clear_letters(rng, length)):
+                    self.config[4 * i : 4 * i + 4] = alphabet.letter(*drawn, length)
+        else:
+            self.length, self.letters, self.table = random_alphabet(rng, [2, 3, 4, 6, 8, 12, 16])
+            if self.length >= 6 and rng.randrange(4):
+                self.letters = clear_letters(rng, self.length)
+            self.config = alphabet.voice(
+                self.length, self.letters, self.table, rate=rng.getrandbits(16), most=rng.choice([0, 1, 2, 3, 5]),
+                track=rng.randrange(4) == 0, msb=rng.randrange(2), hear=(2 * n, 2 * n + 1), poly=rng.getrandbits(32),
+                mute=rng.choice([(), (), (rng.randrange(8),)]),
+            )
+        self.config[49] |= ("rate", "rise", "fall", "both").index(self.source) << 11
+        self.config[53] = (9 + self.clock | rng.randrange(16) << 4 | breaks << 14 | self.own_break << 15
+                           | (2 * n + rng.randrange(2) if self.own_break else 11 + self.clock) << 10)
+        self.code, self.waves = [], []
+        for k in range(ROUNDS):
+            commands = self.say(k) if self.says else self.hear(*clocks[k][self.clock][:2])
+            self.code.append(f"""
+        wait pin 8 1
+        ldi r0 {WATCH_AT // 16 & 255}
+        ldih r0 {WATCH_AT // 16 >> 8}
+        timer set r0 watch
+        call fresh
+        {commands}
+over:   wait pin 8 0
+        ldi r3 {64 + 10 * k + 6}
+        ldih r3 {n}
+        call close
+        ldi r3 {64 + 10 * (k + 1)}
+        ldih r3 {n}
+""".replace("over", f"over{k}"))
+
+    def say(self, k):
+        rng, lines = self.rng, []
+        if k == 0 or rng.randrange(2):                             # else it goes on from where it was
+            lines.append(f"state {rng.randrange(16)}\ncrc {rng.randint(1, 32)}")
+        both = []
+        for _ in range(2):
+            bits, text = rng.choice([rng.randint(1, 8), rng.randint(1, 32)]), " ".join(str(rng.randrange(8)) for _ in range(rng.randint(1, 3)))
+            both.append(rng.choice([f"spell {bits}", f"spell {bits} crc", f"spell {bits} sendcrc", f"say {text}"]))
+            echo = rng.randrange(2)
+            lines.append(f"call feed\n{both[-1]}{' x' if echo else ''}")
+            both[-1] = echo
+        for k in range(sum(both)):
+            lines.append("call heard\nbr bad over")
+        return "\n".join(lines)
+
+    def hear(self, wave, edges):
+        rng, length = self.rng, self.length
+        first = state = rng.randrange(16)
+        said = [rng.randrange(8) for _ in range(rng.randint(1, 3))]
+        found = said[-1]
+        while len(said) * length < len(edges):
+            zero, after, one, other, take = self.table[state]
+            bit = take and rng.randrange(2)
+            said.append(one if bit else zero)
+            state = other if bit else after
+        symbols = [sum((rng.randrange(2) if c == "x" else int(c)) << w for w, c in enumerate(pair))
+                   for letter in said for pair in zip(*self.letters[letter])]
+        if rng.randrange(3) == 0:
+            symbols[rng.randrange(len(edges))] ^= rng.randint(1, 3)
+        taken = [(at, level) for at, level in edges if self.source == "both" or level == (self.source == "rise")]
+        lows = [(a, b) for (a, level), (b, _) in zip([(0, wave[0]), *edges], edges) if level == 0]
+        wires, before = [symbols[0]] * ROUND, TICKS_FROM - 100
+        for (at, _), symbol in zip(taken, symbols):
+            if self.own_break:                                     # data may only move while the clock is low
+                room = [low for low in lows if low[1] <= at]
+                change = rng.randint(max(room[-1][0], before), room[-1][1]) if room else 0
+            else:
+                change = rng.randint(before + 1, at)
+            wires[change:] = [symbol] * (ROUND - change)
+            before = at
+        if self.own_break:
+            for (a, _), (b, _) in zip(edges, edges[1:]):
+                if b - a >= 120:                                   # a break if the clock is high, nothing if it is low
+                    one = rng.randint(a + 6, a + 50)
+                    two = rng.choice([b - 6, rng.randint(one + 1, b - 6)])
+                    for c in range(one, two):
+                        wires[c] ^= 3
+        self.waves.append(wires)
+        lines = [f"crc {rng.randint(1, 32)}\nstate {first}"]
+        lines.append(f"hunt {1 << found | rng.choice([0, 0, 1 << rng.randrange(8)])} {rng.randrange(3)}")
+        lines.append(rng.choice([f"read {rng.randint(1, 32)}{rng.choice(['', ' crc', ' crc', ' raw'])}", f"sync {rng.randrange(8)} {rng.randrange(8)}"]))
+        return "\n".join(lines + ["call heard\nbr bad over"])
+
+
+@cocotb.test()
+async def random_ticks(dut):
+    """Voices that take their ticks from a wire, with breaks in between. Their wires at every edge
+    of that clock, their results, check sums and break flags must match the model."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from model.letterpress import Letterpress
+
+    strobe, wrong = dut.__getattr__("in"), []
+    seen = dict(results=0, good=0, wires=0, breaks=0, unread=0)
+    dut.pull.value = 0xFF
+    for seed in range(rounds(8)):
+        chip, _ = await power_up(dut)
+        rng = random.Random(seed)
+        clocks = [(random_clock(rng, 12), random_clock(rng, rng.choice([3, 4, 6]))) for _ in range(ROUNDS)]
+        voices = [Ticker(rng, n, clocks) for n in range(4)]
+        code, names = assemble(TICK_COMMON)
+        data, starts = [0] * 1024, []
+        for n, voice in enumerate(voices):
+            data[256 * n : 256 * n + 59] = voice.config
+            data[256 * n + 128 : 256 * n + 192] = [rng.randrange(65536) for _ in range(64)]
+            lines = p.BEGIN + f"ldi r2 128\nldih r2 {n}\nldi r3 64\nldih r3 {n}\n"
+            words, _ = assemble(lines + "".join(voice.code) + "halt", len(code), {**names, "BASE": 256 * n})
+            starts.append(len(code))
+            code += words
+        assert len(code) <= 512, len(code)
+        model = Letterpress()
+        model.program[: len(code)], model.data[:] = code, data
+        for n, start in enumerate(starts):
+            model.write(3, 4 + n, start)
+
+        ears = sum(3 << 2 * n for n, voice in enumerate(voices) if not voice.says)
+
+        def wires(k, c):
+            """The strobe and the five inputs, and the levels on the wires that the test drives."""
+            (a, _, x), (b, _, y) = clocks[k]
+            return (1 if 0 <= c < ROUND_OVER else 0) | a[c] << 1 | b[c] << 2 | x[c] << 3 | y[c] << 4, sum(
+                voice.waves[k][c] << 2 * n for n, voice in enumerate(voices) if not voice.says)
+
+        up, low = wires(0, 0)
+        strobe.value, dut.ext_o.value, dut.ext_oe.value = up & 0x1E, low, ears
+        await chip.run(0)
+        await chip.write(PROGRAM, 0, code)
+        await chip.write(DATA, 0, data)
+        await chip.write(CONTROL, 4, starts)
+        await chip.run(15)
+        await Timer(40, "us")
+        model.run(15)
+        for _ in range(2400):
+            model.step((up & 0x1E) << 8 | model.levels & 0xFF & ~ears | low)
+        events = [[[] for _ in range(ROUNDS)] for _ in range(4)]   # clocks of the results and breaks in the model
+        for k in range(ROUNDS):
+            for n, thread in enumerate(model.threads):
+                def report(*args, told=events[n][k], plain=type(thread.voice).report, voice=thread.voice):
+                    told.append(model.clocks)
+                    return plain(voice, *args)
+                thread.voice.report = report
+            due = [{at for at, _ in clocks[k][i][1]} | {WATCH_AT - 40} for i in (0, 1)]
+            flags = [False] * 4
+            for c in range(ROUND):
+                up, low = wires(k, c) if c < ROUND_NEXT or k + 1 == ROUNDS else wires(k + 1, 0)
+                if c >= ROUND_OVER:
+                    up &= 0x1E
+                await FallingEdge(dut.clk)
+                for n, voice in enumerate(voices):
+                    if voice.says and c in due[voice.clock]:
+                        levels, driven = model.outputs()
+                        want = levels >> 2 * n & driven >> 2 * n & 3, driven >> 2 * n & 3
+                        on = int(dut.uio_oe.value) >> 2 * n & 3
+                        got = int(dut.uio_out.value) >> 2 * n & on, on
+                        seen["wires"] += 1
+                        if got != want:
+                            wrong.append(f"seed {seed} voice {n} round {k} clock {c}: wires {got}, model {want}")
+                strobe.value, dut.ext_o.value = up, low
+                model.step(up << 8 | model.levels & 0xFF & ~ears | low)
+                for n, thread in enumerate(model.threads):
+                    if thread.voice.brk and not flags[n]:
+                        events[n][k].append(model.clocks)
+                    flags[n] = thread.voice.brk
+        assert all(thread.halted for thread in model.threads), [hex(thread.pc) for thread in model.threads]
+        while (await chip.status())["halted"] != 15:
+            pass
+        got = await chip.read(DATA, 0, 1024)
+        for n in range(4):
+            for k in range(ROUNDS):
+                at = 256 * n + 64 + 10 * k
+                a, b = got[at : at + 10], model.data[at : at + 10]
+                for j in (2, 5):                                   # busy and waiting depend on when the program looks
+                    a[j], b[j] = a[j] & 0x8FC7, b[j] & 0x8FC7
+                    seen["results"] += b[j] != 0
+                    seen["good"] += b[j] != 0 and not b[j] >> 15
+                    if a[j] & b[j] & 0x8007 == 0x8007:             # a break or the watch: only the letter is defined
+                        a[j - 2 : j + 1] = b[j - 2 : j + 1]
+                if b[2] >> 15 or b[5] >> 15:                       # wear counts for a command that ended well
+                    a[6] = b[6]
+                seen["breaks"] += b[9]
+                soon = [y - x for x, y in zip(events[n][k], events[n][k][1:]) if 1 < y - x < 48]
+                if soon:                                           # gone before the program had read it, on one side or on both
+                    seen["unread"] += 1
+                    a[:6] = b[:6]
+                if a != b:
+                    wrong.append(f"seed {seed} voice {n} round {k}: chip {[hex(x) for x in a]}, model {[hex(x) for x in b]}")
+        dut._log.info(f"seed {seed}: {seen}")
+    dut.ext_oe.value, strobe.value = 0, 0x1F
+    assert not wrong, f"{len(wrong)} differences\n" + "\n".join(wrong[:20])
+    assert GATES or min(seen.values()) > 0 and seen["unread"] * 8 < seen["results"], seen
 
 
 @cocotb.test()
