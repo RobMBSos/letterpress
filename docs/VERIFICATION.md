@@ -11,15 +11,16 @@ The chip has one property that makes it hard to check: it has no list of protoco
 | `random_threads` | Four programs at once, data, pin changes | The whole data memory |
 | `random_voices` | Alphabets, tables, commands, with echo | Every result: data, bad flag, last letter, bit count |
 | `random_ears` | Alphabets, shaken edges, wrong ticks, with and without tracking | Every result of HUNT, SYNC and READ |
+| `random_ticks` | Ticks from a clock wire of any shape, breaks of both kinds, alphabets, commands, going on after a break | Both wires and their drivers at every edge of that clock, every result, the CRC and the break flag |
 | `model_peer` | Data and clock offset up to 1 % | The chip on one side and the model on the other, four protocols at once, both ways |
 
-**2. Devices written from the standards.** `test/standards.py` describes 10BASE-T, USB low speed and I2C and imports nothing of ours. It checks every edge time, check sum and bit order. `test/links.py` puts those devices at the other end of the wires: clock error, shaken edges, clock stretching, wrong addresses and damaged frames. `test/test_standards.py` damages good signals one by one and expects each to be refused, so the judge is judged too.
+**2. Devices written from the standards.** `test/standards.py` describes 10BASE-T, USB low speed, I2C, CAN, JTAG, SWD, 1-Wire, PS/2 and the WS2812 strip, and imports nothing of ours. It checks every edge time, check sum and bit order. `test/links.py` puts those devices at the other end of the wires: clock error, shaken edges, clock stretching, wrong addresses and damaged frames. `test/test_standards.py` damages good signals one by one and expects each to be refused, so the judge is judged too. `test/learned.py` holds the tests of the six protocols that the chip learned after its layout was finished: CAN nodes with clocks off by 0.3 %, thermometers with the slowest and fastest times of the data sheet, wrong parities and wrong check sums.
 
 **3. Directed tests.** The host port, every instruction, every wait that could last for ever, four protocols at once, and the SPI roles in their four modes.
 
 **4. The factory flow.** The layout is checked for timing at three corners after extraction, for the factory rules with the official precheck, and against its own netlist (LVS).
 
-All chip tests use the pins only. The same files run on the RTL and on the gates of the layout. There every flip-flop and latch starts at a random value, so no test can pass by depending on how the chip wakes up. The gates simulate about a hundred times slower, so there each test runs once. All 16 pass on the gates of the layout, in about 41 minutes of simulation.
+All chip tests use the pins only. The same files run on the RTL and on the gates of the layout. There every flip-flop, latch and memory word starts at a random value, so no test can pass by depending on how the chip wakes up. The gates simulate about a hundred times slower, so there each test runs once. All 25 pass on the gates of the layout, in about 75 minutes of simulation.
 
 ## What each judge found
 
@@ -35,11 +36,15 @@ A test that never failed proves little. These errors were in the chip or in the 
 | `random_ears` | A result that arrived in the clock in which the last one was taken was lost |
 | `random_ears` | The model kept an old candidate letter after HUNT |
 | `random_ears` | The chip and the model disagreed on the first letter of SYNC. The chip was right, and the manual now says so |
+| `random_ticks` | The manual did not say that READ needs a HUNT first. Without one the chip judges on the next tick and the model waited for a whole letter |
+| `random_ticks` | After a bad echo the model stopped in the middle of a letter. The chip finishes it, and the manual now says so |
+| `random_ticks` | With a clock from a wire, an echo that follows another command needs 12 clocks to the next edge. The manual now gives the number |
 | USB device from the standard | **A packet whose last six bits are ones needs a stuffed zero before its end. The chip and the model both left it out.** Two sides written from one manual share its omissions. Only the third one, written from the standard, could see it |
 | USB device from the standard | Good packets with edges shaken by 80 ns were refused |
 | Ethernet transmitter from the standard | Frames with edges shaken by more than 8 ns were lost. This led to calm tracking |
 | Gate level run | The test bench joined power pins that the netlist of this process does not have |
 | Gate level run | The test bench left the registers unknown at power-up, which no chip does. It now starts them at real values |
+| CAN receiver on the gates | The same for the memories: a test read words that nobody had written yet. The memories now wake up with random words, and the tests run again with them |
 
 One comparison was itself wrong. `random_ears` first counted a difference when a result had been replaced by a newer one in the moment of reading. The manual allows both answers there, so the rule now checks for that case alone.
 

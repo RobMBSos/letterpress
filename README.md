@@ -1,6 +1,6 @@
 # Letterpress
 
-**A protocol chip that you teach an alphabet.** One design, written once, speaks UART, SPI, I2C, USB low speed and 10BASE-T Ethernet, four at a time, and can learn others after it is made.
+**A protocol chip that you teach an alphabet.** One design, written once, speaks UART, SPI, I2C, USB low speed and 10BASE-T Ethernet, four at a time. After its layout was finished it learned CAN, JTAG, SWD, 1-Wire, PS/2 and LED strips. Not one gate changed.
 
 ![The letters of five protocols](docs/alphabets.svg)
 
@@ -61,14 +61,31 @@ The programmer's manual is [docs/ISA.md](docs/ISA.md).
 | USB low speed | host, device | 56, 53 |
 | 10BASE-T | send, receive | 35, 55 |
 
-Each count includes the 10 words that load the alphabet, which the programs on one chip share. All the programs are in [tools/programs.py](tools/programs.py).
+Each count includes the 10 words that load the alphabet, which the programs on one chip share. These programs are in [tools/programs.py](tools/programs.py).
+
+## Learned after the layout was finished
+
+The chip was laid out with the five protocols above in mind. Then we froze it and taught it six more, to see if the idea holds. Each one is a drawing of its letters and a program, and runs on the gates of that same layout.
+
+![The letters of the six protocols learned later](docs/learned.svg)
+
+| Protocol | What it does | Words of program |
+|---|---|---|
+| CAN 2.0, 500 kb/s and 1 Mb/s | Sends and receives, acknowledges, gives way in arbitration, reports errors. Uses two threads | 250 |
+| SWD, the debug port of Arm | Reads and writes registers, with parity, WAIT and the turnaround | 95 |
+| JTAG | Reads the identities of a chain, loads instructions, exchanges registers | 73 |
+| PS/2 | Host for a keyboard: commands, answers and keys | 54 |
+| 1-Wire | Reads a DS18B20 thermometer and checks its sum | 51 |
+| LED strip, WS2812 | Sends a picture | 25 |
+
+They are in [tools/taught.py](tools/taught.py). Each is tested against a device written from its standard or data sheet.
 
 ## How it was checked
 
 The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the method, the errors that each step found, and what is not covered.
 
 - **A second chip, written from the manual only.** The golden model in `model/` was written without seeing the RTL. Random programs, random alphabets and shaken wires run on both, and every result is compared.
-- **Devices written from the standards only.** `test/standards.py` knows 10BASE-T, USB and I2C and imports nothing of ours. It found an error that the chip and the model shared.
+- **Devices written from the standards only.** `test/standards.py` knows nine of the protocols and imports nothing of ours. It found an error that the chip and the model shared.
 - **Everything goes through the pins**, so the same tests run on the gates of the finished layout.
 
 ## Run it
