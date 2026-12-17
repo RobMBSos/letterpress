@@ -175,12 +175,13 @@ async def usb_device(dut):
         payload = ones_at_the_end(rng, 8) if seed % 2 == 0 else payload
         await chip.write(DATA, 0, p.usb_low_speed(0, 1))
         await chip.write(DATA, 64, low_words(payload))
-        await chip.load(0, p.USB_DEVICE, {"BASE": 0})
+        address, endpoint = (73, 11) if seed == 0 else (rng.randrange(128), rng.randrange(16))     # 73, 11: CRC5 ends in ones
+        token = int.from_bytes(s.bytes_of(s.usb_token(s.IN, address, endpoint)[8:]), "little")
+        await chip.load(0, p.USB_DEVICE, {"BASE": 0, "TOKEN": token})
         await chip.run(1)
         await Timer(30, "us")
         dut._log.info(f"seed {seed}: host rate {100 * rate - 100:+.2f} %, shake {shake} ns")
         jitter = lambda: rng.uniform(-shake, shake)
-        address, endpoint = (73, 11) if seed == 0 else (rng.randrange(128), rng.randrange(16))     # 73, 11: CRC5 ends in ones
         wave = s.usb_wave(s.usb_token(s.IN, address, endpoint), rate, jitter)
         usb_put(dut, "J")
         await Timer(2, "us")

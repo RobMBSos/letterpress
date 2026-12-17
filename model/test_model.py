@@ -76,7 +76,7 @@ class Protocols(unittest.TestCase):
     def test_usb(self):
         data = bytes.fromhex("ffff 00ff 7eff 3210")
         a = machine(p.USB_HOST, p.usb_low_speed(0, 1), TOKEN=0xfffa)
-        b = machine(p.USB_DEVICE, p.usb_low_speed(0, 1))
+        b = machine(p.USB_DEVICE, p.usb_low_speed(0, 1), TOKEN=0xfffa)
         b.data[64:68] = words(data)
         wire = []
         for pins in connect(a, b, 14000, HIGH ^ 1):
@@ -321,6 +321,15 @@ class Voices(unittest.TestCase):
         v = configured(length=2, track=True)
         v.wear, v.tx = 12, 9
         issue(v, "hunt 2 1", [0])
+        self.assertFalse(v.busy)  # the letter had ended on the last tick before the command
+        v = configured(length=2, track=True)
+        v.wear, v.tx = 12, 9
+        for x in (0, 0):
+            v.advance(x, x, False)
+        v.queue, v.ready = assemble("hunt 2 1")[0][0], 0
+        for x in (0, 1, 0):
+            v.advance(x, x, False)
+        self.assertTrue(v.busy)
         self.assertIsNone(v.hunt)  # 10 ties, nearest is zero outside mask
         v.advance(1, 0, False)
         self.assertIsNone(v.hunt)

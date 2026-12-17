@@ -408,10 +408,11 @@ ours:   ldi r1 1        ; the frame is ours until somebody wins
 arb:    read 1 crc      ; one read always waits behind the active one
         shl r3 1        ; negative: we sent a recessive bit
         getl r0 pop
-        br bad error
+        br bad wrong
         br negative one
         bl 0 same
         jmp lost
+wrong:  jmp error       ; too far for a branch
 one:    bl 1 same
 lost:   signal STOP     ; somebody sent a dominant bit: go on as a listener
         signal GO
@@ -419,7 +420,7 @@ lost:   signal STOP     ; somebody sent a dominant bit: go on as a listener
         jmp rest
 left:   read 1 crc
         getl r0 pop
-        br bad error
+        br bad wrong
 rest:   dbnz r2 left
         jmp header
 same:   dbnz r2 arb
@@ -474,19 +475,24 @@ tail:   read 7 crc
         mov r1 r1
         br nonzero mine
         getl r0 pop
+        br bad error    ; a letter that is no letter also drops the read behind it
         bnl 1 error
         signal GO       ; acknowledge
         read 1 raw
         getl r0 pop
+        br bad error
         jmp end
 mine:   getl r0 pop
+        br bad error
         bnl 1 error
         read 1 raw
         getl r0 pop
+        br bad error
         bnl 0 error     ; nobody heard us
 end:    state 15        ; end of frame: seven recessive bits, anything else is illegal
         read 7
         getl r0 pop     ; the delimiter of the acknowledge, which may still hold a late one
+        br bad error
         ldi r3 0        ; 1 when the mouth has the next frame ready
         mov r1 r1
         br nonzero eof
@@ -533,6 +539,7 @@ order:  ldi r0 2
         signal GO
         ret
 late:   getl r0 pop     ; a wrong check sum is reported after the acknowledge
+        br bad error
         getl r0 pop
 error:  ldi r2 CELLS&255
         ldih r2 CELLS>>8

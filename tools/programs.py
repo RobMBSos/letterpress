@@ -170,6 +170,9 @@ USB_HOST = (
         say 2 2 1       ; end of packet
         say 3
         wait voice
+        ldi r0 0x77     ; 100 us: by then the longest answer has ended
+        ldih r0 1
+        timer set r0 watch
         ldi r1 (BASE+64)&255
         ldih r1 (BASE+64)>>8
         state 1
@@ -179,15 +182,21 @@ USB_HOST = (
         read 8
         geth r0 pop
         read 16 crc
-        geth r0 pop
+        geth r2 pop     ; the name of the packet, at the top
 more:   read 16 crc
         geth r0 pop
         br bad done
         st r0 r1 +
         jmp more
-done:   br crcok good
-        ldi r3 0xee
+done:   timer set r0
+        br crcbad bad
+        shr r2 8
+        ldi r0 0x4b     ; DATA1
+        cmp r0 r2
+        br zero good
+bad:    ldi r3 0xee     ; damaged or nothing at all: no acknowledge, so the device sends it again
         out r3
+        halt
 good:   out r1
         ldi r0 0xd2     ; ACK
         say 3 3 3
@@ -202,24 +211,37 @@ good:   out r1
         halt
 """
 )
+# Answers only the token TOKEN: its own address and endpoint with their check sum.
 USB_DEVICE = (
     BEGIN
     + """
-idle:   state 1
+idle:   abort
+        state 1
         hunt 1 2
         sync 0 0
         read 8
         geth r0 pop
+        br bad idle
         read 16
+        geth r0 pop     ; the name of the packet, at the top
+        br bad idle
         read 8          ; must stop on the end of packet
-        geth r0 pop
         geth r1 pop
+        br bad idle
         geth r2 pop
         bnl 2 idle
         ldi r2 (BASE+80)&255
         ldih r2 (BASE+80)>>8
         st r0 r2 +      ; kept for the host, the answer cannot wait for it
         st r1 r2
+        shr r0 8
+        ldi r3 0x69     ; IN token
+        cmp r0 r3
+        br nonzero idle
+        ldi r3 TOKEN&255
+        ldih r3 TOKEN>>8
+        cmp r1 r3
+        br nonzero idle
         say 3 3 3       ; turnaround
 """
     + USB_SYNC
@@ -239,12 +261,22 @@ more:   ld r0 r1 +
         say 2 2 1
         say 3
         wait voice
+        ldi r0 225      ; 60 us
+        timer set r0 watch
         state 1
         hunt 1 2
         sync 0 0
         read 8
         geth r0 pop
         geth r0 pop
+        timer set r0
+        br bad idle     ; no acknowledge: the host will ask again
+        swap r1 r0
+        ldi r2 0xff
+        and r1 r2
+        ldi r2 0xd2     ; ACK
+        cmp r1 r2
+        br nonzero idle
         out r0
         halt
 """
