@@ -85,4 +85,4 @@ USB low speed takes every packet with edges moved by up to 120 ns, in 40 of 40 t
 - The proofs cover the thread core, the voice and the matcher each on its own. The host port, the memories and the pin selection are only tested. The table of the speller is taken as any table that does not change while it is in use.
 - UART and I2C have no check sum, so noise on them can look like data. The chip reports a bad stop bit and the wear of each letter.
 - 10BASE-T receives in one direction for each voice. There are no link pulses and no collision handling.
-- The power drop report of the flow stops at the memories, for the official memory example too. The connection is confirmed by LVS, but the voltage drop is not measured.
+- The voltage drop is not measured. The connection of the power is. OpenROAD finds every shape of VGND connected, and no shape of VPWR left alone. It stops at VPWR with 18 marks, nine for each memory, where a stripe joins the two supply pins of the memory, `VDD!` and `VDDARRAY!`. Both belong to VPWR. The official memory example stops in the same place. LVS has no differences.

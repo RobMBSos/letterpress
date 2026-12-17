@@ -21,6 +21,8 @@ The clock is 60 MHz. The host is the RP2350 of the demo board, over SPI mode 0 a
 3. Set the run bit of the thread in control word 0.
 4. Exchange words with the program through the mailboxes in space 2.
 
+The chip loses its program when Tiny Tapeout selects another design, because the tile is powered down. Load the program and the alphabet again after each selection, and after a reset.
+
 To see what the chip does before you have one, open `docs/play.html` of the repository in a browser. It runs the Verilog of this chip.
 
 A first check without any wires: read control word 12. The answer is `4c50` hex.
@@ -36,4 +38,4 @@ A second check with one wire: join P8 out (`uo[2]`) to P8 in (`ui[3]`), load the
 - USB low speed: series resistors, and the 1.5 kilohm pull-up on D- when the chip is the device.
 - CAN: a transceiver.
 - 1-Wire and PS/2: pull-up resistors, and a level shifter if the device runs from 5 V.
-- 10BASE-T: a line driver, a line receiver and the transformer. The chip gives and takes logic levels.
+- 10BASE-T: a line driver, a line receiver and the transformer. The chip gives and takes logic levels. The standard asks for a clock within 100 ppm. The demo board that was measured runs at +92 ppm and others will differ, so for a link to real equipment drive the clock pin from its own 60 MHz oscillator.

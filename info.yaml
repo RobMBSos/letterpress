@@ -1,7 +1,7 @@
 # Tiny Tapeout project information
 project:
   title:        "Letterpress"
-  author:       ""
+  author:       "Roberto Medina"
   discord:      ""
   description:  "A protocol chip that you teach an alphabet of waveforms"
   language:     "SystemVerilog"
