@@ -1,0 +1,12 @@
+build/
+deps/
+runs/
+prototype-fable/
+test/sim_build/
+test/results.xml
+*.fst
+*.vcd
+__pycache__/
+.DS_Store
+test/gate_level_netlist.v
+test/results_gl.xml

@@ -1,0 +1,46 @@
+# Tiny Tapeout project information
+project:
+  title:        "Letterpress"
+  author:       ""
+  discord:      ""
+  description:  "A protocol chip that you teach an alphabet of waveforms"
+  language:     "SystemVerilog"
+  clock_hz:     60000000
+  tiles: "8x4"
+  top_module:  "tt_um_letterpress"
+  source_files:
+    - "project.sv"
+    - "host.sv"
+    - "core.sv"
+    - "voice.sv"
+    - "hear.sv"
+    - "memory.sv"
+    - "sram_bb.v"
+
+pinout:
+  ui[0]: "host SCK"
+  ui[1]: "host MOSI"
+  ui[2]: "host CS_n"
+  ui[3]: "P8 in"
+  ui[4]: "P9 in"
+  ui[5]: "P10 in"
+  ui[6]: "P11 in"
+  ui[7]: "P12 in"
+  uo[0]: "host MISO"
+  uo[1]: "host IRQ"
+  uo[2]: "P8 out"
+  uo[3]: "P9 out"
+  uo[4]: "P10 out"
+  uo[5]: "P11 out"
+  uo[6]: "P12 out"
+  uo[7]: "P13 out"
+  uio[0]: "P0"
+  uio[1]: "P1"
+  uio[2]: "P2"
+  uio[3]: "P3"
+  uio[4]: "P4"
+  uio[5]: "P5"
+  uio[6]: "P6"
+  uio[7]: "P7"
+
+yaml_version: 6
