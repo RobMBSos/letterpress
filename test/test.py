@@ -25,10 +25,13 @@ CLOCKS = []
 STORAGE = []
 
 
-def settle(dut, link):
+def settle(dut):
     """Real storage wakes up as 0 or 1, never as the unknown of the simulator. On the gates every
     flip-flop and latch starts at a random value, so nothing may depend on how the chip wakes up.
-    Only once for each chip: a cell that already holds a value would not follow the one set here."""
+    Both chips get their values at the first reset of the simulation, also the second chip that
+    most tests leave alone. Only then does the reset clear every flip-flop as it does in the real
+    chip: a value set on a flip-flop that was already reset stays on its output, through any later
+    reset, until the cell stores a different value."""
     if not GATES:
         return
     if not STORAGE:
@@ -36,7 +39,7 @@ def settle(dut, link):
         names = re.findall(r"^\s*sg13\w+_(?:s?df|dl[hl])\w+ (\w+) \(", text, re.M)
         STORAGE.extend([chip[name].Q for name in names] for chip in (dut.user_project, dut.peer))
         dut._log.info("%d storage cells in each chip start at random values", len(names))
-    for chip in STORAGE[: 1 + link]:
+    for chip in STORAGE:
         while chip:
             chip.pop().value = Deposit(random.getrandbits(1))
 
@@ -50,7 +53,7 @@ async def power_up(dut, ppm=0, link=0):
         CLOCKS[-1].start()
     dut.link.value = link
     dut.rst_n.value = dut.peer_rst_n.value = 0
-    settle(dut, link)
+    settle(dut)
     if GATES:
         dut.wake.value = random.getrandbits(32) | 1
     await ClockCycles(dut.clk, 10)

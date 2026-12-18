@@ -27,7 +27,8 @@ module tb;
   wire [7:0] low = (uio_oe & ~uio_out) | (peer_uio_oe & ~peer_uio_out) | (ext_oe & ~ext_o);
   assign bus = ~low & (high | pull);
   reg clash = 0;
-  always @(posedge clk) if (rst_n && peer_rst_n && |(high & low)) clash <= 1;
+  // A reset clears it, so that one failed test does not fail every test after it.
+  always @(posedge clk) if (!rst_n) clash <= 0; else if (peer_rst_n && |(high & low)) clash <= 1;
   wire [4:0] to_peer = uo_out[6:2];
   wire [4:0] to_chip = peer_uo[6:2];
 
