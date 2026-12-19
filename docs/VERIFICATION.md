@@ -2,7 +2,7 @@
 
 The chip has one property that makes it hard to check: it has no list of protocols. Its user draws them. So the tests do not only ask whether UART works. They ask whether any alphabet is said and heard as the manual says.
 
-## Six judges
+## Eight judges
 
 **1. A golden model written from the manual.** `model/letterpress.py` was written only from `docs/ISA.md`, by another AI model than the RTL, and without access to the RTL. Every open question of the manual is kept in `model/QUESTIONS.md` with its answer. These tests compare the two on random input:
 
@@ -33,6 +33,32 @@ The chip has one property that makes it hard to check: it has no list of protoco
 
 Two of the jobs have to fail, and do: a thread core with a planted fault, and a voice whose program breaks the rule about aborts. Others show that the conditions of a proof leave room for real work.
 
+**7. Decoders that are not ours.** The six judges above were all written for this chip, by the same people and the same AI models. The protocol decoders of the sigrok project were not. They are free software that engineers use every day to read real wires on a logic analyser. With `TAPES=yes` the test bench keeps what the 24 pins of the chip did at every clock, and `test/outside.py` gives each tape to `sigrok-cli`. The decoder has to print exactly what the test asked the chip to say: every byte, address, acknowledge, identifier and check sum. Nothing of ours takes part in the reading. `tools/judge.sh` runs both steps.
+
+| Protocol | Decoder | What it has to print |
+|---|---|---|
+| UART | `uart` | Every byte |
+| I2C, both roles | `i2c` | Start, address and direction, every byte with its acknowledge, repeated start, stop |
+| SPI, both roles, four modes | `spi` | Every word in both directions |
+| USB low speed, host and device | `usb_signalling`, `usb_packet` | Token with address and endpoint, data packet with every byte, handshake. A wrong check sum or sync adds a line |
+| CAN, 500 kb/s and 1 Mb/s | `can` | Identifier, short and long, kind of frame, length, every byte, check sum, acknowledge. A wrong check sum or a broken end of frame adds a warning |
+| JTAG | `jtag` | Every bit that went in and came out of both registers |
+| SWD | `swd` | Line reset, the switch from JTAG, every request, answer, word and wrong parity |
+| 1-Wire | `onewire_link`, `onewire_network` | Reset and presence, the command, every byte. A slot outside the times of the bus adds a warning |
+| PS/2 | `ps2` | Every byte of the keyboard, and the one with a wrong parity |
+| WS2812 strip | `rgb_led_ws281x` | The colour of every lamp |
+
+In one run they agree on 65 of 65 readings, on 55 tapes. 10BASE-T has no decoder there, so it stays with the first six judges.
+
+Where a decoder cannot follow, the tape says so and nothing is bent to fit:
+
+- The strip decoder takes the first falling edge it sees as the end of a bit. The wire of the chip is high before the pause that starts a picture, so the tape begins inside that pause.
+- The CAN decoder expects data bytes after the length of a remote frame, which has none. After the length of a remote frame nothing more is compared.
+- The PS/2 decoder reads the keyboard only. The command that the chip sends to the keyboard is judged by our own device.
+- The CAN decoder looks at 80 % of a bit, as controllers at these rates do. Its own default is 70 %, see below.
+
+**8. A sealed round.** The seeds of all tests above were ours. In the sealed round a public random number, which did not exist when the files were published, draws 256 line codes that nobody chose. The chip gets each one as an alphabet and has to say it tick by tick and hear it from a far end with its own clock. [SEALED.md](SEALED.md) has the rules, the rehearsals and the result. `tools/sealed.sh` runs it with any seed.
+
 All chip tests use the pins only. The same files run on the RTL and on the gates of the layout. There every flip-flop, latch and memory word starts at a random value, so no test can pass by depending on how the chip wakes up. The gates simulate about a hundred times slower, so there each test runs once. All 29 pass on the gates of the layout, in about 90 minutes of simulation.
 
 ## What each judge found
@@ -60,6 +86,9 @@ A test that never failed proves little. These errors were in the chip or in the 
 | Damaged signals | The USB host program acknowledged a packet with a wrong check sum. It now stays silent and reports it, and it no longer waits for ever for a device that does not answer |
 | Damaged signals | The USB device program answered every address and did not look at the check sum of the token. It now answers only its own |
 | Damaged signals | The CAN receiver waited for ever after a frame with a wrong check sum whose next bit was damaged too. The program now looks at every result before it waits for the next one |
+| sigrok CAN decoder | **At 1 Mb/s the chip acknowledged late.** Its dominant bit began 0.53 to 0.62 of a bit after the slot. The decoder looks at 70 % of a bit by default, and in one frame it saw no acknowledge. Our own nodes look at 81 % and had never noticed. The program now asks for the acknowledge two instructions earlier, see the margins |
+| sigrok SWD decoder | Our test wrote a random word to CTRL/STAT. Half of those words switch on overrun detection, and then a data phase follows a WAIT answer too. Our debug port from the standard did not know that rule. The test now keeps that bit off, and the limit is listed below |
+| Rehearsal of the sealed round | An alphabet that compares only two ticks of a cell lets the ear follow the wire one cell early. 13 of 100 drawn protocols were not heard. The chip does what the manual says. The manual now gives the rule for the alphabet: three compared ticks |
 | Gate level run | The test bench joined power pins that the netlist of this process does not have |
 | Gate level run | The test bench left the registers unknown at power-up, which no chip does. It now starts them at real values |
 | CAN receiver on the gates | The same for the memories: a test read words that nobody had written yet. The memories now wake up with random words, and the tests run again with them |
@@ -78,11 +107,22 @@ In the model, 1,514 byte frames of 10BASE-T with every edge moved at random:
 
 USB low speed takes every packet with edges moved by up to 120 ns, in 40 of 40 trials.
 
+The CAN acknowledge, measured on the pin of the chip from the tapes. The sender's clock is off by 0.3 % and the transceiver takes 60 ns each way at 1 Mb/s and 120 ns at 500 kb/s. 0 is the start of the acknowledge slot, in the frames that the chip acknowledges alone, three to nine frames for each number:
+
+| Rate | Before | Now |
+|---|---|---|
+| 500 kb/s | 0.04 to 0.06 of a bit | -0.05 to 0.03 of a bit |
+| 1 Mb/s | 0.53 to 0.62 of a bit | 0.32 to 0.50 of a bit |
+
+The ear decides between 75 % and 100 % of a bit, and the instructions between the two threads take about 18 clocks, which is 0.3 of a bit at 1 Mb/s. The acknowledge lasts 0.94 of a bit, so its end reaches into the delimiter that follows. A sender that looks at 75 % of a bit or later reads both correctly.
+
 ## What is not covered
 
 - Metastability is not simulated. Every input passes two flip-flops.
 - Simulation uses no analog levels. The line driver, the pull-ups and the transformer are outside.
 - The proofs cover the thread core, the voice and the matcher each on its own. The host port, the memories and the pin selection are only tested. The table of the speller is taken as any table that does not change while it is in use.
 - UART and I2C have no check sum, so noise on them can look like data. The chip reports a bad stop bit and the wear of each letter.
+- CAN at 1 Mb/s: the acknowledge can begin half a bit into its slot. A sender that looks earlier than 75 % of a bit, or a bus with slow transceivers, may miss it. At 500 kb/s it begins at the slot.
+- SWD: the program has no overrun detection. With that bit of CTRL/STAT on, a data phase follows WAIT and FAULT, and the program does not send it.
 - 10BASE-T receives in one direction for each voice. There are no link pulses and no collision handling.
 - The voltage drop is not measured. The connection of the power is. OpenROAD finds every shape of VGND connected, and no shape of VPWR left alone. It stops at VPWR with 18 marks, nine for each memory, where a stripe joins the two supply pins of the memory, `VDD!` and `VDDARRAY!`. Both belong to VPWR. The official memory example stops in the same place. LVS has no differences.
