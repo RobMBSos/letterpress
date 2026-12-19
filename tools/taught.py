@@ -475,9 +475,9 @@ tail:   read 7 crc
         mov r1 r1
         br nonzero mine
         getl r0 pop
-        br bad error    ; a letter that is no letter also drops the read behind it
+        signal GO       ; acknowledge at once: at 1 Mb/s every instruction is a fifteenth of a bit
+        br bad error    ; a broken delimiter: the error flag takes over from the acknowledge
         bnl 1 error
-        signal GO       ; acknowledge
         read 1 raw
         getl r0 pop
         br bad error
