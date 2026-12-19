@@ -10,3 +10,6 @@ __pycache__/
 .DS_Store
 test/gate_level_netlist.v
 test/results_gl.xml
+test/tapes/
+test/sealed/
+test/sealed.xml

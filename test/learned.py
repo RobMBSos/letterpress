@@ -10,6 +10,7 @@ from cocotb.triggers import Timer, with_timeout
 from cocotb.utils import get_sim_time
 
 import standards as s
+import tape as keep
 from chip import DATA, rounds
 from links import Pulls, Tape
 from test import power_up
@@ -40,10 +41,14 @@ async def led_strip(dut):
         await chip.load(0, t.LED_STRIP, {"BASE": 0, "WORDS": 12, "RESET": 1200})
         await chip.run(1)
         await Timer(20, "us")
+        assert output(dut, 8)(dut.uo_out.value) == 0, "the pause before the picture has not begun"
+        reel = await keep.start(dut)                                     # inside the pause, see docs/VERIFICATION.md
         tape = Tape(dut.uo_out, output(dut, 8))
         await chip.receive(0)
         await Timer(2, "us")
         assert s.led_bytes(tape.stop()) == colours
+        await Timer(60, "us")                                            # the pause that ends the picture
+        await keep.stop(dut, reel, "led_strip", [keep.leds(keep.sent(8), colours)])
 
 
 # ---- 1-Wire ---------------------------------------------------------------------------------------
@@ -107,13 +112,16 @@ async def one_wire(dut):
         await chip.load(0, t.ONE_WIRE, {"BASE": 0, "DQ": DQ})
         log = []
         device = cocotb.start_soon(thermometer(dut, rng, data, log)) if seed % 3 != 2 else None
+        reel = await keep.start(dut)
         await chip.run(1)
         if device is None:
             assert await chip.receive(0) == 0xFFFF
+            await keep.stop(dut, reel, "one_wire", [keep.one_wire(DQ)])
             continue
         got = bytes([await chip.receive(0) for _ in range(9)])
         assert log == [b"\xCC\xBE"] and got == data
         assert (await chip.receive(0) == 0) == (seed % 3 == 0)
+        await keep.stop(dut, reel, "one_wire", [keep.one_wire(DQ, b"\xCC\xBE", data)])
 
 
 # ---- PS/2 --------------------------------------------------------------------------------------------
@@ -154,7 +162,9 @@ async def ps2_host(dut):
                 bus.set(DAT, 1)
         assert heard[:10] == s.ps2_bits(order)[1:], f"{heard}"
         assert await chip.receive(0) == 0
-        for k, key in enumerate([0xFA, 0x1C, 0xF0, 0x1C, 0x5A, 0x00, 0xFF]):
+        reel = await keep.start(dut)
+        keys = [0xFA, 0x1C, 0xF0, 0x1C, 0x5A, 0x00, 0xFF]
+        for k, key in enumerate(keys):
             bits = s.ps2_bits(key)
             wrong = k == 4
             bits[9] ^= wrong
@@ -170,6 +180,7 @@ async def ps2_host(dut):
             await Timer(5, "us")
             assert bus.level(CLK) == 0, "the chip holds the clock until the host took the key"
             assert await chip.receive(0) == key | wrong << 8
+        await keep.stop(dut, reel, "ps2_host", [keep.ps2(CLK, DAT, keys, wrong=[4])])
 
 
 # ---- JTAG ----------------------------------------------------------------------------------------------
@@ -220,6 +231,7 @@ async def jtag(dut):
         await chip.load(0, t.JTAG, {"BASE": 0, "TMS": 10, "IR": 0x8888, "DR": new})
         watch = cocotb.start_soon(board())
         started = True
+        reel = await keep.start(dut)
         await chip.run(1)
         words = [await chip.receive(0) for _ in range(6)]
         assert words[0] | words[1] << 16 == near.identity
@@ -229,6 +241,8 @@ async def jtag(dut):
         assert (near.register, far.register) == (new & 255, new >> 8)
         assert near.state == far.state == "idle"
         watch.cancel()
+        shifts = [("DR", 64, 0, far.identity << 32 | near.identity), ("IR", 16, 0x8888, 0x8811), ("DR", 16, new, secrets[0] | secrets[1] << 8)]
+        await keep.stop(dut, reel, "jtag", [keep.jtag(keep.sent(8), keep.sent(9), keep.sent(10), keep.heard(8), shifts)])
         wires.value = 0x1F
 
 
@@ -275,9 +289,10 @@ async def swd(dut):
         await chip.write(DATA, 0, t.swd(8, DIO, 4e6))
         await chip.load(0, t.SWD, {"BASE": 0})
         watch = cocotb.start_soon(board())
+        reel = await keep.start(dut)
         await chip.run(1)
         assert await read(0) == (1, identity)
-        words = [rng.getrandbits(32), 0x50000000]
+        words = [rng.getrandbits(32) & ~1, 0x50000000]                   # bit 0 off: see "overrun" in docs/VERIFICATION.md
         assert await write(4, words[0]) == 1 and await write(8, words[1]) == 1
         assert await read(4) == (1, port.registers[0, 4])
         port.busy = 2
@@ -288,10 +303,16 @@ async def swd(dut):
         assert port.writes == [((0, 4), words[0]), ((0, 8), words[1])]
         assert port.mode == "idle" and dut.clash.value == 0
         watch.cancel()
+        there = port.registers[1, 12]
+        steps = [("IDCODE", "OK", identity), ("W CTRL/STAT", "OK", words[0]), ("W SELECT", "OK", words[1]),
+                 ("R CTRL/STAT", "OK", port.registers[0, 4]), ("R APc", "WAIT"), ("W AP4", "WAIT"), ("R APc", "OK", there),
+                 ("R APc", "OK", there, "wrong parity")]
+        await keep.stop(dut, reel, "swd", [keep.swd(keep.sent(8), DIO, steps)])
 
 
 # ---- CAN --------------------------------------------------------------------------------------------------
 CELLS, TX, RX = 128, 136, 152
+BUS = keep.heard(8)                                                     # the bus as the transceiver gives it to the chip
 
 
 class Bus:
@@ -381,12 +402,14 @@ async def can_sender(dut):
             remote = 4 if k == 3 else 0
             data = b"" if remote else data
             wanted.append(s.can_body(identifier, data, remote=remote))
+            reel = await keep.start(dut)
             await chip.write(DATA, TX, t.can_frame(identifier, data, remote))
             await chip.send(0, 1)
             assert await chip.receive(0) == 1, "not sent"
             for node, _ in nodes:
                 assert node.heard[-1:] == [(identifier, False, bool(remote), remote or len(data), data)], node.errors
                 assert len(node.heard) == k + 1 and not node.errors
+            await keep.stop(dut, reel, "can_sender", [keep.can(BUS, rate, [(identifier, False, remote, data, s.can_sum(wanted[-1]))])])
         # the same frames once more, from the edges of the chip alone
         trace = bus.stop()
         starts = [k for k in range(1, len(trace)) if trace[k][0] - trace[k - 1][0] > 7e9 / rate]
@@ -412,7 +435,9 @@ async def can_receiver(dut):
             remote = 3 if k == 2 else 0
             data = b"" if remote else some_data(rng, (8, 0, 0, 5, rng.randrange(9))[k])
             damaged = k == 4
-            node.waiting.append(s.can_body(identifier, data, long, remote))
+            body = s.can_body(identifier, data, long, remote)
+            reel = None if damaged else await keep.start(dut)
+            node.waiting.append(body)
             if damaged:
                 await bus.until(lambda: bus.level == 0)
                 await Timer(round(rng.uniform(3, 30) * 1e9 / rate), "ns")
@@ -426,6 +451,7 @@ async def can_receiver(dut):
             assert got == (identifier, long, bool(remote), remote or len(data), data), f"{got}"
             await bus.until(lambda: not node.waiting)
             assert bool(node.errors) == damaged, node.errors
+            await keep.stop(dut, reel, "can_receiver", [keep.can(BUS, rate, [(identifier, long, remote, data, s.can_sum(body))])])
         bus.stop()
 
 
@@ -444,6 +470,7 @@ async def can_arbitration(dut):
         other = mine ^ flip
         data, theirs = some_data(rng, 3), some_data(rng, 4)
         await Timer(60, "us")                                             # loads its alphabets, then 11 free bits
+        reel = await keep.start(dut)
         node.waiting.append(s.can_body(other, theirs))
         await chip.write(DATA, TX, t.can_frame(mine, data))
         await bus.until(lambda: len(third.heard) == 0 and bus.level == 0)
@@ -457,4 +484,6 @@ async def can_arbitration(dut):
         a, b = (mine, False, False, 3, data), (other, False, False, 4, theirs)
         assert third.heard == [b, *sorted([a, b])]
         assert not node.errors and not third.errors, f"{node.errors} {third.errors}"
+        frames = [(number, False, 0, what, s.can_sum(s.can_body(number, what))) for number, _, _, _, what in [b, *sorted([a, b])]]
+        await keep.stop(dut, reel, "can_arbitration", [keep.can(BUS, rate, frames)])
         bus.stop()

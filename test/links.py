@@ -12,6 +12,7 @@ from cocotb.triggers import Timer, with_timeout
 from cocotb.utils import get_sim_time
 
 import standards as s
+import tape as keep
 from chip import DATA, rounds
 from test import power_up
 import programs as p
@@ -180,6 +181,7 @@ async def usb_device(dut):
         await chip.load(0, p.USB_DEVICE, {"BASE": 0, "TOKEN": token})
         await chip.run(1)
         await Timer(30, "us")
+        reel = await keep.start(dut)
         dut._log.info(f"seed {seed}: host rate {100 * rate - 100:+.2f} %, shake {shake} ns")
         jitter = lambda: rng.uniform(-shake, shake)
         wave = s.usb_wave(s.usb_token(s.IN, address, endpoint), rate, jitter)
@@ -195,6 +197,7 @@ async def usb_device(dut):
         pid, rest = await chip.read(DATA, 80, 2)
         assert pid >> 8 == s.IN and rest & 0x7FF == address | endpoint << 7
         assert dut.clash.value == 0
+        await keep.stop(dut, reel, "usb_device", [keep.usb(0, 1, [f"IN ADDR {address} EP {endpoint}", keep.data_packet("DATA1", payload), "ACK"])])
 
 
 @cocotb.test()
@@ -213,6 +216,7 @@ async def usb_host(dut):
         token = int.from_bytes(s.bytes_of(s.usb_token(s.IN, address, endpoint)[8:]), "little")
         await chip.write(DATA, 0, p.usb_low_speed(0, 1))
         await chip.load(0, p.USB_HOST, {"BASE": 0, "TOKEN": token})
+        reel = await keep.start(dut)
         hear = cocotb.start_soon(usb_token_of_host(dut))
         await chip.run(1)
         pid, where, end = await with_timeout(hear, 300, "us")
@@ -228,6 +232,7 @@ async def usb_host(dut):
         assert await chip.receive(0) == 64 + len(payload) // 2 + 1
         assert low_bytes(await chip.read(DATA, 64, 4), len(payload)) == payload
         assert dut.clash.value == 0
+        await keep.stop(dut, reel, "usb_host", [keep.usb(0, 1, [f"IN ADDR {address} EP {endpoint}", keep.data_packet("DATA1", payload), "ACK"])])
 
 
 async def usb_token_of_host(dut):
@@ -319,6 +324,7 @@ async def i2c_controller(dut):
         data = [rng.randrange(256), rng.randrange(256)]
         await chip.write(DATA, 0, p.i2c_controller(SCL, SDA))
         await chip.load(0, p.I2C_CONTROLLER, {"BASE": 0})
+        reel = await keep.start(dut)
         tape = i2c_tape(dut)
         target = cocotb.start_soon(i2c_memory(dut, rng, 0x50 if present else 0x51, data, stretch))
         await chip.run(1)
@@ -330,6 +336,7 @@ async def i2c_controller(dut):
         assert s.i2c_transfers(s.i2c_events(tape.stop())) == [want]
         dut._log.info(f"seed {seed}: {'target present' if present else 'nobody there'}{', stretching' if stretch else ''}")
         assert dut.clash.value == 0
+        await keep.stop(dut, reel, "i2c_controller", [keep.i2c(SCL, SDA, [want])])
 
 
 async def i2c_read(bus, rng, address, count, again=False, stop=True):
@@ -403,6 +410,7 @@ async def i2c_target(dut):
         await chip.load(0, p.I2C_TARGET, {"BASE": 0, "SCL": SCL, "SDA": SDA, "FIRST": data[0], "SECOND": data[1]})
         await chip.run(1)
         await Timer(30, "us")
+        reel = await keep.start(dut)
         bus, tape = Pulls(dut), i2c_tape(dut)
         await Timer(1, "us")
         assert await i2c_read(bus, rng, 0x23, 2) == (False, [])
@@ -413,4 +421,5 @@ async def i2c_target(dut):
         events = s.i2c_events(tape.stop(), target=True)
         assert s.i2c_transfers(events) == [[(0x47, False)], read, [(0xA3, False)], read]
         assert dut.clash.value == 0
+        await keep.stop(dut, reel, "i2c_target", [keep.i2c(SCL, SDA, [[(0x47, False)], read, [(0xA3, False)], read], open_end=[2])])
         dut._log.info(f"seed {seed}: four transfers")

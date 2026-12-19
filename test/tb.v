@@ -41,6 +41,18 @@ module tb;
       .uio_in(bus), .uio_out(peer_uio_out), .uio_oe(peer_uio_oe), .ena(ena), .clk(peer_clk), .rst_n(peer_rst_n)
   );
 
+  // For judges that are not ours (outside.py). While `tape` is not zero, every clock of the first
+  // chip writes three bytes to tapes/<tape>.bin: the shared wires, its outputs and its inputs.
+  reg [15:0] tape = 0;
+  integer tape_file = 0;
+  always @(tape) begin
+    if (tape_file != 0) $fclose(tape_file);
+    tape_file = 0;
+    if (tape != 0) tape_file = $fopen($sformatf("tapes/%0d.bin", tape), "wb");
+  end
+  always @(posedge clk)
+    if (tape_file != 0) $fwrite(tape_file, "%c%c%c", bus, uo_out, {link ? to_chip : in, spi});
+
 `ifdef GL_TEST
   // Memory wakes up with arbitrary words, as it does on silicon, not with the unknown of the
   // simulator. A new `wake` fills both chips again, so no test can lean on an old word.

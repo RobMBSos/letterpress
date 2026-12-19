@@ -15,6 +15,7 @@ from cocotb.triggers import ClockCycles, FallingEdge, Timer
 
 from chip import CLOCK_PS, CONTROL, DATA, GATES, MAILBOX, PROGRAM, Chip, rounds
 import alphabet
+import tape as keep
 import programs as p
 from asm import assemble
 
@@ -914,6 +915,7 @@ async def link_test(dut, rng, ppm):
             names = dict(BASE=256 * n, WORDS32=15, TOKEN=token, SCL=2, SDA=3, FIRST=0x5A, SECOND=0xC3)
             size.append(await chip.load(n, source, names))
     dut._log.info(f"program words {size}")
+    reel = await keep.start(dut)
     await b.run(15)
     await Timer(30, "us")
     await a.run(15)
@@ -934,6 +936,11 @@ async def link_test(dut, rng, ppm):
     assert got == payload + crc16_usb(payload).to_bytes(2, "little")
     assert [await a.read(CONTROL, 3), await b.read(CONTROL, 3)] == [[0], [0]]
     assert dut.clash.value == 0
+    await keep.stop(dut, reel, "four_protocols", [
+        keep.uart(keep.sent(10), 115200, text),
+        keep.i2c(2, 3, [[(0x50 << 1 | 1, True), (0x5A, True), (0xC3, False)]]),
+        keep.usb(0, 1, ["IN ADDR 5 EP 1", keep.data_packet("DATA1", payload), "ACK"]),
+    ])
 
 
 @cocotb.test()
@@ -1039,6 +1046,7 @@ async def spi_controller(dut):
     """Against a plain shift register device, all four modes."""
     for mode in range(4):
         chip, _ = await power_up(dut)
+        reel = await keep.start(dut)
         await chip.write(DATA, 0, p.spi_controller(mode, 4, 5, 6, 2.5e6))
         await chip.load(0, p.SPI_CONTROLLER, {"BASE": 0, "CS": 7})
         device = cocotb.start_soon(spi_device(dut, mode, 0x1234ABCD))
@@ -1049,6 +1057,7 @@ async def spi_controller(dut):
         assert await device == 0xC0DE8001, f"mode {mode}"
         assert back == [0x1234, 0xABCD], f"mode {mode}: {back}"
         assert dut.clash.value == 0
+        await keep.stop(dut, reel, "spi_controller", [keep.spi(4, 5, 6, 7, mode, 16, [0xC0DE, 0x8001], [0x1234, 0xABCD])])
 
 
 async def spi_device(dut, mode, answer, width=32):
@@ -1097,10 +1106,13 @@ async def spi_target(dut):
         await chip.load(0, p.spi_target_program(mode), {"BASE": 0, "CS": 7, "SCK": 4})
         await chip.run(1)
         await Timer(40, "us")
+        reel = await keep.start(dut)
         for command in (0x9F, 0x06):
             got = await spi_master(dut, mode, command << 24, 32, round(500 / mhz))
             assert got & 0xFFFFFF == 0xEF4018, f"mode {mode}: {got:08x}"
             assert await chip.receive(0) & 255 == command, f"mode {mode}"
+        # The first byte of each answer leaves while the command arrives, so it may be anything.
+        await keep.stop(dut, reel, "spi_target", [keep.spi(4, 5, 6, 7, mode, 8, [0x9F, 0, 0, 0, 0x06, 0, 0, 0], [None, 0xEF, 0x40, 0x18] * 2)])
         dut.ext_oe.value = 0
     dut.pull.value = 0xFE
 
