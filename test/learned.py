@@ -11,10 +11,11 @@ from cocotb.utils import get_sim_time
 
 import standards as s
 import tape as keep
-from chip import DATA, rounds
+from chip import CLOCK_PS, DATA, rounds
 from links import Pulls, Tape
 from test import power_up
 import taught as t
+import picture
 
 
 def high_bytes(data):
@@ -49,6 +50,98 @@ async def led_strip(dut):
         assert s.led_bytes(tape.stop()) == colours
         await Timer(60, "us")                                            # the pause that ends the picture
         await keep.stop(dut, reel, "led_strip", [keep.leds(keep.sent(8), colours)])
+
+
+# ---- Recorder -------------------------------------------------------------------------------------
+
+async def recorded(dut, edges, pairs=440):
+    """Lets the chip record P8 while `edges` moves it. Gives the samples and when each edge was driven."""
+    chip, _ = await power_up(dut)
+    wires, driven = dut.__getattr__("in"), []
+
+    async def move():
+        async for wait, level in edges:
+            await Timer(wait, "ps")
+            wires.value = 0x1E | level
+            driven.append((get_sim_time("ps"), level))
+
+    await chip.write(DATA, 0, t.recorder(8))
+    await chip.load(0, t.RECORDER, {"BASE": 0, "WORDS": pairs})
+    wire = cocotb.start_soon(move())
+    await chip.run(1)
+    assert await chip.receive(0) == 64 + 2 * pairs, "the record is not full"
+    wire.cancel()
+    return picture.samples(await chip.read(DATA, 64, 2 * pairs)), driven
+
+
+@cocotb.test()
+async def recorder(dut):
+    """The chip keeps every sample of a wire that is not in step with its clock, 30 million a second."""
+    period = 2 * round(CLOCK_PS / 2)
+    sample = 2 * period                                                  # one sample in two clocks, see tools/taught.py
+    for seed in range(rounds(2)):
+        rng = random.Random(seed)
+
+        async def edges():
+            level = 1
+            while True:
+                level ^= 1
+                yield rng.randint(4 * period, 80 * period), level        # any length, so any phase
+
+        record, driven = await recorded(dut, edges())
+        seen, last = [], record[0]
+        for k, level in enumerate(record):
+            if level != last:
+                seen.append((k, level))
+                last = level
+        assert len(seen) > 400, f"{len(seen)} edges in the record"
+        # The first edges were driven before the record began: find the one that the record starts with.
+        gaps = [b[0] - a[0] for a, b in zip(seen, seen[1:8])]
+        for first in range(len(driven) - len(seen) + 1):
+            wire = [(b[0] - a[0]) / sample for a, b in zip(driven[first:], driven[first + 1 : first + 8])]
+            if driven[first][1] == seen[0][1] and all(abs(g - w) <= 1 for g, w in zip(gaps, wire)):
+                break
+        else:
+            raise AssertionError("the record does not begin like any part of the wire")
+        # Every edge of the record sits where the wire moved, within the one sample that sampling costs.
+        # Counted from the first edge, so a lost or an added sample anywhere would show.
+        for (k, level), (at, drove) in zip(seen, driven[first:]):
+            late = (k - seen[0][0]) * sample - (at - driven[first][0])
+            assert level == drove and abs(late) <= sample, f"edge at sample {k} is {late} ps from the wire"
+        dut._log.info(f"recorder: {len(record)} samples, {len(seen)} edges, each within one sample of the wire")
+
+
+@cocotb.test()
+async def wire_picture(dut):
+    """From three records the host reads the bit time of a wire and how much its edges shake."""
+    for seed in range(rounds(1)):
+        rng = random.Random(seed)
+        bit, shake = round(2e6 * (1 + rng.uniform(-3e-4, 3e-4))), rng.choice([10000, 20000, 40000])
+        stays = []
+        for _ in range(3):
+            async def edges():
+                level, at, was = 1, 0, 0
+                while True:
+                    level ^= 1
+                    at += bit
+                    now = at + round(rng.gauss(0, shake))
+                    yield now - was, level
+                    was = now
+
+            record, _ = await recorded(dut, edges())
+            stays += picture.runs(record)
+        # One reading over the three records: the stays are what counts, not their order.
+        joined = [1]
+        for level, n in stays:
+            joined += [level] * n
+        seen = picture.read(joined + [1 - joined[-1]] * 2, 2 * picture.CLOCK_NS)
+        low, high = seen["jitter"]
+        dut._log.info(
+            f"wire picture: bit {bit / 1000:.1f} ns read as {seen['bit']:.1f}, edges shaken by {shake / 1000:.0f} ns RMS "
+            f"read as {low:.1f} to {high:.1f}, {seen['single']} stays"
+        )
+        assert abs(seen["bit"] * 1000 / bit - 1) < 2e-3, "the bit time is more than 0.2 % off"
+        assert 0.75 * shake / 1000 < low < 1.2 * shake / 1000 and low <= high, "the shaking is read wrong"
 
 
 # ---- 1-Wire ---------------------------------------------------------------------------------------
@@ -487,3 +580,4 @@ async def can_arbitration(dut):
         frames = [(number, False, 0, what, s.can_sum(s.can_body(number, what))) for number, _, _, _, what in [b, *sorted([a, b])]]
         await keep.stop(dut, reel, "can_arbitration", [keep.can(BUS, rate, frames)])
         bus.stop()
+

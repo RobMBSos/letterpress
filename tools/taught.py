@@ -40,6 +40,40 @@ def led_strip(pin, clock=60e6):
     return voice(3, letters, PLAIN, rate=rate(2.4e6, clock), msb=True, track=False, say=(pin, 15))
 
 
+# ---- Recorder -------------------------------------------------------------------------------
+# One tick is one letter: 0 is a low wire and 1 is a high wire. A read of 32 bits is then 32 samples
+# of the wire, and reads that are queued one behind the other lose none, as long as a tick lasts two
+# clocks or more. With a tick on every clock the chip leaves out one tick between two reads. The loop
+# takes six instructions, 24 clocks, for at least 64 clocks of samples. When the memory is full the
+# host gets a word.
+RECORDER = (
+    BEGIN
+    + """
+        ldi r1 (BASE+64)&255
+        ldih r1 (BASE+64)>>8
+        ldi r2 WORDS&255
+        ldih r2 WORDS>>8
+        read 32
+more:   read 32         ; the next 32 samples are asked for before these are stored
+        getl r0
+        geth r3 pop
+        st r0 r1 +
+        st r3 r1 +
+        dbnz r2 more
+        out r1
+        halt
+"""
+)
+
+
+def recorder(pin, clocks=2, clock=60e6):
+    """One sample of a pin every `clocks` clocks. The first sample is bit 0 of the first word."""
+    if clocks < 2:
+        raise ValueError("a sample takes two clocks or more")
+    ticks = rate(clock / clocks, clock)
+    return voice(1, [("0", "x"), ("1", "x")], PLAIN, rate=ticks, most=0, track=False, hear=(pin, 15))
+
+
 # ---- 1-Wire ---------------------------------------------------------------------------------
 # One slot is one letter. A read is a written one in which the device holds the wire low.
 # Reads the nine bytes of a DS18B20 and gives them to the host, then 0 if their check sum is right.
