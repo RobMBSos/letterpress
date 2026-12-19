@@ -89,6 +89,7 @@ A test that never failed proves little. These errors were in the chip or in the 
 | sigrok CAN decoder | **At 1 Mb/s the chip acknowledged late.** Its dominant bit began 0.53 to 0.62 of a bit after the slot. The decoder looks at 70 % of a bit by default, and in one frame it saw no acknowledge. Our own nodes look at 81 % and had never noticed. The program now asks for the acknowledge two instructions earlier, see the margins |
 | sigrok SWD decoder | Our test wrote a random word to CTRL/STAT. Half of those words switch on overrun detection, and then a data phase follows a WAIT answer too. Our debug port from the standard did not know that rule. The test now keeps that bit off, and the limit is listed below |
 | Rehearsal of the sealed round | An alphabet that compares only two ticks of a cell lets the ear follow the wire one cell early. 13 of 100 drawn protocols were not heard. The chip does what the manual says. The manual now gives the rule for the alphabet: three compared ticks |
+| Recorder program, written after the layout | With letters of one tick and a tick on every clock, the chip leaves out one tick between two reads that follow each other. The model does not. The manual had the rule that a letter lasts two clocks only for saying, and now has it for hearing too. The recorder takes one sample in two clocks, and there no sample is lost: every edge of eight records, about 670 in each, sits within one sample of the wire |
 | Gate level run | The test bench joined power pins that the netlist of this process does not have |
 | Gate level run | The test bench left the registers unknown at power-up, which no chip does. It now starts them at real values |
 | CAN receiver on the gates | The same for the memories: a test read words that nobody had written yet. The memories now wake up with random words, and the tests run again with them |
@@ -116,6 +117,25 @@ The CAN acknowledge, measured on the pin of the chip from the tapes. The sender'
 
 The ear decides between 75 % and 100 % of a bit, and the instructions between the two threads take about 18 clocks, which is 0.3 of a bit at 1 Mb/s. The acknowledge lasts 0.94 of a bit, so its end reaches into the delimiter that follows. A sender that looks at 75 % of a bit or later reads both correctly.
 
+### The picture of a wire
+
+The recorder program keeps 14,080 samples of a pin, one every 33.3 ns. `tools/picture.py` reads from them the time of a bit and how much the edges shake. The chip records and the host counts.
+
+- Test `recorder`: a wire that moves at any moment, not in step with the clock. Every edge of the record is within one sample of where the wire moved, counted from the first edge, so one lost or added sample would show.
+- Test `wire_picture`: a wire of 500 kb/s with shaken edges, three records. Six runs read the bit time within 0.02 % and a shake of 10, 20 and 40 ns RMS as 10.2 to 14.6, 18.9 to 21.2 and 38.1 to 42.1.
+
+The reading is a pair. A sampler adds up to one sample of error to every edge. If the wire drifts against our clock that error is spread evenly and can be taken away, which gives the low number. If the wire is locked to our clock it cannot, which gives the high number. With an ideal sampler, 700 stays and 40 trials each:
+
+| True shake, RMS | Read on a drifting wire | Read on a locked wire |
+|---|---|---|
+| 0 ns | 0.0 to 3.2 | 0.0 |
+| 5 ns | 0.0 to 11.1 | 0.0 to 16.9 |
+| 10 ns | 8.5 to 14.9 | 2.6 to 17.3 |
+| 20 ns | 18.1 to 23.8 | 18.2 to 23.7 |
+| 40 ns | 37.7 to 45.9 | 37.7 to 45.4 |
+
+So it measures from about 20 ns, which is 1 % of a bit at 500 kb/s. Below 10 ns it says nothing. It needs stays of one bit in the data, and it cannot see how fast an edge rises.
+
 ## What is not covered
 
 - Metastability is not simulated. Every input passes two flip-flops.
@@ -124,5 +144,6 @@ The ear decides between 75 % and 100 % of a bit, and the instructions between th
 - UART and I2C have no check sum, so noise on them can look like data. The chip reports a bad stop bit and the wear of each letter.
 - CAN at 1 Mb/s: the acknowledge can begin half a bit into its slot. A sender that looks earlier than 75 % of a bit, or a bus with slow transceivers, may miss it. At 500 kb/s it begins at the slot.
 - SWD: the program has no overrun detection. With that bit of CTRL/STAT on, a data phase follows WAIT and FAULT, and the program does not send it.
+- Hearing letters of one tick with a tick on every clock: the chip and the model differ, see above. The manual rules the case out.
 - 10BASE-T receives in one direction for each voice. There are no link pulses and no collision handling.
 - The voltage drop is not measured. The connection of the power is. OpenROAD finds every shape of VGND connected, and no shape of VPWR left alone. It stops at VPWR with 18 marks, nine for each memory, where a stripe joins the two supply pins of the memory, `VDD!` and `VDDARRAY!`. Both belong to VPWR. The official memory example stops in the same place. LVS has no differences.

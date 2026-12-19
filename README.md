@@ -81,6 +81,7 @@ The chip was laid out with the five protocols above in mind. Then we froze it an
 | PS/2 | Host for a keyboard: commands, answers and keys | 54 |
 | 1-Wire | Reads a DS18B20 thermometer and checks its sum | 51 |
 | LED strip, WS2812 | Sends a picture | 25 |
+| Recorder | Keeps 14,080 samples of any pin, one every two clocks. [tools/picture.py](tools/picture.py) reads the bit time and the jitter of the wire from them | 16 |
 
 They are in [tools/taught.py](tools/taught.py). Each is tested against a device written from its standard or data sheet.
 
