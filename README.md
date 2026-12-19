@@ -82,6 +82,7 @@ The chip was laid out with the five protocols above in mind. Then we froze it an
 | 1-Wire | Reads a DS18B20 thermometer and checks its sum | 51 |
 | LED strip, WS2812 | Sends a picture | 25 |
 | Recorder | Keeps 14,080 samples of any pin, one every two clocks. [tools/picture.py](tools/picture.py) reads the bit time and the jitter of the wire from them | 16 |
+| Eight I2C memories | Eight memories of 128 bytes at eight addresses on one pair of wires, each with its own bytes and its own pointer, at 400 kHz without holding the clock | 110 |
 
 They are in [tools/taught.py](tools/taught.py). Each is tested against a device written from its standard or data sheet.
 
@@ -92,7 +93,7 @@ The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the
 - **A second chip, written from the manual only.** The golden model in `model/` was written without seeing the RTL. Random programs, random alphabets and shaken wires run on both, and every result is compared.
 - **Devices written from the standards only.** `test/standards.py` knows nine of the protocols and imports nothing of ours. It found an error that the chip and the model shared.
 - **Proofs.** No program in one thread can change what another thread does, or when. The matcher always reports the nearest letter. An abort lets go of the wires on the next clock. These hold for every program and every alphabet, not only for the ones we tried.
-- **Decoders that are not ours.** The sigrok decoders that engineers use on real logic analysers read the wires of the chip in ten protocols, and print what the tests asked for in 65 of 65 readings. They found a late CAN acknowledge that our own nodes had accepted.
+- **Decoders that are not ours.** The sigrok decoders that engineers use on real logic analysers read the wires of the chip in ten protocols, and print what the tests asked for in 67 of 67 readings. They found a late CAN acknowledge that our own nodes had accepted.
 - **A sealed round.** A public random number that did not exist when the files were published draws 256 line codes that nobody chose. The chip says and hears each one with the same two programs. In three rehearsals it passed 768 of 768. [docs/SEALED.md](docs/SEALED.md) has the rules, and `tools/sealed.sh "any words"` draws your own.
 - **Damaged signals.** Bursts, spikes, silences and cuts on 10BASE-T, USB and CAN. Nothing wrong is ever reported as good, and the next clean frame comes in.
 - **Everything goes through the pins**, so the same tests run on the gates of the finished layout.

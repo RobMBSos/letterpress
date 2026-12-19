@@ -29,7 +29,7 @@ A first check without any wires: read control word 12. The answer is `4c50` hex.
 
 A second check with one wire: join P8 out (`uo[2]`) to P8 in (`ui[3]`), load the UART sender in thread 0 and the UART receiver in thread 1, and send bytes to the mailbox of thread 0. They come back in the mailbox of thread 1.
 
-`tools/programs.py` holds working programs for UART, SPI controller and target in the four modes, I2C controller and target, a USB low speed host and device, and 10BASE-T in both directions. `tools/taught.py` adds CAN, JTAG, SWD, 1-Wire, a PS/2 host and LED strips, all written after the layout was finished. `test/` runs all of them.
+`tools/programs.py` holds working programs for UART, SPI controller and target in the four modes, I2C controller and target, a USB low speed host and device, and 10BASE-T in both directions. `tools/taught.py` adds CAN, JTAG, SWD, 1-Wire, a PS/2 host, LED strips, a recorder of a wire and eight I2C memories in one program, all written after the layout was finished. `test/` runs all of them.
 
 ## External hardware
 

@@ -47,8 +47,9 @@ Two of the jobs have to fail, and do: a thread core with a planted fault, and a 
 | 1-Wire | `onewire_link`, `onewire_network` | Reset and presence, the command, every byte. A slot outside the times of the bus adds a warning |
 | PS/2 | `ps2` | Every byte of the keyboard, and the one with a wrong parity |
 | WS2812 strip | `rgb_led_ws281x` | The colour of every lamp |
+| Eight I2C memories | `i2c`, `eeprom24xx` | Every write and read as a memory of the 24 series sees it, with the three address pins, the pointer and the bytes. A write past the end of a page adds a warning |
 
-In one run they agree on 65 of 65 readings, on 55 tapes. 10BASE-T has no decoder there, so it stays with the first six judges.
+In one run they agree on 67 of 67 readings, on 56 tapes. 10BASE-T has no decoder there, so it stays with the first six judges.
 
 Where a decoder cannot follow, the tape says so and nothing is bent to fit:
 
@@ -136,6 +137,29 @@ The reading is a pair. A sampler adds up to one sample of error to every edge. I
 
 So it measures from about 20 ns, which is 1 % of a bit at 500 kb/s. Below 10 ns it says nothing. It needs stays of one bit in the data, and it cannot see how fast an edge rises.
 
+### Eight memories on two wires
+
+One program of 110 words answers as eight I2C memories of 128 bytes, at the addresses 50 to 57 hex. Each has its own bytes and its own pointer, like eight 24C01 with different address pins. The clock is never held: at 400 kHz the next byte is found while the one before is on the wire.
+
+- Test `memories`: a controller with the shortest times of the standard writes and reads all eight. The same pointer is written in all of them, with different bytes. Writes go round inside a page of 8, reads go round the end of the memory. Every answer is compared with eight memories written from the data sheet. At the end the host reads the whole data memory: the bytes of the eight, their pointers, and that no other word moved. It passes on the design and on the gate netlist of the layout.
+- The sigrok decoder of 24xx memories reads the same wires. It prints every operation with its address pins, pointer and bytes, 154 lines in one run, all as asked.
+- Other devices on the wires: one that answers, with bytes that look like the address of a memory, and a controller that sends on after nobody answered. The chip leaves both wires alone.
+- Talk that is cut: a new start in the middle of an address, a stop in the middle of a written byte, a new start in the middle of a byte that is read, a stop where an answer is due. The cut byte is not written, and the next talk is answered as if nothing had happened.
+
+**Does the test notice a wrong program?** `python3 model/memories.py damage` makes one bit of the program wrong, runs three conversations on the model, and does that for every bit. The program has 1,760 bits. The chip reads 1,485 of them, by the table of the manual. With one of those wrong, 1,423 programs are caught. The other 62:
+
+| Programs | Why the test sees no difference |
+|---|---|
+| 16 | The bit is in a constant or a sum, and a shift throws it away afterwards, or it is above the tenth bit of an address |
+| 18 | The operation gives the same result at that place: OR for exclusive OR where no bit is shared, a call for a jump, the other half of a result that is not used, an increment of a register that is loaded next |
+| 6 | It turns on the check sum of `spell`, which I2C does not use |
+| 6 | It says letter 2 or 4 for letter 0. An empty letter holds the wire low too |
+| 9 | A branch lands a few words from its target. In every talk of the test the program then gets to the same place. We have no proof that it does in every possible talk |
+| 5 | The instruction is only needed when the alphabet is above word 255 of the data memory |
+| 2 | They rely on registers that are zero when a simulation starts. On silicon these would show |
+
+The first run of this caught 1,455 of 1,617. It showed four things. The test had no other device on the wires. It never cut a talk. The program held the clock without need, and it asked twice whether an answer was broken. The test got those cases and the program lost nine words.
+
 ## What is not covered
 
 - Metastability is not simulated. Every input passes two flip-flops.
@@ -144,6 +168,7 @@ So it measures from about 20 ns, which is 1 % of a bit at 500 kb/s. Below 10 ns 
 - UART and I2C have no check sum, so noise on them can look like data. The chip reports a bad stop bit and the wear of each letter.
 - CAN at 1 Mb/s: the acknowledge can begin half a bit into its slot. A sender that looks earlier than 75 % of a bit, or a bus with slow transceivers, may miss it. At 500 kb/s it begins at the slot.
 - SWD: the program has no overrun detection. With that bit of CTRL/STAT on, a data phase follows WAIT and FAULT, and the program does not send it.
+- The eight memories take a write at once. A real memory is silent for some milliseconds after one. The run with wrong programs is on the model, not on the gates.
 - Hearing letters of one tick with a tick on every clock: the chip and the model differ, see above. The manual rules the case out.
 - 10BASE-T receives in one direction for each voice. There are no link pulses and no collision handling.
 - The voltage drop is not measured. The connection of the power is. OpenROAD finds every shape of VGND connected, and no shape of VPWR left alone. It stops at VPWR with 18 marks, nine for each memory, where a stripe joins the two supply pins of the memory, `VDD!` and `VDDARRAY!`. Both belong to VPWR. The official memory example stops in the same place. LVS has no differences.
