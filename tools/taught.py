@@ -7,7 +7,7 @@ Each entry gives the source and the alphabet, like programs.py."""
 from math import ceil
 
 from alphabet import PLAIN, rate, voice
-from programs import BEGIN
+from programs import BEGIN, i2c_target as memories  # the memories listen as the I2C target does
 
 PARITY = 1 << 31    # a check sum of one bit is a parity bit: start with 0 for even, 1 for odd
 
@@ -72,6 +72,143 @@ def recorder(pin, clocks=2, clock=60e6):
         raise ValueError("a sample takes two clocks or more")
     ticks = rate(clock / clocks, clock)
     return voice(1, [("0", "x"), ("1", "x")], PLAIN, rate=ticks, most=0, track=False, hear=(pin, 15))
+
+
+# ---- Eight memories on two wires -------------------------------------------------------------
+# Eight I2C memories of 128 bytes, as eight 24C01 with their three address pins set to 0 to 7. Each
+# has its own contents and its own pointer. A write gives the pointer and then bytes, which stay
+# inside a page of 8. A read gives bytes from the pointer on, to the end of the memory and round.
+# The bytes are in the data memory from BASE+128, two in a word, the first in the high half, and the
+# pointers from BASE+64. A pointer counts bytes from the start of the data memory, so half of it is
+# the address of the word. BASE is a multiple of 64, up to 128.
+#
+# The clock is never held: the byte after the one on the wire is found while that one is sent.
+MEMORIES = (
+    BEGIN
+    + """
+        ldi r1 BASE+64
+        ldi r0 (2*BASE+256)&255
+        ldih r0 (2*BASE+256)>>8
+        ldi r3 128
+        ldi r2 8
+each:   st r0 r1 +          ; every memory points at its first byte
+        add r0 r3
+        dbnz r2 each
+idle:   wait break          ; an edge of SDA while SCL is high
+        pins r0
+        ldi r1 1<<SDA
+        and r0 r1
+        br nonzero idle     ; SDA went high: that was a stop
+        wait pin SCL 0
+        ldih r3 0xff
+        puth r3             ; eight ones: let the wire go and listen
+        spell 8 x
+        getl r0 pop
+        br bad idle
+        ldi r1 0xa0
+        xor r1 r0
+        shl r1 8
+        shr r1 12
+        br nonzero idle     ; the address does not begin with 1010: not for a memory
+        say 0               ; acknowledge
+        mov r2 r0
+        shl r2 12
+        shr r2 13           ; which of the eight
+        ldi r1 BASE+64
+        add r2 r1           ; r2 = where its pointer is
+        shl r0 15
+        br zero write
+        ld r1 r2            ; a read
+        call load
+        spell 8 x
+then:   call step
+        st r1 r2            ; the pointer moves on when its byte goes out
+        call load           ; the byte after this one, found before it is asked for
+        getl r0 pop
+        br bad idle
+        say 1 x             ; let the wire go and hear the answer
+        getl r0 pop
+        bnl 0 idle          ; not acknowledged, or a stop instead of an answer: that was the last byte
+        spell 8 x
+        jmp then
+write:  spell 8 x           ; the pointer comes first
+        getl r0 pop
+        br bad idle
+        say 0
+        spell 8 x           ; a byte, or a stop, or a new start
+        shl r0 9
+        shr r0 9
+        ld r1 r2
+        shr r1 7
+        shl r1 7
+        or r1 r0
+        st r1 r2            ; the pointer is set, inside this memory
+more:   getl r0 pop
+        br bad idle
+        say 0
+        spell 8 x
+        call store
+        jmp more
+
+load:   mov r0 r1           ; the byte at pointer r1 is the next to be sent
+        shr r0 1
+        ld r0 r0
+        mov r3 r1
+        shl r3 15
+        br zero first
+        swap r0 r0          ; the second byte of a word is its low half
+first:  puth r0
+        ret
+
+step:   mov r0 r1           ; moves pointer r1 to the next byte: after the last comes the first
+        addi r0 1
+        shl r0 9
+        shr r0 9
+        shr r1 7
+        shl r1 7
+        or r1 r0
+        ret
+
+store:  shl r0 8            ; keeps the byte in r0 and moves the pointer on
+        ld r3 r2
+        mov r1 r3
+        shr r1 1
+        ld r1 r1            ; the word as it is
+        shl r3 15
+        br zero high
+        shr r0 8
+        shr r1 8
+        shl r1 8
+        br always join
+high:   shl r1 8
+        shr r1 8
+join:   or r0 r1
+        ld r3 r2
+        mov r1 r3
+        shr r1 1
+        st r0 r1
+        mov r1 r3
+        addi r1 1
+        shl r1 13
+        shr r1 13
+        shr r3 3
+        shl r3 3
+        or r3 r1            ; after the last byte of a page comes its first
+        st r3 r2
+        ret
+"""
+)
+
+MEMORY, PAGE = 128, 8
+
+
+def memory_words(contents):
+    """The data words of some memories, given as bytes: 128 for each."""
+    return [contents[i] << 8 | contents[i + 1] for i in range(0, len(contents), 2)]
+
+
+def memory_bytes(words):
+    return bytes(half for word in words for half in (word >> 8, word & 255))
 
 
 # ---- 1-Wire ---------------------------------------------------------------------------------

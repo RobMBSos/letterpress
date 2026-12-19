@@ -12,7 +12,7 @@ from cocotb.utils import get_sim_time
 import standards as s
 import tape as keep
 from chip import CLOCK_PS, DATA, rounds
-from links import Pulls, Tape
+from links import SCL, SDA, Pulls, Talker, Tape, i2c_tape
 from test import power_up
 import taught as t
 import picture
@@ -142,6 +142,189 @@ async def wire_picture(dut):
         )
         assert abs(seen["bit"] * 1000 / bit - 1) < 2e-3, "the bit time is more than 0.2 % off"
         assert 0.75 * shake / 1000 < low < 1.2 * shake / 1000 and low <= high, "the shaking is read wrong"
+
+
+# ---- Eight memories on two wires ------------------------------------------------------------------
+
+class Memory:
+    """A 24C01 as its data sheet has it: 128 bytes, pages of 8, one pointer."""
+
+    def __init__(self, contents):
+        self.bytes, self.at = bytearray(contents), 0
+
+    def write(self, pointer, data):
+        self.at = pointer % t.MEMORY
+        for byte in data:
+            self.bytes[self.at] = byte
+            self.at = self.at - self.at % t.PAGE + (self.at + 1) % t.PAGE
+
+    def read(self, count):
+        data = []
+        for _ in range(count):
+            data.append(self.bytes[self.at])
+            self.at = (self.at + 1) % t.MEMORY
+        return data
+
+
+@cocotb.test()
+async def memories(dut):
+    """Eight memories answer on the same two wires. Each keeps its own bytes and its own pointer."""
+    base = 64                                                            # where the alphabet is in the data memory
+    place = base + 128                                                   # where the bytes of the memories are
+    for seed in range(rounds(1)):
+        rng = random.Random(seed)
+        chip, _ = await power_up(dut)
+        dut.peer_rst_n.value = 0
+        dut.ext_oe.value = 0
+        contents = bytes(rng.randrange(256) for _ in range(8 * t.MEMORY))
+        model = [Memory(contents[t.MEMORY * d : t.MEMORY * (d + 1)]) for d in range(8)]
+        before = [rng.randrange(65536) for _ in range(1024)]
+        before[base : base + 59] = t.memories(SCL, SDA)
+        before[place : place + 4 * t.MEMORY] = t.memory_words(contents)
+        await chip.write(DATA, 0, before)
+        size = await chip.load(0, t.MEMORIES, {"BASE": base, "SCL": SCL, "SDA": SDA})
+        await chip.run(1)
+        await Timer(30, "us")
+        reel = await keep.start(dut)
+        bus, tape = Pulls(dut), i2c_tape(dut)
+        talk = Talker(bus, rng)
+        await Timer(1, "us")
+        transfers, open_end, operations = [], [], []
+
+        async def write(d, pointer, data, stop=True, again=False):
+            """Sets the pointer of memory d and writes bytes there. Without bytes it is only the pointer."""
+            await talk.start(again)
+            answers = [await talk.send(byte) for byte in (0xA0 | d << 1, pointer, *data)]
+            assert all(answers), f"memory {d} did not take a write: {answers}"
+            transfers.append([(0xA0 | d << 1, True), (pointer, True), *((byte, True) for byte in data)])
+            model[d].write(pointer, data)
+            if stop:
+                await talk.stop()
+                operations.append((d, "write", pointer, data) if data else (d, "point"))
+            else:
+                open_end.append(len(transfers) - 1)
+
+        async def read(d, count, pointer=None, again=False):
+            """Reads from the pointer of memory d, after setting it if one is given."""
+            if pointer is not None:
+                await write(d, pointer, [], stop=False, again=again)
+            await talk.start(again or pointer is not None)
+            assert await talk.send(0xA1 | d << 1), f"memory {d} did not answer to a read"
+            got, want = [await talk.take(int(k == count - 1)) for k in range(count)], model[d].read(count)
+            assert got == want, f"memory {d} gave {got}, in it is {want}"
+            await talk.stop()
+            transfers.append([(0xA1 | d << 1, True), *((byte, k < count - 1) for k, byte in enumerate(want))])
+            operations.append((d, "now", want[0]) if pointer is None else (d, "read", pointer, want))
+
+        async def call(address, write_bit=0):
+            """An address and a stop. Gives whether somebody answered."""
+            await talk.start()
+            answered = await talk.send(address << 1 | 1 - write_bit)
+            await talk.stop()
+            transfers.append([(address << 1 | 1 - write_bit, answered)])
+            return answered
+
+        # The same pointer in all eight, with different bytes: nobody may write into a neighbour.
+        shared, wrote = rng.randrange(t.MEMORY), {}
+        for d in rng.sample(range(8), 8):
+            pointer = shared if d & 1 else rng.randrange(256)
+            wrote[d] = pointer, [rng.randrange(256) for _ in range(rng.choice([1, 2, 3, 5, 8]))]
+            await write(d, *wrote[d])
+        for d in rng.sample(range(8), 8):
+            pointer, data = wrote[d]
+            start = (pointer - pointer % t.PAGE) % t.MEMORY          # the page that was written, from its first byte
+            await read(d, rng.randrange(2, 7), start + rng.randrange(t.PAGE - 3))
+        # Past the end of a page a write goes round, past the end of the memory a read goes round.
+        d, e, f = rng.sample(range(8), 3)
+        await write(d, 8 * rng.randrange(16) + 5, [rng.randrange(256) for _ in range(6)])
+        await write(e, 8 * rng.randrange(16) + 2, [rng.randrange(256) for _ in range(10)])
+        await read(d, 5, model[d].at - model[d].at % t.PAGE)
+        await read(e, 4, 126)
+        await read(e, 1)                                              # goes on where the last read ended
+        await read(e, 1)
+        await write(f, 77, [])                                        # a pointer and no bytes
+        await read(f, 1)
+        # An address that is nobody's, and one of ours that is only called.
+        for address in (0x58, 0x4F, 0x28 | d):
+            assert not await call(address), f"somebody answered to {address:02x}"
+            operations.append((address & 7, "nobody"))
+        assert await call(0x50 + f, write_bit=1)
+        operations.append((f, "probe"))
+        await read(f, 1)                                              # the call moved nothing
+
+        events = s.i2c_events(tape.stop(), target=True)
+        assert s.i2c_transfers(events) == transfers
+        assert dut.clash.value == 0
+        await keep.stop(dut, reel, "memories", [keep.i2c(SCL, SDA, transfers, open_end=open_end), keep.eeprom(SCL, SDA, operations)])
+
+        # What a decoder of memories could not follow: other devices on the wires, and talk that is cut.
+        tape, pulled = i2c_tape(dut), []
+
+        async def watch():
+            while True:
+                pulled.append(int(dut.uio_oe.value) >> SCL & 3)
+                await dut.uio_oe.value_change
+
+        nobody = [a for a in range(8, 120) if a >> 3 != 10]
+        await Timer(1, "us")
+        for step in range(2):
+            d, e = rng.sample(range(8), 2)
+            pointer = rng.randrange(t.MEMORY)
+            # Another device is called and answers. Its bytes look like calls for a memory. The chip stays silent.
+            watcher = cocotb.start_soon(watch())
+            await talk.start()
+            await talk.send(rng.choice(nobody) << 1, answer=0)
+            for _ in range(3):
+                await talk.send(rng.choice([0xA0 | rng.randrange(16), rng.randrange(256)]), answer=0)
+            watcher.cancel()
+            await read(d, 2, again=True)                              # and then, without a stop, a memory
+            # Nobody answers and the controller sends on all the same. Counted from the missing answer,
+            # its bytes look like a call for a memory.
+            watcher = cocotb.start_soon(watch())
+            await talk.start()
+            assert not await talk.send(rng.choice(nobody) << 1 | 1)
+            for _ in range(2):
+                assert not await talk.send(0x40 | rng.randrange(32))
+            await talk.stop()
+            watcher.cancel()
+            assert not any(pulled), "the chip pulled a wire while others talked"
+            # A new start in the middle of an address. The talk that follows is the one that counts.
+            await talk.start()
+            for k in range(rng.randrange(1, 8)):
+                await talk.bit((0xA1 | d << 1) >> 7 - k & 1)
+            await read(e, 2, pointer, again=True)
+            # A stop in the middle of a byte: the byte is not written.
+            data = [rng.randrange(256) for _ in range(2)]
+            await write(d, pointer, data, stop=False)
+            for k in range(rng.randrange(1, 8)):
+                await talk.bit(rng.randrange(2))
+            await talk.stop()
+            # A new start in the middle of a byte that is read. The wire must be high for that, so the byte is 255.
+            await write(d, pointer, [255])
+            await write(d, pointer, [], stop=False)
+            await talk.start(again=True)
+            assert await talk.send(0xA1 | d << 1)
+            for k in range(rng.randrange(1, 8)):
+                assert await talk.bit(1), "a zero in a byte that is 255"
+            model[d].read(1)                                          # the pointer moved when the byte began
+            await read(e, 1, again=True)
+            # A stop where the answer to a byte is due.
+            await talk.start()
+            assert await talk.send(0xA1 | e << 1)
+            got, want = await talk.take(None), model[e].read(1)
+            assert got == want[0], f"memory {e} gave {got}, in it is {want}"
+            await talk.stop()
+            await read(d, 3)
+        s.i2c_events(tape.stop(), target=True)                           # the limits of the standard, also here
+        assert dut.clash.value == 0
+
+        # The host sees the same bytes, every pointer is where its memory left it, and nothing else moved.
+        after = await chip.read(DATA, 0, 1024)
+        assert t.memory_bytes(after[place : place + 4 * t.MEMORY]) == b"".join(bytes(m.bytes) for m in model), "the data memory does not hold what was written"
+        assert [p - 2 * place - t.MEMORY * d for d, p in enumerate(after[base + 64 : base + 72])] == [m.at for m in model]
+        rest = [k for k in range(1024) if not (base + 64 <= k < base + 72 or place <= k < place + 4 * t.MEMORY)]
+        assert all(after[k] == before[k] for k in rest), "a word that is not of the memories was changed"
+        dut._log.info(f"seed {seed}: {len(transfers)} transfers with eight memories, a program of {size} words")
 
 
 # ---- 1-Wire ---------------------------------------------------------------------------------------

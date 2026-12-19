@@ -50,6 +50,37 @@ def i2c(scl, sda, transfers, open_end=()):
     return {"stack": [["i2c", {"scl": scl, "sda": sda}]], "show": show, "expect": expect}
 
 
+def eeprom(scl, sda, operations, page=8):
+    """What the decoder of 24xx memories prints for each operation: the three address pins, then the operation.
+
+    An operation is (pins, "write", pointer, bytes), (pins, "read", pointer, bytes), (pins, "now", byte),
+    (pins, "point") for a pointer and nothing more, (pins, "probe") for an address and nothing more,
+    or (pins, "nobody"). A random read names its pins twice, once for each start."""
+    expect = []
+    for pins, kind, *rest in operations:
+        named = [f"Address bit {k}: {pins >> k & 1}" for k in (2, 1, 0)]
+        expect += named
+        if kind == "nobody":
+            expect.append("Warning: No reply from slave!")
+        elif kind == "probe":
+            expect.append("Warning: Slave replied, but master aborted!")
+        elif kind == "point":
+            pass
+        elif kind == "now":
+            expect.append(f"Current address read: {rest[0]:02X}")
+        else:
+            pointer, data = rest
+            size = f"addr={pointer:02X}, {len(data)} byte{'s' if len(data) > 1 else ''}"
+            what = {"write": ("Byte write", "Page write"), "read": ("Random access read", "Sequential random read")}[kind][len(data) > 1]
+            expect += (named if kind == "read" else []) + [f"{what} ({size}): {' '.join(f'{b:02X}' for b in data)}"]
+            if kind == "write" and len(data) > page:
+                expect.append(f"Warning: Wrote {len(data)} bytes but page size is only {page} bytes!")
+            if kind == "write" and len(data) > 1 and pointer // page != (pointer + len(data) - 1) // page:
+                expect.append(f"Warning: Page write crossed page boundary from page {pointer // page} to {(pointer + len(data) - 1) // page}!")
+    show = "eeprom24xx=address-pin:byte-write:page-write:cur-addr-read:random-read:seq-random-read:warnings"
+    return {"stack": [["i2c", {"scl": scl, "sda": sda}], ["eeprom24xx", {"chip": "generic"}]], "show": show, "expect": expect}
+
+
 def spi(clk, mosi, miso, cs, mode, size, sent, back):
     """Two readings of one bus: the words to the device and the words from it. None is a word that may be anything."""
     wires = {"clk": clk, "mosi": mosi, "miso": miso, "cs": cs, "cpol": mode >> 1, "cpha": mode & 1, "wordsize": size}
