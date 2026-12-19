@@ -51,7 +51,10 @@ module voice (
   reg  [31:0]  mask;
   reg  [7:0]   audible;
   reg  [3:0]   calm;
+  // Bit 15 of c0 and bits 9:8 of c1 are spare: they can be written and nothing reads them.
+  /* verilator lint_off UNUSEDSIGNAL */
   reg  [15:0]  rate, c0, c1, pins, poly_l, poly_h, residue_l, residue_h;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   // A latch opens in the low half of the clock after the write, with stable address and data.
   reg        we_q;
@@ -133,7 +136,10 @@ module voice (
   reg  [3:0]  st_tx, st_rx;
   reg  [31:0] tx, rx, tx_next;
   // Table rows are registered, so a letter must last at least two clocks.
+  // Bit 15 of a table row is spare.
+  /* verilator lint_off UNUSEDSIGNAL */
   reg  [15:0] row, row_h;
+  /* verilator lint_on UNUSEDSIGNAL */
   always @(posedge clk) begin
     row   <= spelling[st_tx*16+:16];
     row_h <= spelling[st_rx*16+:16];

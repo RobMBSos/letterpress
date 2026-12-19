@@ -137,7 +137,10 @@ module core (
   reg  [2:0]  f_seen, f_last;
   reg  [5:0]  f_n;
   reg  [15:0] m;                   // what MOVE brings
+  // Only the sign of the difference is used: bit 15 is clear once the timer has reached its mark.
+  /* verilator lint_off UNUSEDSIGNAL */
   wire [15:0] age = now - due[pre];
+  /* verilator lint_on UNUSEDSIGNAL */
   wire [1:0]  pre_b = p_data[15:12] == 4'd14 ? p_data[1:0] : p_data[9:8];
   always @(posedge clk) begin
     a <= r[{pre, p_data[11:10]}];
