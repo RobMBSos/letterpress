@@ -339,61 +339,80 @@ async def i2c_controller(dut):
         await keep.stop(dut, reel, "i2c_controller", [keep.i2c(SCL, SDA, [want])])
 
 
-async def i2c_read(bus, rng, address, count, again=False, stop=True):
-    """A controller at the fastest timing of the standard: 1.3 us low, 0.6 us high."""
+class Talker:
+    """An I2C controller in single steps, at the fastest timing of the standard: 1.3 us low, 0.6 us high."""
 
-    async def bit(value):
-        await Timer(rng.randrange(1, 800), "ns")
-        bus.set(SDA, value)
-        left = fall + s.LOW - get_sim_time("ns")
+    def __init__(self, bus, rng):
+        self.bus, self.rng, self.fall = bus, rng, 0
+
+    async def bit(self, value):
+        await Timer(self.rng.randrange(1, 800), "ns")
+        self.bus.set(SDA, value)
+        left = self.fall + s.LOW - get_sim_time("ns")
         await Timer(max(1, round(left)), "ns")
-        return await high()
+        return await self.high()
 
-    async def high():
-        nonlocal fall
-        bus.set(SCL, 1)
+    async def high(self):
+        """Lets the clock go, waits until it is high, and gives SDA at the end of the high time."""
+        self.bus.set(SCL, 1)
         await Timer(1, "ps")
-        await bus.wait(SCL, 1)
+        await self.bus.wait(SCL, 1)
         await Timer(s.HIGH - 1, "ns")
-        level = bus.level(SDA)
+        level = self.bus.level(SDA)
         await Timer(2, "ns")
-        bus.set(SCL, 0)
-        fall = get_sim_time("ns")
+        self.bus.set(SCL, 0)
+        self.fall = get_sim_time("ns")
         return level
 
-    if again:                                                           # repeated start
-        await Timer(400, "ns")
-        bus.set(SDA, 1)
-        await Timer(1000, "ns")
-        bus.set(SCL, 1)
-        await Timer(1, "ps")
-        await bus.wait(SCL, 1)
-        await Timer(s.SETUP_START + 1, "ns")
-    bus.set(SDA, 0)
-    await Timer(s.HOLD_START + 1, "ns")
-    bus.set(SCL, 0)
-    fall = get_sim_time("ns")
-    heard = []
-    for k in range(7, -1, -1):
-        await bit((address << 1 | 1) >> k & 1)
-    present = not await bit(1)
-    if present:
-        for n in range(count):
-            byte = 0
-            for _ in range(8):
-                byte = byte << 1 | await bit(1)
-            await bit(n == count - 1)
-            heard.append(byte)
-    if stop:
+    async def start(self, again=False):
+        if again:                                                       # repeated start
+            await Timer(400, "ns")
+            self.bus.set(SDA, 1)
+            await Timer(1000, "ns")
+            self.bus.set(SCL, 1)
+            await Timer(1, "ps")
+            await self.bus.wait(SCL, 1)
+            await Timer(s.SETUP_START + 1, "ns")
+        self.bus.set(SDA, 0)
+        await Timer(s.HOLD_START + 1, "ns")
+        self.bus.set(SCL, 0)
+        self.fall = get_sim_time("ns")
+
+    async def stop(self):
         await Timer(300, "ns")
-        bus.set(SDA, 0)
+        self.bus.set(SDA, 0)
         await Timer(1100, "ns")
-        bus.set(SCL, 1)
+        self.bus.set(SCL, 1)
         await Timer(1, "ps")
-        await bus.wait(SCL, 1)
+        await self.bus.wait(SCL, 1)
         await Timer(s.SETUP_STOP + 1, "ns")
-        bus.set(SDA, 1)
+        self.bus.set(SDA, 1)
         await Timer(s.FREE + 1, "ns")
+
+    async def send(self, byte, answer=1):
+        """One byte. True if it was acknowledged. With answer 0 the controller plays a device that acknowledges."""
+        for k in range(7, -1, -1):
+            await self.bit(byte >> k & 1)
+        return not await self.bit(answer)
+
+    async def take(self, last):
+        """One byte from a target. `last` is the answer to it: 0 for more, 1 for no more, None for no answer at all."""
+        byte = 0
+        for _ in range(8):
+            byte = byte << 1 | await self.bit(1)
+        if last is not None:
+            await self.bit(last)
+        return byte
+
+
+async def i2c_read(bus, rng, address, count, again=False, stop=True):
+    """Reads `count` bytes from a target. Gives whether it answered, and the bytes."""
+    talk = Talker(bus, rng)
+    await talk.start(again)
+    present = await talk.send(address << 1 | 1)
+    heard = [await talk.take(int(n == count - 1)) for n in range(count)] if present else []
+    if stop:
+        await talk.stop()
     return present, heard
 
 
