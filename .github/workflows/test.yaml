@@ -9,9 +9,9 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install iverilog
+      - name: Install iverilog and the sigrok decoders
         shell: bash
-        run: sudo apt-get update && sudo apt-get install -y iverilog
+        run: sudo apt-get update && sudo apt-get install -y iverilog sigrok-cli
 
       # Set Python up and install cocotb
       - name: Setup python
@@ -27,9 +27,13 @@ jobs:
         run: |
           cd test
           make clean
-          make
+          make TAPES=yes
           # make will return success even if the tests fail, so check results.xml for failed tests
           python -m cocotb_tools.check_results results.xml
+
+      # Decoders that are not ours read what the wires of the chip did (docs/VERIFICATION.md, judge 7)
+      - name: Outside judges
+        run: python test/outside.py
 
       - name: Test Summary
         uses: test-summary/action@v2.6
