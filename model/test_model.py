@@ -116,6 +116,11 @@ class Protocols(unittest.TestCase):
         self.assertEqual([x & 255 for x in got[:2]], [0xa5, 0x38])
         self.assertEqual(got[2] & 3, 3)
 
+    def test_memories(self):
+        # Eight I2C memories in one program: every kind of talk once, then some at random.
+        import memories
+        self.assertGreater(memories.conversation(0, len(memories.KINDS) + 6), 50000)
+
 
 def advance(m, clocks=4, pins=HIGH):
     for _ in range(clocks):

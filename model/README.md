@@ -37,6 +37,18 @@ print(m.clocks, [t.pc for t in m.threads], levels, driven)
 '
 ```
 
+## Eight memories
+
+`memories.py` runs the program of eight I2C memories (`tools/taught.py`) on the model, against a
+controller that moves the two wires clock by clock. The second command makes one bit of the program
+wrong, for every bit in turn, and counts how many of these programs the test catches. It takes a few
+minutes on all cores.
+
+```sh
+python3 -B model/memories.py 5
+python3 -B model/memories.py damage
+```
+
 ## Clock interface
 
 * Call `step(pins, ui=4)` once per clock. Supply resolved physical inputs
