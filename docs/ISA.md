@@ -84,6 +84,7 @@ Tick codes: 00 low, 01 high, 10 released (x), 11 released and waiting (w).
 - w also stops time: the tick does not end until the input of the same wire reads high. Time starts again from zero at that moment. Letters with w need at least two clocks per tick.
 - A letter lasts at least two clocks, so a letter of one tick needs a tick of two clocks or more.
 - When a command ends and no other follows, the wires keep the level of the last tick.
+- Clocks between a thread and its voice. The first letter of a command that speaks, given to an idle voice, is on the wire 4 clocks after the pin of a PIN instruction in the same slot would move. After the last letter it said, a voice stays busy for the lag of word 53 and up to 4 clocks more. A thread sees a result 2 clocks after the letter that ended it was judged.
 - After reset and after an abort both wires are released.
 - SPELL: for each letter, the table row of the sending state gives letter and next state for the next data bit. If take is 0, the row is used as for the current bit but the bit is not used up, and the CRC does not move. Letters of rows without take that follow the last bit still belong to the command: USB needs its stuffed zero also at the end of a packet. A table must not go round for ever without take. With [4] the data bits come from the CRC register, bit 31 first, inverted if word 49 [14] is set, and the register moves with zeros.
 - Data order: bit 0 of the send buffer first, or bit 31 first if word 49 [13] is set. The buffer is copied when the command leaves the queue.

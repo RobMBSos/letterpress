@@ -95,14 +95,16 @@ The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the
 - **Proofs.** No program in one thread can change what another thread does, or when. The matcher always reports the nearest letter. An abort lets go of the wires on the next clock. These hold for every program and every alphabet, not only for the ones we tried.
 - **Decoders that are not ours.** The sigrok decoders that engineers use on real logic analysers read the wires of the chip in ten protocols, and print what the tests asked for in 67 of 67 readings. They found a late CAN acknowledge that our own nodes had accepted.
 - **A sealed round.** A public random number that did not exist when the files were published draws 256 line codes that nobody chose. The chip says and hears each one with the same two programs. In three rehearsals it passed 768 of 768. [docs/SEALED.md](docs/SEALED.md) has the rules, and `tools/sealed.sh "any words"` draws your own.
+- **The same pins, twice.** `tools/five.sh` needs only Node and Python and takes less than a minute. A seed draws an alphabet, the chip says and hears bytes on clean and on damaged wires and sends a 10BASE-T frame, and the model gets the same pins. With 40 seeds they agree on 71 million clocks, 199,478 letters and every word. The 33 bytes that damage turned into other valid bytes are printed, wire by wire.
 - **Damaged signals.** Bursts, spikes, silences and cuts on 10BASE-T, USB and CAN. Nothing wrong is ever reported as good, and the next clean frame comes in.
 - **Everything goes through the pins**, so the same tests run on the gates of the finished layout.
 
 ## Run it
 
-Docker is the only thing to install.
+Node and Python are enough for the first line. For the others, Docker is the only thing to install.
 
 ```sh
+tools/five.sh 4                 # chip and model on the same pins, less than a minute, no Docker
 tools/test.sh                  # every test, in Verilator
 tools/test.sh four_protocols   # one test
 tools/judge.sh                 # every test, then the sigrok decoders read the wires

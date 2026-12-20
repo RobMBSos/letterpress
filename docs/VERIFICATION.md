@@ -4,7 +4,7 @@ The chip has one property that makes it hard to check: it has no list of protoco
 
 ## Eight judges
 
-**1. A golden model written from the manual.** `model/letterpress.py` was written only from `docs/ISA.md`, by another AI model than the RTL, and without access to the RTL. Every open question of the manual is kept in `model/QUESTIONS.md` with its answer. These tests compare the two on random input:
+**1. A golden model written from the manual.** `model/letterpress.py` was written only from `docs/ISA.md`, by another AI model than the RTL, and without access to the RTL. Four numbers of clocks at the top of the file were measured on the chip later, see [the same pins, twice](#the-same-pins-twice). Every open question of the manual is kept in `model/QUESTIONS.md` with its answer. These tests compare the two on random input:
 
 | Test | What is random | What is compared |
 |---|---|---|
@@ -160,6 +160,41 @@ One program of 110 words answers as eight I2C memories of 128 bytes, at the addr
 
 The first run of this caught 1,455 of 1,617. It showed four things. The test had no other device on the wires. It never cut a talk. The program held the clock without need, and it asked twice whether an answer was broken. The test got those cases and the program lost nine words.
 
+### The same pins, twice
+
+`tools/five.sh` is a check that a visitor can run in less than a minute. It needs Node and Python and nothing else. The chip is the Verilog of `src/`, as `docs/play.html` holds it. A seed draws everything, so `tools/five.sh 4` is the same run for everybody.
+
+1. The seed draws an alphabet that nobody chose: two to four cells of four to eight ticks, on one or two wires, at 6 to 16 clocks for a tick.
+2. The chip says bytes with it and hears itself, on clean wires, on wires with 1 % of the ticks turned over, and with 4 %. Every edge is late by some clocks and the sender runs 0.5 % fast.
+3. The chip sends one 10BASE-T frame from the seed. `test/standards.py` reads it by the rules of the standard, and the check sequence comes from zlib.
+4. Four threads are started and fed at each of the four clocks of a turn. Their instructions move pins, so the pins show the clock in which each instruction ran.
+5. Every pin of every clock goes to a file. `model/replay.py` gives the model the same input pins and compares.
+
+What is compared: the wires at every clock, every letter that the chip judged with its number of wrong ticks, and every word that the host read. With the seeds 1 to 40 that is 71 million clocks, 199,478 letters, 394,399 words and 40 frames. Chip and model agree on all of them.
+
+| Wires | Bytes said | Right | Refused | Wrong |
+|---|---|---|---|---|
+| Clean | 2,560 | 2,560 | 0 | 0 |
+| 1 % of the ticks turned over | 15,887 | 15,538 | 348 | 1 |
+| 4 % of the ticks turned over | 7,932 | 5,437 | 2,463 | 32 |
+
+**The 33 wrong bytes are shown, not hidden.** These alphabets have no check sum. When the damage turns one letter into another one that the alphabet allows, no receiver can know. The report prints one such byte with its wires, tick by tick, as the chip said them and as they came back.
+
+**Wear and doubt.** The chip reports the wear of a byte: the wrong ticks of its worst letter. The replay adds a number that the chip does not have. For each letter the model also knows how far the second nearest drawing was. Doubt is the gap between the two, for the least sure letter of a byte. In the 10 runs with wrong bytes, a program that refused by wear would have stopped all 33 at the cost of 1,147 of 1,702 right bytes. By doubt the cost is 732. Doubt separates better, and neither replaces a check sum.
+
+**What the replay found.** The chip tests of judge 1 compare results, not clocks. The replay compares clocks, and the model was wrong in four places that the manual did not specify:
+
+| Model | Chip | Seen as |
+|---|---|---|
+| A thread saw a result in the clock of its judgment | 2 clocks later | A mailbox flag one turn early, at 10 clocks for a tick |
+| The first letter of a command was on the wire at once | 4 clocks later | A 10BASE-T frame 4 clocks early |
+| A voice was idle with the end of its last letter | Busy for the lag of its echo and 4 clocks more | `wait voice` one or two turns early |
+| The host port took a word in the clock of its last bit | Two flip-flops and a register later | Every word |
+
+The manual has the first three now, in section 5. The model has them as four numbers at the top of the file, and its host port is replaced in the replay by one that follows `src/host.sv`. On these clocks the model no longer judges the chip: they were taken from it.
+
+The eight memories ran again with the corrected model. The run with wrong programs then missed four more: all in the wait for the clock wire after a start. The controller of that test always made the shortest start that I2C allows, and with a command 4 clocks later the wait was never needed. Every other start of the test is now a slow one, of 4 us, and the numbers are as above again.
+
 ## What is not covered
 
 - Metastability is not simulated. Every input passes two flip-flops.
@@ -168,6 +203,7 @@ The first run of this caught 1,455 of 1,617. It showed four things. The test had
 - UART and I2C have no check sum, so noise on them can look like data. The chip reports a bad stop bit and the wear of each letter.
 - CAN at 1 Mb/s: the acknowledge can begin half a bit into its slot. A sender that looks earlier than 75 % of a bit, or a bus with slow transceivers, may miss it. At 500 kb/s it begins at the slot.
 - SWD: the program has no overrun detection. With that bit of CTRL/STAT on, a data phase follows WAIT and FAULT, and the program does not send it.
+- The same pins, twice: the chip there is the RTL in Verilator, not the gates, and the wires are damaged by a program, not by a cable.
 - The eight memories take a write at once. A real memory is silent for some milliseconds after one. The run with wrong programs is on the model, not on the gates.
 - Hearing letters of one tick with a tick on every clock: the chip and the model differ, see above. The manual rules the case out.
 - 10BASE-T receives in one direction for each voice. There are no link pulses and no collision handling.

@@ -49,6 +49,21 @@ python3 -B model/memories.py 5
 python3 -B model/memories.py damage
 ```
 
+## The pins of the chip, again
+
+`replay.py` gives the model the input pins of a run of the chip, clock by clock, and compares the
+output pins, every word that the host read and every letter that was judged. `web/five.mjs` records
+such runs from the chip in `docs/play.html`. `tools/five.sh` does both and writes a report.
+
+```sh
+tools/five.sh 4
+python3 -B model/replay.py build/five/4 spoiled
+```
+
+The model's own host port takes a word in the clock of its last bit. The replay puts a host port in
+front of it that follows `src/host.sv`. While it listens it also notes, for every letter, how far
+the second nearest drawing was. The chip does not have that number.
+
 ## Clock interface
 
 * Call `step(pins, ui=4)` once per clock. Supply resolved physical inputs
@@ -65,6 +80,8 @@ python3 -B model/memories.py damage
   invalidates cached patterns. Use it for changes after initialization.
 * Timing assumptions are at the top of letterpress.py. Queue and result
   delays are additional clocks. The default order is slot, voices, host.
+  QUEUE_DELAY, HEAR_DELAY, SAID_DELAY and RESULT_DELAY were measured on the
+  chip with replay.py. The manual did not give them when the model was written.
 
 ## Scope
 
@@ -79,4 +96,4 @@ metastability, timing closure, undefined opcodes, arbitrary live configuration
 changes or exact host SPI setup and hold timing. SPI contention and reset
 defaults are provisional. The generated cases stress the voice through
 structured programs. They do not exhaust the ISA or prove protocol compliance.
-No hardware comparison is included.
+No comparison with hardware is included: the chip of replay.py is the RTL.
