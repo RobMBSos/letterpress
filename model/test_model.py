@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import programs as p
 from asm import assemble
 from alphabet import voice, PLAIN
+import letterpress
 from letterpress import Letterpress, Voice, Result, HIGH
 
 
@@ -146,7 +147,19 @@ def issue(v, source, samples=()):
         v.advance(x, x, False)
 
 
-class Instructions(unittest.TestCase):
+class Immediate(unittest.TestCase):
+    """Tests that follow a voice clock by clock take away the clocks that the chip needs between a
+    thread and its voice. The tests of Voices whose names say a number of clocks put them back."""
+
+    def setUp(self):
+        self.kept = letterpress.QUEUE_DELAY, letterpress.SAID_DELAY, letterpress.RESULT_DELAY
+        letterpress.QUEUE_DELAY = letterpress.SAID_DELAY = letterpress.RESULT_DELAY = 0
+
+    def tearDown(self):
+        letterpress.QUEUE_DELAY, letterpress.SAID_DELAY, letterpress.RESULT_DELAY = self.kept
+
+
+class Instructions(Immediate):
     def test_alu(self):
         for op, expected in enumerate([0x1234, 0x9235, 0x6dcd, 0, 0x9235, 0x9235,
                                        0x8000, 1, 0x8000, 0x6dcd, 0x3412, 0xedcb]):
@@ -309,7 +322,47 @@ class Instructions(unittest.TestCase):
         self.assertEqual(t.voice.level[0], 1)
 
 
-class Voices(unittest.TestCase):
+class Voices(Immediate):
+    """What a voice says and judges, tick by tick."""
+
+    def test_a_command_that_speaks_begins_four_clocks_later(self):
+        def first_level():
+            m = machine("say 1\nhalt")
+            t = m.threads[0]
+            t.voice = configured(length=16)
+            for clock in range(20):
+                m.step()
+                if t.voice.level[0] == 1:
+                    return clock
+
+        at = first_level()
+        letterpress.QUEUE_DELAY = self.kept[0]
+        self.assertEqual(first_level() - at, 4)
+
+    def test_a_voice_stays_busy_four_clocks_after_its_last_letter(self):
+        def busy():
+            v = configured(length=2)
+            issue(v, "say 0")
+            clocks = 0
+            while v.busy:
+                v.advance(0, 0, False)
+                clocks += 1
+            return clocks
+
+        short = busy()
+        letterpress.SAID_DELAY = self.kept[1]
+        self.assertEqual(busy() - short, 4)
+
+    def test_a_result_reaches_the_thread_two_clocks_later(self):
+        letterpress.RESULT_DELAY = self.kept[2]
+        v = configured(length=2)
+        issue(v, "read 1", [1, 1])
+        self.assertEqual((v.busy, v.result), (False, None))     # judged, and not yet known to the thread
+        v.advance(1, 1, False)
+        self.assertEqual(v.result, None)
+        v.advance(1, 1, False)
+        self.assertEqual(v.result, Result(1 << 31, False, 1, 1))
+
     def test_mask_and_ties(self):
         v = configured(length=16, letters=[("0", "0"), ("0", "0")])
         self.assertEqual(v.nearest(), (32, 0))
@@ -430,7 +483,7 @@ class Voices(unittest.TestCase):
             levels.append(v.level[0])
         self.assertEqual(levels, [0,1,1,0,0])
         self.assertEqual(v.phase, 3392)
-        self.assertFalse(v.busy)
+        self.assertIsNone(v.cmd)      # the command is over. The voice stays busy for the lag of its echo.
 
     def test_tied_phase(self):
         v = configured(length=2, track=True, letters=[("10","x"), ("01","x")])

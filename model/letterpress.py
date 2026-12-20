@@ -9,8 +9,10 @@ FIRST_SLOT = 0
 SPI_INPUT_DELAY = 0
 WAIT_INPUT_GUARD = INPUT_DELAY
 CHIP_DELAY = 1  # clocks of lag that this model does not need: its outputs have one register less
-QUEUE_DELAY = 0  # additional clocks before a new command is eligible
-RESULT_DELAY = 0  # additional clocks after judgment
+QUEUE_DELAY = 4  # clocks more before a command that speaks begins, found by replay.py: with 0 its first letter came one turn early
+HEAR_DELAY = 0  # the same for a command that only hears: 0, 1 and 2 fit every recording, 3 does not
+SAID_DELAY = 4  # clocks that a voice stays busy after the last letter it said, besides the lag of its echo: 3 and 4 fit
+RESULT_DELAY = 2  # additional clocks after judgment, found by replay.py: with 0 a thread took a result one turn early
 WORD = 0xffff
 LONG = 0xffffffff
 HIGH = 0x3fff
@@ -62,7 +64,7 @@ class Voice:
 
     @property
     def busy(self):
-        return self.queue is not None or self.cmd is not None or self.tail
+        return self.queue is not None or self.cmd is not None or self.tail or self.clock < self.owed
 
     @property
     def length(self):
@@ -74,7 +76,7 @@ class Voice:
         self.echoes = deque()
         self.level = [2, 2]
         self.waiting = self.listening = self.locked = self.tail = False
-        self.age = 0
+        self.age = self.owed = 0
         self.candidates = []
 
     def step_crc(self, bit):
@@ -323,6 +325,8 @@ class Voice:
                             if not self.echo:
                                 self.cmd = None
                                 continuous = True
+                                # the chip counts a said letter until its echo would be here, heard or not
+                                self.owed = self.clock + (0 if source else aux >> 4 & 15) + SAID_DELAY
                 elif self.tail:
                     if self.pos:
                         self.drive()
@@ -369,7 +373,7 @@ class Thread:
                 return
             if not self.held:
                 v.queue = w
-                v.ready = v.clock + 1 + QUEUE_DELAY
+                v.ready = v.clock + 1 + (QUEUE_DELAY if op < 2 else HEAR_DELAY)
         elif op == 4:
             ok = v.crc == pair(v.cfg, 54)
             if (True, self.zero, not self.zero, self.bad, not self.bad, ok, not ok,
