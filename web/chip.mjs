@@ -99,13 +99,14 @@ export class Chip {
   read(space, address, count = 1) { return this.transfer([space << 14 | 1 << 13 | address, ...Array(count + 1).fill(0)]).slice(2) }
 
   // Loads both programs and both alphabets, then sends the bytes. One answer for each byte.
-  speak(bytes, { letters, length, programs, clocks = 8, off = 0, hits = 0, shake = 0, seed = 1, most, hunt }) {
+  // ears: the drawings to hear with, if they are not the ones to say: x in them is a tick that is not compared.
+  speak(bytes, { letters, length, programs, clocks = 8, off = 0, hits = 0, shake = 0, seed = 1, most, hunt, ears = letters }) {
     const known = study(letters, length)
     most ??= known.most
     hunt ??= known.hunt
     const base = Math.round(65536 / clocks), pins = [8, 9], mute = known.heard.includes(2) ? [3] : [2, 3]
     const said = voiceWords(length, letters, PLAIN, { rate: Math.round(base * (1 + off)), most, say: pins, mute })
-    const heard = voiceWords(length, letters, PLAIN, { rate: base, most, hear: pins, mute })
+    const heard = voiceWords(length, ears, PLAIN, { rate: base, most, hear: pins, mute })
     const code = [...programs.code]
     code[programs.hunt] = 3 << 12 | known.mask << 4 | hunt
     const wait = Math.ceil(length * clocks / 16)

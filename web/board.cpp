@@ -20,6 +20,7 @@ VerilatedContext context;
 Vchip *chip;
 constexpr int LONGEST = 1 << 21, LATE = 64, MARKS = 1 << 15;
 uint8_t trace[LONGEST];       // bit 0 and 1: wires A and B as said, 2 and 3: as they arrive
+uint8_t pins[2][LONGEST];     // every pin, for a replay elsewhere: ui_in at each clock, and uo_out before it
 int32_t marks[MARKS][3];      // clock, letter, wrong ticks | 256 if legal | 512 if it is a lock
 int clocks, marked;
 uint32_t seed;
@@ -51,7 +52,11 @@ void step() {
   int out = chip->uo_out >> 2 & 3;
   int in = wire[0].pass(out & 1, clocks) | wire[1].pass(out >> 1 & 1, clocks) << 1;
   chip->ui_in = (chip->ui_in & 7) | in << 3 | 0xe0;
-  if (clocks < LONGEST) trace[clocks] = out | in << 2;
+  if (clocks < LONGEST) {
+    trace[clocks] = out | in << 2;
+    pins[0][clocks] = chip->ui_in;
+    pins[1][clocks] = chip->uo_out;
+  }
   auto &r = *chip->rootp;
   if (marked < MARKS && (r.VOICE(judge) || r.VOICE(locks))) {
     bool lock = r.VOICE(locks);
@@ -101,6 +106,7 @@ API int word(int w) {         // one word each way at 10 MHz, most significant b
 API int now() { return clocks; }
 API int heard() { return marked; }
 API uint8_t *tape() { return trace; }
+API uint8_t *pin_tape(int outputs) { return pins[outputs]; }
 API int32_t *letters() { return &marks[0][0]; }
 
 // Verilator asks which processors it may use. A page has one thread.
