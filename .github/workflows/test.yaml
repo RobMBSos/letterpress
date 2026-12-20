@@ -35,6 +35,13 @@ jobs:
       - name: Outside judges
         run: python test/outside.py
 
+      # The model's own tests, and chip and model on the same pins (docs/VERIFICATION.md, the same pins, twice)
+      - name: Model and replay
+        if: success() || failure()
+        run: |
+          python -B -m unittest discover -s model
+          tools/five.sh 4
+
       - name: Test Summary
         uses: test-summary/action@v2.6
         with:
