@@ -25,11 +25,12 @@ from letterpress import HIGH, Letterpress
 SCL, SDA = 2, 3
 BASE = 64                               # where the alphabet is in the data memory
 LOW, HOLD, FREE = 78, 37, 79            # clocks: 1.3 us, 0.6 us and 1.3 us at 60 MHz, rounded up
+SLOW_HOLD = 240                         # 4 us: the start of a slow controller
 
 
 class Controller:
     def __init__(self, chip, rng):
-        self.chip, self.rng, self.low, self.clock, self.fall = chip, rng, 0, 0, 0
+        self.chip, self.rng, self.low, self.clock, self.fall, self.starts = chip, rng, 0, 0, 0, 0
         self.others = False              # True while the talk is not for the chip: it must leave the wires alone
 
     def step(self, clocks=1):
@@ -74,7 +75,8 @@ class Controller:
             self.rise()
             self.step(HOLD)
         self.set(SDA, 0)
-        self.step(HOLD)
+        self.starts += 1
+        self.step(HOLD if self.starts % 2 else SLOW_HOLD)      # every other start is a slow one: the program must wait for the clock
         self.set(SCL, 0)
         self.step()
         self.fall = self.clock
