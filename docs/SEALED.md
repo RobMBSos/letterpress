@@ -88,4 +88,14 @@ The fix is in the alphabet and not in the chip: cells of four ticks now leave ou
 
 ## The round
 
-Not run yet. The value of round 6753206 does not exist.
+Run once, on 2026-12-27, four days after the value came out, on the files that were on GitHub since 2026-12-20 (commit `f95f554`). `drawn.py` and `sealed.py` had not changed since 2026-12-19.
+
+The seed is `drand 6753206 5f09a4db2c35a9b3fceb731bec7c09afc5d99bed566d88a234dd25b4342cdf94`.
+
+| Protocols | Said and heard | Frames said | Ticks as drawn | Worst edge | Good frames heard | Damaged frames reported |
+|---|---|---|---|---|---|---|
+| 256 | **256** | 768 of 768 | 617,715 of 617,715 | 16.6 ns, one clock | 768 of 768 | 256 of 256 |
+
+The slowest code ran at 150 kb/s and the fastest at 2 Mb/s. Before the round, the judge refused its wrongly taught chips. The report with a line for each protocol is [in the repository](../test/sealed/drand-6753206-5f09a4db2c35a9b3fceb731bec.json).
+
+The chip in the round is the RTL in Verilator, not the gates.
