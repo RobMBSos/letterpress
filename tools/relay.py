@@ -251,6 +251,19 @@ LIES = {
 }
 
 
+TROUBLE = {"spikes": "short spikes on a quiet wire", "noise": "bursts of noise", "cut": "frames cut off before their end"}
+
+
+def alarms(seed, count, teach):
+    """Wires without one good frame. Gives for each kind how many the chip reported as good."""
+    cases, kinds = [], []
+    for kind in TROUBLE:
+        cases += [{**case, "trouble": kind} for case in taught(protocols(f"{seed}-{kind}", count, NORMAL), teach)]
+        kinds += [kind] * count
+    return cases, lambda answers: {kind: sum(record[case["protocol"]["words"]] == 1 for case, answer, k in zip(cases, answers, kinds) if k == kind
+                                             for record in answer["records"]) for kind in TROUBLE}
+
+
 def check():
     frozen()
     teach, bad = ROOT / "tools/teach.py", 0
@@ -260,12 +273,22 @@ def check():
         bad += not ok
         print(("ok    " if ok else "WRONG ") + text, flush=True)
 
-    rows = measure("relay-normal", 100, teach, [NORMAL])
-    full = sum(r["heard"] == r["good"] and not r["wrong"] for r in rows)
-    say(full == 100, f"normal wires: {full} of 100 protocols heard whole, {sum(r['wrong'] for r in rows)} wrong frames reported as good")
-    for name, lie in LIES.items():
-        rows = measure("relay-lies", 24, teach, [NORMAL], lie)
-        say(not any(r["heard"] for r in rows), f"taught {name}: {sum(r['heard'] for r in rows)} frames reported as good")
+    # everything in one simulation, because that is much faster
+    parts = [taught(protocols("relay-normal", 100, NORMAL), teach)]
+    parts += [taught(protocols("relay-lies", 24, NORMAL), teach, lie) for lie in LIES.values()]
+    wires, reported = alarms("relay-trouble", 60, teach)
+    answers = simulate([case for part in parts for case in part] + wires)
+    told = []
+    for part in parts:
+        told.append([count(case, answer) for case, answer in zip(part, answers)])
+        answers = answers[len(part) :]
+    full = sum(heard == good and not wrong for good, heard, wrong in told[0])
+    say(full == 100, f"normal wires: {full} of 100 protocols heard whole, {sum(w for _, _, w in told[0])} wrong frames reported as good")
+    for name, rows in zip(LIES, told[1:]):
+        heard = sum(h for _, h, _ in rows)
+        say(not heard, f"taught {name}: {heard} frames reported as good")
+    for kind, number in reported(answers).items():
+        say(not number, f"{TROUBLE[kind]}: {number} frames reported as good")
     with alone():
         folder = bench()
         name = f"judge-{os.getpid()}"

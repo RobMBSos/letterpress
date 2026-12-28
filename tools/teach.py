@@ -14,6 +14,8 @@ and the end letter. Between frames the wire rests for three letters. The wire is
 
 The listener writes one record after another to data memory from word RECORDS on: the words of the frame,
 then 1 if the frame is good and any other number if not, then the wear. It has FRAMES records at most.
+A frame is good only if the wire had its start letter, its end letter and the right check sum. Spikes, noise
+and a frame that is cut off are never good. A letter may have wrong ticks and still be recognised.
 The names BASE, RECORDS, BITS and FRAMES are given to the assembler. It uses one thread and its voice, and
 at most 128 words of program with the loader.
 """

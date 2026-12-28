@@ -1,6 +1,4 @@
 {
- "test/hearing.py": "3da25f5eb382de8fbef03ae27f064d12db0b75eb2bfb0d250ed3a1e21a233b07",
- "tools/relay.py": "71a56f818b34c969c2349bf7e171355db1cf43b4f3e9473f26c595ba02a28730",
  "docs/ISA.md": "0ddc8aa92720a3f5c9653188b733727e1d1102d5738b56a83f6ada3d424e2fa3",
  "model/QUESTIONS.md": "6a1cbd23968ac5ca8bd0c3afd0996c8008680772f6d897abf68c46f061fb7aad",
  "model/README.md": "e716d1ae249e50140cc675be65fafc4b01fec20860f50ab01fc38676473d35fe",
@@ -22,6 +20,7 @@
  "test/chip.py": "9aaee350809917cbf599be82c79b65658e3ec0b36c869c047db3fcaf242def27",
  "test/damage.py": "3dfa06783c533ef09f74724101de515355655a0f9a56666514cc97a5d9a0d5ca",
  "test/drawn.py": "2d57aa13e8529f0e3c8b8af72238a0c05edc065d06c31bab79ed9b0af74b447e",
+ "test/hearing.py": "70812863d0041c460b37f51cab0fc900014359cf1c2b1a9bf3b8095b091b01c6",
  "test/learned.py": "e28203c83d2343de3c2301a52cdcfed11a32040f3a25bff72ae0165838d8eaf3",
  "test/links.py": "df60ebb6c0ad519130fcefda43196a166e680343628f9982e3badf81c888e498",
  "test/outside.py": "f6eef435427913ac12a68f0a91773bc119801cde7f112d0d483c94e96274324b",
@@ -49,6 +48,7 @@
  "tools/picture.py": "35ab6e4b9f154470d9fbddd637e61324a0e5a2a6b5d087f88dd6851021c172f5",
  "tools/precheck.sh": "cd7240470bafc4e5e530dd8297200acd56100086e96489290cb3f2e3e670a30b",
  "tools/programs.py": "07dedc10bf7a22d0d75dc0c8c7dc2295107707a000ae94de92a9636186ce28f6",
+ "tools/relay.py": "20e3953b68166a01e6439930ffb827918b2ea59204af11594712176ae9e61b9b",
  "tools/resume.sh": "addf76715bcd2e9e834b2323140ee05d3385eb93e4c739e04846ccea40503d80",
  "tools/sealed.sh": "54f9dd99cd4b917874e311d01e1fd5eb75fa10865836b79d9db57ce6d1ca6d9a",
  "tools/sigrok.Dockerfile": "96f4e5fdbecd275a0e24382b9c8fbcc8ad324cb0e2c8525d267db558efe295df",
