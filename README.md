@@ -53,6 +53,22 @@ No line of it knows that the code is Manchester. That is in the two drawings.
 | Memories | 512 words of program and 1024 words of data, IHP SRAM |
 | Host port | SPI up to 10 MHz. One thread can be reloaded while the other three run |
 
+![The layout of the chip: four voices with their matchers on the left and in the middle, the threads and the host port on the right, two memories at the right edge](docs/area.png)
+
+This is the layout that GitHub built from commit `b452e26`. Cells and memories fill 75 % of the 8x4 slot. The other quarter is empty: it holds filler or nothing. The filled part includes 14 % that does no protocol work: it carries the clock, delays signals that arrive too early and drives long wires.
+
+| Part | Share of the 8x4 slot |
+|---|---|
+| 4 voices, without their matchers | 30.1 % |
+| 4 matchers | 10.6 % |
+| 4 threads | 7.7 % |
+| 2 memories | 10.2 % |
+| Host port, pins and the rest | 2.5 % |
+| Clock tree and buffers | 14.1 % |
+| Empty, or filler | 24.8 % |
+
+A gate counts for the block whose registers it feeds.
+
 The programmer's manual is [docs/ISA.md](docs/ISA.md).
 
 ## Programs
