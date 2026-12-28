@@ -102,6 +102,23 @@ The chip was laid out with the five protocols above in mind. Then we froze it an
 
 They are in [tools/taught.py](tools/taught.py). Each is tested against a device written from its standard or data sheet.
 
+## What is different from PIO and PRU
+
+The announcement names the PIO of the RP2040 and the PRU cores of TI's Sitara parts. Both can learn new protocols. The difference is what you write. A PIO or PRU program says when to look at the wire and what each look means. Here the shape of the signal is data, and the chip finds the nearest drawing and counts the wrong ticks.
+
+| | [RP2040 PIO](https://datasheets.raspberrypi.com/rp2040/rp2040-datasheet.pdf) | [PRU of the AM335x](https://www.ti.com/lit/pdf/spruh73) | Letterpress |
+|---|---|---|---|
+| Engines | 2 blocks of 4 state machines | 2 cores of 32 bits | 4 threads, each with a voice |
+| Clock | 133 MHz, or 200 MHz at 1.15 V | 200 MHz | 60 MHz |
+| Program memory | 32 instructions for each block | 8 KB for each core | 512 words for all |
+| A line code is | A program | A program | Up to 8 drawings and a table of 16 states |
+| Follows the sender's clock | In the program | In the program | In hardware, by comparing one tick early and late |
+| Check sums in hardware | CRC-32 and CRC-16-CCITT, in the DMA | CRC-32, in the Ethernet block | Any polynomial up to 32 bits, one for each voice |
+
+The official PIO receiver for [Manchester code](https://github.com/raspberrypi/pico-examples/blob/master/pio/manchester_encoding/manchester_encoding.pio) has six instructions. It waits for the edge in the middle of each bit, and one sample decides what comes next. [Differential Manchester](https://github.com/raspberrypi/pico-examples/blob/master/pio/differential_manchester/differential_manchester.pio) is another program, of ten. In our [sealed round](docs/SEALED.md) one listener heard 256 drawn protocols, 34 of them with the two letters of Manchester. Only the alphabet and the lengths of the frame and its check sum changed. That listener is longer: 36 to 48 words, 7 to load the alphabet and 59 of alphabet. It also finds the start and end of a frame and checks its sum. The PIO examples do not.
+
+PIO and PRU are better at other things. Their clocks are faster, and each of our threads runs one instruction in four clocks. PIO can move 30 pins at once, fed by DMA. A voice has two wires. A PRU is a general processor that reaches the whole chip around it. Both have been silicon for years. Letterpress is a simulation and a layout. Its letters have at most 16 ticks, and need edges if the sender has its own clock.
+
 ## How it was checked
 
 The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the method, the errors that each step found, and what is not covered.
