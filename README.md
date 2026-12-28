@@ -96,7 +96,8 @@ The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the
 - **Decoders that are not ours.** The sigrok decoders that engineers use on real logic analysers read the wires of the chip in ten protocols, and print what the tests asked for in 67 of 67 readings. They found a late CAN acknowledge that our own nodes had accepted.
 - **A sealed round.** A public random number that did not exist when the files were published draws 256 line codes that nobody chose. The chip says and hears each one with the same two programs. It passed 256 of 256. [docs/SEALED.md](docs/SEALED.md) has the rules, and `tools/sealed.sh "any words"` draws your own.
 - **The same pins, twice.** `tools/five.sh` needs only Node and Python and takes less than a minute. A seed draws an alphabet, the chip says and hears bytes on clean and on damaged wires and sends a 10BASE-T frame, and the model gets the same pins. With 40 seeds they agree on 71 million clocks, 199,478 letters and every word. The 33 bytes that damage turned into other valid bytes are printed, wire by wire.
-- **Damaged signals.** Bursts, spikes, silences and cuts on 10BASE-T, USB and CAN. Nothing wrong is ever reported as good, and the next clean frame comes in.
+- **Better ears, same gates.** After the layout was finished we improved only the words loaded into the chip. On bad wires, with line codes that nobody chose, it now loses 63 of 9,000 good frames, before 1,056. One wrong frame was reported as good, before none. [The test and its limits](docs/VERIFICATION.md#drawn-codes-on-bad-wires).
+- **Damaged signals.** Bursts, spikes, silences and cuts on 10BASE-T, USB and CAN. In these tests nothing wrong was reported as good, and the next clean frame comes in.
 - **Everything goes through the pins**, so the same tests run on the gates of the finished layout.
 
 ## Run it
@@ -109,6 +110,7 @@ tools/test.sh                  # every test, in Verilator
 tools/test.sh four_protocols   # one test
 tools/judge.sh                 # every test, then the sigrok decoders read the wires
 tools/sealed.sh "any words" 50  # protocols drawn from your seed, said and heard
+python3 tools/relay.py score --run mine  # percent of good frames lost on bad wires
 python3 -m unittest discover -s model
 fv/run.sh                      # the proofs
 web/build.sh                   # docs/play.html from the Verilog
@@ -119,6 +121,8 @@ tools/precheck.sh mine         # the official precheck
 ## How AI was used
 
 The architecture, the RTL, the model, the tests and this text were written with AI models (Claude and Codex) under the direction of the author. Two models proposed an architecture each without seeing the other's. The golden model and the RTL were written by different models, and the only thing they shared was the manual. Where they disagreed, the manual was made clearer first, and then the side that was wrong was fixed.
+
+Later GPT-6.3 Astra (through Codex), Claude Opus 5.6 and Gemini 4 Neon each wrote an improvement of `tools/teach.py`, ranked on seeds they had not seen. Gemini's was the best and is the one published here.
 
 ## Licence
 

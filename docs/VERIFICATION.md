@@ -60,7 +60,7 @@ Where a decoder cannot follow, the tape says so and nothing is bent to fit:
 
 **8. A sealed round.** The seeds of all tests above were ours. In the sealed round a public random number, which did not exist when the files were published, draws 256 line codes that nobody chose. The chip gets each one as an alphabet and has to say it tick by tick and hear it from a far end with its own clock. [SEALED.md](SEALED.md) has the rules, the rehearsals and the result. `tools/sealed.sh` runs it with any seed.
 
-All chip tests use the pins only. The same files run on the RTL and on the gates of the layout. There every flip-flop, latch and memory word starts at a random value, so no test can pass by depending on how the chip wakes up. The gates simulate about a hundred times slower, so there each test runs once. All 29 pass on the gates of the layout, in about 90 minutes of simulation.
+All chip tests use the pins only. The same files run on the RTL and on the gates of the layout. There every flip-flop, latch and memory word starts at a random value, so no test can pass by depending on how the chip wakes up. The gates simulate about a hundred times slower, so there each test runs once. All 32 pass on the gates of the layout, in about an hour of simulation.
 
 ## What each judge found
 
@@ -118,6 +118,33 @@ The CAN acknowledge, measured on the pin of the chip from the tapes. The sender'
 | 1 Mb/s | 0.53 to 0.62 of a bit | 0.32 to 0.50 of a bit |
 
 The ear decides between 75 % and 100 % of a bit, and the instructions between the two threads take about 18 clocks, which is 0.3 of a bit at 1 Mb/s. The acknowledge lasts 0.94 of a bit, so its end reaches into the delimiter that follows. A sender that looks at 75 % of a bit or later reads both correctly.
+
+### Drawn codes on bad wires
+
+After the layout was finished we improved only the words loaded into the chip: the alphabet and the program that `tools/teach.py` makes from a drawing. No gate changed. The codes are drawn as in the sealed round, by five seeds that were made after the program was final, but the wires are worse. Old and new heard the same ones, on the RTL, with 1,500 good frames in each row:
+
+| Clock off by up to | Edges moved by up to | Lost before | Lost now |
+|---|---|---|---|
+| 0.5 % | 0.8 tick | 70 | 0 |
+| 0.5 % | 1 tick | 188 | 2 |
+| 0.5 % | 1.3 ticks | 699 | 58 |
+| 2 % | 0.6 tick | 12 | 1 |
+| 4 % | 0.25 tick | 5 | 0 |
+| 6 % | 0.25 tick | 82 | 2 |
+| All 9,000 frames | | 1,056 | 63 |
+
+**One wrong frame was reported as good**, in the third row. Before there was none. The new listener accepts more wrong ticks in a letter, and a check sum of 8 to 16 bits cannot stop every wrong frame.
+
+The new listener cuts every letter into 15 or 16 ticks, where the drawings have 8 to 16. Ticks in the middle of a cell count double, those at its ends less or not at all. While it reads data it compares only the two data letters. It times the first 16 bits of a frame and picks one of seven rates. The program has 68 to 80 words with its loader, 42 to 54 before.
+
+```sh
+python3 tools/relay.py score --run mine   # percent of good frames lost, a wrong one counts as ten
+python3 tools/relay.py check              # normal wires, wrong drawings, and wires without a good frame
+```
+
+`score` always draws the same 360 protocols. It gives 0.556, and 11.944 with the old file (`git show f17029d:tools/teach.py`). The authors of the program could see that set, so the table is the fairer test: 0.81 and 11.73 by the same count. Its seeds are `fresh-7981a67103aff77b`, `fresh-d82f6be8179b617e`, `fresh-f419df91b73e08af`, `fresh-b97a14ed02c6fe31` and `fresh-21d8e0d039f1c5d2`, each measured with `measure(seed, 100, teach)` in `tools/relay.py`, where `teach` is the path of the file.
+
+Earlier improvements sometimes reported a good frame where there was only a spike, noise or a cut frame. None was kept, and `check` now looks for that. This program passes. The [sealed round](SEALED.md) ran with the listener in `test/sealed.py`, not with this one.
 
 ### The picture of a wire
 
@@ -205,6 +232,8 @@ The eight memories ran again with the corrected model. The run with wrong progra
 - CAN at 1 Mb/s: the acknowledge can begin half a bit into its slot. A sender that looks earlier than 75 % of a bit, or a bus with slow transceivers, may miss it. At 500 kb/s it begins at the slot.
 - SWD: the program has no overrun detection. With that bit of CTRL/STAT on, a data phase follows WAIT and FAULT, and the program does not send it.
 - The gate run does not have the timing of the layout. Every flip-flop and latch has the same delay of 0.1 ns, which is assumed, and all other gates have none. The timing is checked by the analysis of the layout tool, see judge 4.
+- Drawn codes on bad wires: on the gates only a small sample ran. It gave the same records as the RTL and heard 60 of 60 good frames, which does not measure the losses. No good frame in the table had spikes or noise.
+- That listener keeps the rate of one frame until it has timed the first 16 bits of the next. Senders with different clocks that take turns on one wire are not tested. It also changes the rate during a read, where the manual asks for an idle voice.
 - The same pins, twice: the chip there is the RTL in Verilator, not the gates, and the wires are damaged by a program, not by a cable.
 - The eight memories take a write at once. A real memory is silent for some milliseconds after one. The run with wrong programs is on the model, not on the gates.
 - Hearing letters of one tick with a tick on every clock: the chip and the model differ, see above. The manual rules the case out.
