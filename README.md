@@ -12,7 +12,7 @@ Made for the [Jane Street protocol emulator competition](https://blog.janestreet
 
 ## Try it
 
-Open [docs/play.html](docs/play.html) in a browser. It needs no network. The page holds the chip itself, its Verilog compiled for the browser. Draw three letters, spoil the wire between the chip and itself, and watch what it hears and how close it was.
+Open [robmbsos.github.io/letterpress/play.html](https://robmbsos.github.io/letterpress/play.html). Without a network, open [docs/play.html](docs/play.html) from a copy of the repository. The page holds the chip itself, its Verilog compiled for the browser. Draw three letters, spoil the wire between the chip and itself, and watch what it hears and how close it was.
 
 ## A receiver in nine lines
 

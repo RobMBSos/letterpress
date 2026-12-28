@@ -23,7 +23,7 @@ The clock is 60 MHz. The host is the RP2350 of the demo board, over SPI mode 0 a
 
 The chip loses its program when Tiny Tapeout selects another design, because the tile is powered down. Load the program and the alphabet again after each selection, and after a reset.
 
-To see what the chip does before you have one, open `docs/play.html` of the repository in a browser. It runs the Verilog of this chip.
+To see what the chip does before you have one, open [robmbsos.github.io/letterpress/play.html](https://robmbsos.github.io/letterpress/play.html), or `docs/play.html` of the repository, in a browser. It runs the Verilog of this chip.
 
 A first check without any wires: read control word 12. The answer is `4c50` hex.
 

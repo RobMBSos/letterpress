@@ -41,7 +41,27 @@ jobs:
     needs: gds
     runs-on: ubuntu-26.04
     permissions:
+      contents: read # to fetch the demo page
       pages: write # to deploy to Pages
       id-token: write # to verify the deployment originates from an appropriate source
     steps:
+      # The viewer action publishes the folder gh-pages. The demo goes in there first.
+      # If that fails, the viewer is still published, and the page of the run shows an error. The run stays
+      # green, because Tiny Tapeout takes no project whose gds action fails.
+      - name: Fetch the demo
+        continue-on-error: true
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: docs/play.html
+          sparse-checkout-cone-mode: false
+
+      - name: Add the demo
+        id: demo
+        continue-on-error: true
+        run: mkdir gh-pages && cp docs/play.html gh-pages/
+
       - uses: TinyTapeout/tt-gds-action/viewer@ttihp27a
+
+      - name: Report a missing demo
+        if: steps.demo.outcome == 'failure'
+        run: echo "::error::The viewer is published, but play.html is missing. Run the job viewer again."
