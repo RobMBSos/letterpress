@@ -35,7 +35,10 @@ PDK_LIBS_REF = $(PDK_ROOT)/$(PDK)/libs.ref
 VERILOG_SOURCES += $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_io/verilog/$(PDK_CELL_PREFIX)_io.v
 # Newer PDK versions ship the UDP (user-defined primitive) models in a separate file
 VERILOG_SOURCES += $(wildcard $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL_PREFIX)_udp.v)
-VERILOG_SOURCES += $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL_PREFIX)_stdcell.v
+# The flip-flops and latches get a delay of 0.1 ns in a copy, see delay.py
+CELLS = $(PDK_LIBS_REF)/$(PDK_CELL_PREFIX)_stdcell/verilog/$(PDK_CELL_PREFIX)_stdcell.v
+DELAYED_CELLS = $(SIM_BUILD)/$(PDK_CELL_PREFIX)_stdcell.v
+VERILOG_SOURCES += $(DELAYED_CELLS)
 
 # this gets copied in by the GDS action workflow
 VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
@@ -55,3 +58,11 @@ COCOTB_TEST_MODULES = test,links,learned,damage
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim
+
+# After the include, so that it does not become the default target. It runs every time, so an old
+# copy never hides a change of the PDK, and it leaves a copy that is still right alone.
+ifeq ($(GATES),yes)
+.PHONY: always
+$(DELAYED_CELLS): $(CELLS) always | $(SIM_BUILD)
+	$(PYTHON_BIN) delay.py $< $@
+endif

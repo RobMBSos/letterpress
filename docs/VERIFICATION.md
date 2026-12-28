@@ -94,6 +94,7 @@ A test that never failed proves little. These errors were in the chip or in the 
 | Gate level run | The test bench joined power pins that the netlist of this process does not have |
 | Gate level run | The test bench left the registers unknown at power-up, which no chip does. It now starts them at real values |
 | CAN receiver on the gates | The same for the memories: a test read words that nobody had written yet. The memories now wake up with random words, and the tests run again with them |
+| `random_ticks` on the gates of a newer layout | 26 differences in one voice, and none of them from the chip. The cell models of the process have no delay, so the data of a flip-flop could change in the same instant as its clock. Then the order of events in the simulator decided which bit it took. In the gate run every flip-flop and latch now has a delay of 0.1 ns, and the same netlist passes with the same seed |
 
 One comparison was itself wrong. `random_ears` first counted a difference when a result had been replaced by a newer one in the moment of reading. The manual allows both answers there, so the rule now checks for that case alone.
 
@@ -203,6 +204,7 @@ The eight memories ran again with the corrected model. The run with wrong progra
 - UART and I2C have no check sum, so noise on them can look like data. The chip reports a bad stop bit and the wear of each letter.
 - CAN at 1 Mb/s: the acknowledge can begin half a bit into its slot. A sender that looks earlier than 75 % of a bit, or a bus with slow transceivers, may miss it. At 500 kb/s it begins at the slot.
 - SWD: the program has no overrun detection. With that bit of CTRL/STAT on, a data phase follows WAIT and FAULT, and the program does not send it.
+- The gate run does not have the timing of the layout. Every flip-flop and latch has the same delay of 0.1 ns, which is assumed, and all other gates have none. The timing is checked by the analysis of the layout tool, see judge 4.
 - The same pins, twice: the chip there is the RTL in Verilator, not the gates, and the wires are damaged by a program, not by a cable.
 - The eight memories take a write at once. A real memory is silent for some milliseconds after one. The run with wrong programs is on the model, not on the gates.
 - Hearing letters of one tick with a tick on every clock: the chip and the model differ, see above. The manual rules the case out.
