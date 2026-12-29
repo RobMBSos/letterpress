@@ -13,12 +13,17 @@ can make are given by a few of them, one for each data bit and one more, because
 add bits. If the far end takes those, it takes all. Both drawings have as many frames as there are data, so
 they make the same ones, and no listener could tell them apart.
 
+On a few wires two drawings make the same frames and give them other data. There the right answer is none.
+undecided() finds these wires from the true drawing alone. docs/UNKNOWN.md has the rules.
+
     python3 test/unknown.py --offline <seed> [count] [--jobs 2]      without the chip: samples made from the edges
+    python3 test/unknown.py --add <report> <report> ...              adds the reports of parts up to one
 
 tools/unknown.sh does the same with the chip in Verilator (unknown_chip.py), which then also has to speak
 and hear with what was learned.
 """
 
+import hashlib
 import json
 import os
 import random
@@ -35,13 +40,17 @@ from pathlib import Path
 
 import drawn
 
-LEARN = Path(__file__).resolve().parent.parent / "tools" / "learn.py"
+ROOT = Path(__file__).resolve().parent.parent
+LEARN = ROOT / "tools" / "learn.py"
+FOLDER = ROOT / "build" / "unknown"
 WORDS = 880                                     # of 16 samples in one recording: what the recorder keeps
 RECORDINGS, SLOWEST = 40, 4096                  # at most, for one wire, and the most clocks between two samples
 PATIENCE = 120                                  # seconds that the ear may think about one recording
 CLOCK = drawn.CLOCK_PS
 KEYS = ("cells", "ticks", "rate", "idle", "zero", "one", "start", "end", "code", "crc_bits", "crc", "words")
 RIGHT, NONE, WRONG = "learned and right", "no answer", "WRONG ANSWER"
+GUESS = "the signal is right, but A GUESS"        # an answer on a wire where nobody can know
+CHIP = "the drawing is right, the CHIP FAILED"
 
 
 # ---- The far end ------------------------------------------------------------------------------------
@@ -301,6 +310,8 @@ def legal(answer):
         return "two letters are the same"
     if answer["crc_bits"] not in (8, 12, 16) or type(answer["crc"]) is not int or not 0 <= answer["crc"] < 1 << answer["crc_bits"]:
         return "a check sum that does not exist"
+    if not answer["crc"] & 1:
+        return "an even polynomial, which is not in the family"
     if type(answer["words"]) is not int or not 1 <= answer["words"] <= 4:
         return "a length that does not exist"
 
@@ -319,6 +330,30 @@ def difference(answer, protocol, rng):
         got = read(protocol, spoken(answer, frame, rng.randrange(answer["rate"])), 1)
         if len(got) != 1 or isinstance(got[0], str):
             return f"the far end refuses a frame: {got[-1]}"
+
+
+def undecided(protocol):
+    """The other drawing of the family that makes exactly the frames of this one and gives them other data, or None.
+    If there is one, no listener can know what the sender means. The letters of the two are the same drawings, so
+    only their names and the code can differ, and then the polynomial follows: it is the check sum of the data 0...01."""
+    names, size = drawn.NAMES, 16 * protocol["words"]
+    for code in ("plain", "change"):
+        for swap in (0, 1):
+            if (code, swap) == (protocol["code"], 0):
+                continue
+            # the letters that the other drawing says for the data 0...01, by the names of this one
+            letters = [int(k == size - 1) ^ swap for k in range(size)]
+            bits = [a ^ b for a, b in zip(letters, [0, *letters])] if protocol["code"] == "change" else letters
+            data = [int("".join(map(str, bits[k : k + 16])), 2) for k in range(0, size, 16)]
+            whole = [names.index(name) ^ swap for name in drawn.letters_of(protocol, data)[1:-1]]
+            tail = [a ^ b for a, b in zip(whole, [0, *whole])][size:] if code == "change" else whole[size:]
+            crc = int("".join(map(str, tail)), 2)
+            other = {**protocol, "code": code, "crc": crc, "offset": 0.0, "shake": 0.0}
+            if swap:
+                other["zero"], other["one"] = protocol["one"], protocol["zero"]
+            true = {**protocol, "offset": 0.0, "shake": 0.0}
+            if crc & 1 and difference(other, true, random.Random(0)) is None:
+                return {key: other[key] for key in KEYS}
 
 
 def meaning(answer, protocol, words):
@@ -361,13 +396,15 @@ class Fault(Exception):
 class Ear:
     """learn.py alone in an empty folder, with an empty environment. It gets clocks and words through a pipe."""
 
+    program = EAR
+
     def __init__(self, source=LEARN, patience=PATIENCE):
         self.patience, self.count, self.seconds, self.why, self.rest = patience, 0, 0.0, "", b""
         self.folder = tempfile.mkdtemp(prefix="ear-")
         shutil.copy(source, Path(self.folder) / "learn.py")
         self.errors = open(Path(self.folder) / "errors", "w+")
         python = shutil.which("python3")                    # in the simulator sys.executable is not Python
-        self.process = subprocess.Popen([python, "-I", "-B", "-c", EAR, self.folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.process = subprocess.Popen([python, "-I", "-B", "-c", self.program, self.folder], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=self.errors, cwd=self.folder, env={"PATH": os.environ.get("PATH", "")})
 
     def reply(self):
@@ -456,11 +493,11 @@ LIES = {
 def verdict(ear, answer, fault, protocol, rng):
     """The first part of a line of the report. `protocol` is None for a wire that must give no answer."""
     line = {"verdict": NONE, "why": fault or ear.why, "fault": bool(fault), "recordings": ear.count, "samples": 16 * WORDS * ear.count,
-            "seconds": round(ear.seconds, 2), "answer": answer, "wrong": None}
+            "seconds": round(ear.seconds, 2), "answer": answer, "wrong": None, "undecided": bool(protocol and undecided(protocol))}
     if answer is None:
         return line
     line["wrong"] = "there is nothing to learn on this wire" if protocol is None else legal(answer) or difference(taught(answer), protocol, rng)
-    return {**line, "verdict": WRONG if line["wrong"] else RIGHT}
+    return {**line, "verdict": WRONG if line["wrong"] else GUESS if line["undecided"] else RIGHT}
 
 
 def listen(ear, line, rng):
@@ -502,21 +539,88 @@ def tell(name, line, protocol):
         text += f"\n     wrong because: {line['wrong']}\n     the ear said: {json.dumps(line['answer'])}"
     if line["verdict"] != RIGHT:
         text += f"\n     the ear's reason: {line['why']}"
+    if line.get("undecided"):
+        text += "\n     the judge: two drawings of the family make exactly these frames, so nobody can know"
     return text
 
 
+def files():
+    """The files that make a result, so that two reports can be compared."""
+    paths = [ROOT / name for name in ("tools/learn.py", "tools/taught.py", "test/unknown.py", "test/unknown_chip.py", "test/drawn.py", "test/sealed.py")]
+    paths += sorted((ROOT / "src").glob("*.sv"))
+    return {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None for p in paths}
+
+
+def report(job, lines, silent, given):
+    """What is kept of a run. `given` are the files() it was made with."""
+    whole = (job["from"], job["to"]) == (0, job["count"])
+    text = [] if whole or not lines else [f"ONLY A SLICE: wires {job['from'] + 1} to {job['to']} of {job['count']}"]
+    text += summary(lines, silent)
+    if job["stand_in"]:
+        text += ["A STAND-IN WAS TOLD EVERY DRAWING. This says nothing about learning."]
+    return {**job, "summary": text, "files": given, "protocols": lines, "silent": silent}
+
+
+def report_name(job):
+    name = "".join(c if c.isascii() and c.isalnum() else "-" for c in job["seed"])[:40] + ("-stand-in" if job["stand_in"] else "")
+    if job["to"] == 0:
+        return name + "-silent.json"
+    return name + ("" if (job["from"], job["to"]) == (0, job["count"]) else f"-{job['from']}-{job['to']}") + ".json"
+
+
+def add(parts):
+    """The report of a whole run from those of its slices and of the wires without an answer, which are the
+    part from 0 to 0 and have no count. Says what does not fit together."""
+    parts = sorted(parts, key=lambda part: (part["from"], part["to"]))
+    first, at, lines, silent = parts[-1], 0, [], []
+    if sum(bool(part["silent"]) for part in parts) > 1:
+        raise ValueError("the wires without an answer are there twice")
+    for part in parts:
+        if any(part[key] != first[key] for key in ("seed", "stand_in", "files")) or part["to"] and part["count"] != first["count"]:
+            raise ValueError("the parts are not of the same run: another seed, count or file")
+        if part["from"] != at or len(part["protocols"]) != part["to"] - at:
+            raise ValueError(f"wire {at + 1} is missing, or is there twice")
+        at, lines, silent = part["to"], lines + part["protocols"], silent + part["silent"]
+    if at != first["count"]:
+        raise ValueError(f"wires {at + 1} to {first['count']} are missing")
+    for protocol, line in zip(job_of(first["seed"], at), lines):
+        if any(line["protocol"][key] != value for key, value in protocol.items()):
+            raise ValueError("a wire is not the one that the seed draws")
+    return report({"seed": first["seed"], "count": at, "from": 0, "to": at, "stand_in": first["stand_in"]}, lines, silent, first["files"])
+
+
 def summary(lines, silent):
+    """The result in lines. Wires that did not run are not mentioned here: tools/unknown.sh says how to run them."""
     count = Counter(line["verdict"] for line in lines)
-    heard = sum(line["recordings"] for line in lines)
-    out = [f"{count[RIGHT]} of {len(lines)} learned and right, {count[NONE]} no answer, {count[WRONG]} WRONG ANSWERS. "
-           f"{heard} recordings, {sum(line['samples'] for line in lines)} samples, at most {max([line['seconds'] for line in lines], default=0)} s of thinking"]
+    quiet = [line for line in lines if line["verdict"] == NONE]
+    excused = sum(line["undecided"] and not line["fault"] for line in quiet)
+    out = [] if not lines else [
+           f"{count[RIGHT]} of {len(lines)} learned and right",
+           f"{excused} no answer, and nobody can know ({sum(line['undecided'] for line in lines)} such wires)",
+           f"{len(quiet) - excused} no answer, but it can be known",
+           f"{count[WRONG]} WRONG ANSWERS"]
+    out += [f"{count[GUESS]} GUESSES where nobody can know"] if count[GUESS] else []
+    out += [f"{count[CHIP]} right drawings with which THE CHIP FAILED"] if count[CHIP] else []
+    faults = sum(line["fault"] for line in lines + silent)
+    out += [f"{faults} FAULTS of the ear, counted as no answer"] if faults else []
     if silent:
         out.append(f"{sum(line['verdict'] == NONE for line in silent)} of {len(silent)} wires without an answer gave none")
-    faults = sum(line["fault"] for line in lines + silent)
-    return out + ([f"{faults} FAULTS of the ear are counted as no answer"] if faults else [])
+    if lines:
+        out.append(f"{sum(line['recordings'] for line in lines)} recordings, {sum(line['samples'] for line in lines)} samples, "
+                   f"at most {max(line['recordings'] for line in lines)} recordings for one wire")
+    return out
 
 
 def main(words):
+    if words[:1] == ["--add"] and len(words) > 1:
+        try:
+            whole = add([json.loads(Path(name).read_text()) for name in words[1:]])
+        except ValueError as error:
+            sys.exit(str(error))
+        path = FOLDER / report_name(whole)
+        path.write_text(json.dumps(whole, indent=1))
+        print("\n".join([*whole["summary"], f"the report is {path.relative_to(ROOT)}"]))
+        return any(line["verdict"] in (WRONG, CHIP) or line["fault"] for line in whole["protocols"] + whole["silent"])
     jobs = 1
     if "--jobs" in words:
         at = words.index("--jobs")

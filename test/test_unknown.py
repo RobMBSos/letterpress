@@ -39,7 +39,7 @@ class Judge(unittest.TestCase):
     def test_the_truth_is_right(self):
         for protocol in self.codes("truth", 60):
             line = judged(protocol)
-            self.assertEqual(line["verdict"], u.RIGHT, f"{line['wrong']} {drawn.describe(protocol)}")
+            self.assertEqual(line["verdict"], u.GUESS if line["undecided"] else u.RIGHT, f"{line['wrong']} {drawn.describe(protocol)}")
 
     def test_every_lie_is_wrong(self):
         for protocol in self.codes("lies", 60):
@@ -88,14 +88,35 @@ class Judge(unittest.TestCase):
 
     def test_a_wire_where_zero_and_one_are_the_same(self):
         """x^8+x^4+1 divides the frame of 24 ones. So with 16 data bits the frame with every bit turned over is a frame
-        too, and nobody can hear which letter is zero. The judge has to accept both, and to know what data to expect.
-        With 32 data bits it does not divide, and the check sum tells."""
+        too, and nobody can hear which letter is zero. The judge finds the other drawing by itself, and an answer is a
+        guess, also the true one. With 32 data bits it does not divide, and the check sum tells."""
         protocol = {**self.codes("equal", 1)[0], "code": "plain", "crc_bits": 8, "crc": 0x11, "words": 1}
         swap = u.LIES["zero and one exchanged"]
-        self.assertEqual(judged(protocol, swap)["verdict"], u.RIGHT)
+        self.assertEqual(judged(protocol, swap)["verdict"], u.GUESS)
+        self.assertEqual(judged(protocol)["verdict"], u.GUESS)
+        self.assertEqual(judged(protocol, u.LIES["another polynomial"])["verdict"], u.WRONG)
+        self.assertEqual(u.undecided(protocol), {key: swap(protocol)[key] for key in u.KEYS})
+        self.assertIsNone(u.undecided({**protocol, "words": 2}))
         self.assertEqual(u.meaning(swap(protocol), protocol, [0x1234]), [0x1234 ^ 0xFFFF])
         self.assertEqual(u.meaning(protocol, protocol, [0x1234]), [0x1234])
         self.assertEqual(judged({**protocol, "words": 2}, swap)["verdict"], u.WRONG)
+
+    def test_which_wires_nobody_can_decide(self):
+        """The judge looks for another drawing among all names, codes and polynomials. Theory says that there is one only
+        if the code is plain and the frame of ones is a good frame. Both must name the same wires."""
+        found = 0
+        for protocol in self.codes("undecided", 1500):
+            protocol["offset"] = 0
+            ones = protocol["code"] == "plain" and drawn.check_sum(protocol, [1] * 16 * protocol["words"]) == [1] * protocol["crc_bits"]
+            other = u.undecided(protocol)
+            self.assertEqual(other is not None, ones, drawn.describe(protocol))
+            if other:
+                found += 1
+                rng = random.Random(found)
+                self.assertIsNone(u.difference(u.taught(other), protocol, rng))
+                words = u.data(protocol, rng)
+                self.assertNotEqual(u.meaning(other, protocol, words), words)
+        self.assertGreater(found, 3)
 
     def test_the_far_end_reads_on_its_own_clock(self):
         """The rate of the true drawing is not the rate of the sender. Half a percent is several letters in a long frame."""
@@ -181,10 +202,46 @@ class Judge(unittest.TestCase):
         self.assertIsNone(u.legal(good))
         self.assertIsNone(u.legal({**good, "rate": good["rate"] + 0.25, "more": 1}))
         for change in ({"cells": 5}, {"rate": 0}, {"rate": "fast"}, {"rate": float("nan")}, {"idle": 2}, {"zero": "012"}, {"zero": None}, {"code": "nrz"},
-                       {"crc": -1}, {"crc": 1 << 16}, {"crc_bits": 9}, {"words": 0}, {"words": 5}, {"ticks": None}):
+                       {"crc": -1}, {"crc": 1 << 16}, {"crc": good["crc"] - 1}, {"crc_bits": 9}, {"words": 0}, {"words": 5}, {"ticks": None}):
             self.assertIsNotNone(u.legal({**good, **change}), change)
         for nothing in ([], "drawing", 7, {}, {key: good[key] for key in u.KEYS if key != "crc"}):
             self.assertIsNotNone(u.legal(nothing))
+
+
+class Slices(unittest.TestCase):
+    """A run in slices has the result of a run in one piece, and slices that do not fit are refused."""
+
+    def part(self, low, high, seed="slices", quiet=False, **change):
+        lines = []
+        for number, protocol in enumerate(u.job_of(seed, 12), 1):
+            if low < number <= high:
+                ear = u.StandIn(protocol)
+                rng = random.Random(f"{seed}, wire {number}")
+                answer = ear.answer() if number % 5 else None
+                lines.append({"protocol": {**protocol, "kbps": 1}, **u.verdict(ear, answer, None, protocol, rng)})
+        silent = [{"verdict": u.NONE, "fault": False}] if high == 0 or quiet else []
+        return u.report({"seed": seed, "count": 12, "from": low, "to": high, "stand_in": False, **change}, lines, silent, {"a file": "1"})
+
+    def test_slices_add_up(self):
+        whole = self.part(0, 12, quiet=True)
+        silent = self.part(0, 0, count=0)
+        self.assertEqual(u.add([self.part(7, 12), silent, self.part(0, 3), self.part(3, 7)]), whole)
+        self.assertEqual(u.add([silent, self.part(0, 12)]), whole)
+        self.assertEqual(u.add([whole]), whole)
+        self.assertEqual(u.add([self.part(0, 3), self.part(3, 12)]), self.part(0, 12))
+        self.assertIn("ONLY A SLICE", self.part(3, 7)["summary"][0])
+        self.assertNotIn("ONLY A SLICE", " ".join(whole["summary"]))
+        self.assertEqual(whole["summary"][0], "10 of 12 learned and right")
+        self.assertEqual(len({u.report_name(p) for p in (whole, silent, self.part(0, 3), self.part(3, 7))}), 4)
+
+    def test_slices_that_do_not_fit(self):
+        a, b, c, silent = self.part(0, 3), self.part(3, 7), self.part(7, 12), self.part(0, 0, count=0)
+        for parts in ([a, b], [a, c], [b, c], [a, b, b, c], [a, self.part(2, 7), c], [a, b, {**c, "files": {"a file": "2"}}],
+                      [a, b, {**c, "stand_in": True}], [a, b, self.part(7, 12, seed="other")], [a, b, {**c, "protocols": c["protocols"][::-1]}],
+                      [a, b, {**c, "protocols": c["protocols"][1:]}],
+                      [silent, silent, a, b, c], [silent, self.part(0, 12, quiet=True)], [silent, a, b], [self.part(0, 0, "other", count=0), a, b, c]):
+            with self.assertRaises(ValueError):
+                u.add(parts)
 
 
 class Interface(unittest.TestCase):

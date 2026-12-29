@@ -5,12 +5,12 @@
 unknown.py has the far end, the ear and the comparison, and knows nothing of the chip. Here the chip runs the
 recorder program for every recording that the ear asks for. The answer becomes an alphabet, and with the two
 programs of the sealed round the chip says three frames of new data, which the far end reads on its own clock,
-and hears four new ones, one of them damaged. tools/unknown.sh runs it. ../build/unknown/job.json has the seed
-and the number of protocols, and the report goes to the same folder."""
+and hears four new ones, one of them damaged. tools/unknown.sh runs it. JOB names a file in ../build/unknown with
+the seed and the wires of this part, and the report goes to the same folder."""
 
 import json
+import os
 import random
-from pathlib import Path
 
 import cocotb
 from cocotb.triggers import Timer
@@ -23,9 +23,7 @@ import unknown as u
 from sealed import PIN, RECORDS, SAY, Wire, hear, voice
 from test import power_up
 
-FOLDER = Path(__file__).resolve().parent.parent / "build" / "unknown"
 SAID, HEARD, PAIRS = 3, 4, u.WORDS // 2
-CHIP = "the drawing is right, the CHIP FAILED"
 
 
 async def move(wires, edges):
@@ -128,15 +126,22 @@ async def one(dut, ear, line, protocol, rng):
     if protocol is None or answer is None or u.legal(answer):
         return out
     out |= await speak(dut, chip, u.taught(answer), protocol, rng)
-    if out["verdict"] == u.RIGHT and not passed(out):
-        out["verdict"] = CHIP
+    if out["verdict"] in (u.RIGHT, u.GUESS) and not passed(out):
+        out["verdict"] = u.CHIP
     elif out["verdict"] == u.WRONG and passed(out):
         out["wrong"] += ". The few frames of the chip did not show it"
     return out
 
 
 def job():
-    return json.loads((FOLDER / "job.json").read_text())
+    """What this run has to do. The wires without an answer are the part from 0 to 0."""
+    return json.loads((u.FOLDER / os.environ["JOB"]).read_text())
+
+
+def keep(work, lines, silent, given):
+    whole = u.report(work, lines, silent, given)
+    (u.FOLDER / u.report_name(work)).write_text(json.dumps(whole, indent=1))
+    log(cocotb.top, "\n".join([*whole["summary"], f"the report is build/unknown/{u.report_name(work)}"]))
 
 
 def story(line):
@@ -157,7 +162,10 @@ def log(dut, text):
 @cocotb.test()
 async def judge_of_the_judge(dut):
     """An ear that was told the drawing passes, and the recordings of the chip hold the frames of the wire.
-    One that changes the drawing a little does not pass, also if only the chip and the far end decide."""
+    One that changes the drawing a little does not pass, also if only the chip and the far end decide. If a run is
+    cut into slices, this test belongs to the first."""
+    if job()["from"] or not job()["to"]:
+        return
     source = random.Random("the judge is judged")
     protocol = drawn.draw(source)
     while not 4 <= 65536 / protocol["rate"] <= 8 or protocol["words"] > 2:
@@ -191,14 +199,16 @@ async def judge_of_the_judge(dut):
     ear = u.StandIn(same, u.LIES["zero and one exchanged"], asks=(3,))
     line = await one(dut, ear, u.wire(same, rng), same, rng)
     log(dut, f"zero and one exchanged where it is the same signal: {line['verdict']}{story(line)}")
-    assert line["verdict"] == u.RIGHT, line
+    assert line["verdict"] == u.GUESS and passed(line), line
 
 
 @cocotb.test()
 async def wires_without_an_answer(dut):
-    """Noise, a wire that never moves, a square wave, and one code outside the family that the seed picks."""
-    if job()["stand_in"]:
+    """Noise, a wire that never moves, a square wave, and one code outside the family that the seed picks.
+    A part of its own, because an ear that hears nothing may listen for a second, which is long for a simulator."""
+    if job()["to"]:
         return
+    given = u.files()
     rng = random.Random(f"{job()['seed']}, silent")
     lines = []
     for kind in ("noise", "still", "square wave", rng.choice(sorted(u.OUTSIDE))):
@@ -208,7 +218,7 @@ async def wires_without_an_answer(dut):
         finally:
             ear.close()
         log(dut, u.tell(kind, lines[-1], None))
-    (FOLDER / "silent.json").write_text(json.dumps(lines))
+    keep(job(), [], lines, given)
     assert not any(line["verdict"] == u.WRONG or line["fault"] for line in lines)
 
 
@@ -216,9 +226,14 @@ async def wires_without_an_answer(dut):
 async def unknown(dut):
     """Every drawn protocol. The report keeps every line. The test fails for a wrong answer, a fault or a failure of
     the chip, and not for an ear that says that it does not know."""
-    seed, count, stand_in = (job()[key] for key in ("seed", "count", "stand_in"))
-    lines, silent = [], json.loads((FOLDER / "silent.json").read_text()) if (FOLDER / "silent.json").exists() else []
-    for number, protocol in enumerate(u.job_of(seed, count), 1):
+    work, given = job(), u.files()
+    seed, stand_in = work["seed"], work["stand_in"]
+    if not work["to"]:
+        return
+    lines = []
+    for number, protocol in enumerate(u.job_of(seed, work["count"]), 1):
+        if not work["from"] < number <= work["to"]:
+            continue
         rng = random.Random(f"{seed}, wire {number}")
         ear = u.StandIn(protocol) if stand_in else u.Ear()
         try:
@@ -227,11 +242,5 @@ async def unknown(dut):
             ear.close()
         lines.append({"protocol": {**protocol, "kbps": round(drawn.bit_rate(protocol) / 1e3, 1)}, **line})
         log(dut, u.tell(number, line, protocol) + story(line))
-    text = u.summary(lines, silent)
-    failed = sum(line["verdict"] == CHIP for line in lines)
-    text += [f"{failed} right drawings with which THE CHIP FAILED"] if failed else []
-    text += ["A STAND-IN WAS TOLD EVERY DRAWING. This says nothing about learning."] if stand_in else []
-    name = "".join(c if c.isalnum() else "-" for c in seed)[:40] + ("-stand-in" if stand_in else "")
-    (FOLDER / f"{name}.json").write_text(json.dumps({"seed": seed, "count": count, "summary": text, "protocols": lines, "silent": silent}, indent=1))
-    log(dut, "\n".join(text))
-    assert not any(line["verdict"] in (u.WRONG, CHIP) or line["fault"] for line in lines)
+    keep(work, lines, [], given)
+    assert not any(line["verdict"] in (u.WRONG, u.CHIP) or line["fault"] for line in lines)
