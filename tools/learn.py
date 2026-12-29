@@ -10,6 +10,12 @@
     real = ear.name()            # real one-wire signal dict, or None
     print(ear.why)
 
+`ear.wants()` asks for 2 to 4096 clocks between two samples. At 60 MHz with
+880 words (14,080 samples), 4096 clocks covers about 0.96 s per recording at
+68.3 us per sample. Because of that limit, a wire whose pauses last more than
+about a second can look silent, and very slow UART rates below roughly 300 baud
+cannot fit enough characters inside one recording to be named with certainty.
+
 Pure Python, standard library only. Never guesses when it cannot be sure:
 a wrong answer is worse than None.
 """
@@ -19,6 +25,8 @@ import zlib
 CLOCK_HZ = 60_000_000.0
 CLOCK_NS = 1e9 / CLOCK_HZ
 MAX_RECORDINGS = 40
+MIN_CLOCKS = 2
+MAX_CLOCKS = 4096
 # (cells, allowed ticks in descending order) from the line-code family.
 TICKS_FOR_CELLS = {
     2: (8, 6, 5, 4),
@@ -543,7 +551,7 @@ class Ear:
         self._drawing = None
         self._named = None
         self.why = "no recordings yet"
-        self._silent_probes = [16, 128, 1024, 8192]
+        self._silent_probes = [16, 128, 1024, 4096]
         self._cell_hint = None
         self._no_rest_recs = 0
         self._failed_frame_recs = 0
@@ -553,10 +561,10 @@ class Ear:
         self._real_partial = None
 
     def wants(self):
-        """Clocks between two samples for the next recording, or None when finished."""
+        """Clocks between two samples (2 to 4096) for the next recording, or None when finished."""
         if self._done or len(self._recs) >= MAX_RECORDINGS:
             return None
-        return self._next_clocks
+        return max(MIN_CLOCKS, min(MAX_CLOCKS, int(self._next_clocks)))
 
     def hear(self, clocks, words):
         """Takes one recording: `clocks` between samples, `words` of 16 samples each."""
@@ -1004,7 +1012,7 @@ class Ear:
                     if _gf2_mod((1 << length) - 1, g_full) == 0:
                         return (
                             "ambiguous",
-                            "zero and one cannot be told apart because the check sum accepts inverted frames",
+                            "zero and one cannot be told apart on this wire because every frame is also valid with them exchanged",
                         )
 
             if pending > 0:

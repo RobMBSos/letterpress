@@ -199,13 +199,15 @@ def run_ear(wire_fn):
     ear = learn.Ear()
     recs = 0
     while (clocks := ear.wants()) is not None:
-        if not isinstance(clocks, int) or clocks < 2:
-            raise AssertionError(f"invalid clocks {clocks!r}")
+        if not isinstance(clocks, int) or not 2 <= clocks <= 4096:
+            raise AssertionError(f"invalid clocks {clocks!r} (must be integer 2..4096)")
         recs += 1
         if recs > 40:
             raise AssertionError("ear requested more than 40 recordings")
         words = wire_fn(clocks)
         ear.hear(clocks, words)
+    if not isinstance(ear.why, str) or not ear.why.strip():
+        raise AssertionError(f"missing or empty ear.why: {ear.why!r}")
     return ear.answer(), ear.name(), ear.why, recs, time.perf_counter() - t0
 
 
@@ -672,7 +674,7 @@ def main():
         elif ans is None:
             if ambig:
                 none_ambig += 1
-                miss_kinds["ambiguous_plain_crc"] += 1
+                miss_kinds[why] += 1
             else:
                 none_miss += 1
                 miss_kinds[why] += 1
