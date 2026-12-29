@@ -4,7 +4,8 @@
 (test/more/*_judge.py). Through the pins, so it also runs on the gates. tools/more_a.sh runs it.
 
     SEED    any text. It changes all contents, clock errors and edges.
-    WRONG   yes: every program or alphabet gets a small mistake, so every test has to fail."""
+    WRONG   yes: every program or alphabet gets a small mistake, so every test has to fail.
+            ears: the same for the receiving side of the protocols that have two sides."""
 
 import os
 import random
@@ -12,22 +13,26 @@ import sys
 from pathlib import Path
 
 import cocotb
-from cocotb.triggers import Event, First, Timer
+from cocotb.triggers import Event, First, Lock, Timer
 from cocotb.utils import get_sim_time
 
 for folder in ("tools/more", "test/more"):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / folder))
-from chip import DATA  # noqa: E402
+from chip import DATA, MAILBOX  # noqa: E402
 from test import power_up  # noqa: E402
 import tape as keep  # noqa: E402
 from standards import Wrong  # noqa: E402
 import dshot  # noqa: E402
 import dshot_judge  # noqa: E402
+import lin  # noqa: E402
+import lin_judge  # noqa: E402
 import mdio  # noqa: E402
 import mdio_judge  # noqa: E402
+import nec  # noqa: E402
+import nec_judge  # noqa: E402
 
 SEED = os.environ.get("SEED", "letterpress")
-WRONG = os.environ.get("WRONG") == "yes"
+WRONG, EARS = (os.environ.get("WRONG") == kind for kind in ("yes", "ears"))
 OUT, IN = 8, 8                                  # P8 is bit 2 of uo_out, and its input is bit 0 of `in`
 
 
@@ -72,10 +77,13 @@ def said(pin):
     return pin - 6
 
 
+LEVELS = [0x1F]                                 # what the far end drives. A signal shows a new value only later
+
+
 def put(dut, pin, level):
     """The far end drives an input pin, P8 to P12."""
-    now = int(dut.__getattr__("in").value)
-    dut.__getattr__("in").value = now & ~(1 << pin - 8) | level << pin - 8
+    LEVELS[0] = LEVELS[0] & ~(1 << pin - 8) | level << pin - 8
+    dut.__getattr__("in").value = LEVELS[0]
 
 
 def refused(judge, *trace):
@@ -93,7 +101,7 @@ async def play(edges, drive):
     for t, level in edges:
         wait = start + t - ps()
         if wait > 0:
-            await Timer(wait, "ps")
+            await Timer(round(wait), "ps")
         drive(level)
 
 
@@ -120,21 +128,121 @@ class FarEnd:
         await self.task
 
 
-async def teach(dut, source, alphabet, names=None):
-    """A chip with one program in thread 0 and its alphabet at the start of the data memory."""
+class Wire:
+    """One wire with pull-up between an output pin of the chip, the far end, and an input pin of the chip.
+    What the chip hears comes `late` ps after the bus, as from a transceiver. `force` is a fault on the bus."""
+
+    def __init__(self, dut, out_pin, in_pin, late):
+        self.dut, self.bit, self.pin, self.late = dut, said(out_pin), in_pin, late
+        self.other, self.force = 1, None
+        self.trace = [(ps(), 1)]
+        self.task = cocotb.start_soon(self.follow())
+
+    def says(self):
+        return int(self.dut.uo_out.value) >> self.bit & 1
+
+    async def follow(self):
+        while True:
+            await self.dut.uo_out.value_change
+            self.update()
+
+    def update(self):
+        level = self.says() & self.other if self.force is None else self.force
+        if level != self.trace[-1][1]:
+            self.trace.append((ps(), level))
+            cocotb.start_soon(self.later(level))
+
+    async def later(self, level):
+        if self.late:
+            await Timer(self.late, "ps")
+        put(self.dut, self.pin, level)
+
+    def drive(self, level):
+        self.other = 1 if level is None else level
+        self.update()
+
+    async def fault(self, level, wait, width):
+        """Holds the bus at a level, from `wait` ps on and for `width` ps."""
+        await Timer(round(wait), "ps")
+        self.force = level
+        self.update()
+        await Timer(round(width), "ps")
+        self.force = None
+        self.update()
+
+    def cut(self):
+        trace, self.trace = self.trace, [(ps(), self.trace[-1][1])]
+        return trace
+
+
+async def teach(dut, *lessons):
+    """A chip with one program in every thread, given as (source, alphabet, names) or (source, alphabet)."""
     chip, _ = await power_up(dut)
     dut.peer_rst_n.value = 0
     dut.ext_oe.value = 0
-    dut.__getattr__("in").value = 0x1F
-    await chip.write(DATA, 0, alphabet)
-    size = await chip.load(0, source, {"BASE": 0, **(names or {})})
-    await chip.run(1)
+    LEVELS[0] = dut.__getattr__("in").value = 0x1F
+    for thread, (source, alphabet, *names) in enumerate(lessons):
+        await chip.write(DATA, 64 * thread, alphabet)
+        size = await chip.load(thread, source, {"BASE": 64 * thread, **(names[0] if names else {})})
+        dut._log.info(f"thread {thread}: a program of {size + 10} words with the loader")
+    await chip.run((1 << len(lessons)) - 1)
     await Timer(30, "us")
-    dut._log.info(f"a program of {size + 10} words with the loader")
     return chip
 
 
+class Host:
+    """Looks after all mailboxes at once, for tests where several threads work at the same time."""
+
+    def __init__(self, chip, every_us):
+        self.chip, self.every = chip, every_us
+        self.waiting, self.got = [[] for _ in range(4)], [[] for _ in range(4)]
+        self.over, self.lock = False, Lock()
+        self.task = cocotb.start_soon(self.run())
+
+    async def run(self):
+        while not self.over:
+            async with self.lock:
+                now = await self.chip.status()
+                for t in range(4):
+                    if now["out"] >> t & 1:
+                        self.got[t] += await self.chip.read(MAILBOX, t)
+                    if self.waiting[t] and not now["in"] >> t & 1:
+                        await self.chip.write(MAILBOX, t, [self.waiting[t].pop(0)])
+            if not now["out"]:
+                await Timer(self.every, "us")
+
+    async def write(self, address, words):
+        """Into the data memory, between two rounds of the mailboxes."""
+        async with self.lock:
+            await self.chip.write(DATA, address, words)
+
+    async def read(self, address, count):
+        async with self.lock:
+            return await self.chip.read(DATA, address, count)
+
+    async def stop(self):
+        self.over = True
+        await self.task
+
+
 # ---- What the sigrok decoders have to print, see tape.py ----------------------------------------
+
+async def slow_stop(dut, number, test, judges):
+    """Like keep.stop, for slow protocols: keeps one of 60 samples. At 60 MHz the NEC decoder loses edges
+    that it reads well at 1 MHz, and the tapes would be very large."""
+    if number is None:
+        return
+    await keep.stop(dut, number, test, judges)
+    Path("tapes/slow").mkdir(exist_ok=True)
+    tape, note = Path(f"tapes/{number}.bin"), Path(f"tapes/{number}.json")
+    whole = tape.read_bytes()
+    thin = bytearray(3 * len(range(0, len(whole) // 3 * 3, 180)))
+    for k in range(3):
+        thin[k::3] = whole[k : len(whole) // 3 * 3 : 180]
+    Path(f"tapes/slow/{number}.bin").write_bytes(thin)
+    note.rename(f"tapes/slow/{number}.json")
+    tape.unlink()
+
 
 def mdio_tape(mdc, mdio, frames):
     """Each frame is (read, PHY, register, word), and the word is None if nobody answered."""
@@ -154,7 +262,7 @@ async def dshot600(dut):
     alphabet = dshot.sender(OUT)
     if WRONG:
         alphabet[52] = 3 << 12                                           # another polynomial
-    chip = await teach(dut, dshot.SENDER, alphabet)
+    chip = await teach(dut, (dshot.SENDER, alphabet))
     commands = [(0, 0), (2047, 1), (1046, 0), *((rng.randrange(2048), rng.randrange(2)) for _ in range(40))]
     wire = Edges(dut.uo_out, said(OUT))
     assert wire.trace[0][1] == 0, "the wire does not rest low"
@@ -181,7 +289,7 @@ async def mdio_controller(dut):
     alphabet = mdio.controller(MDC, MDIO)
     if WRONG:
         alphabet[32 + 13] = 1 << 14 | 14 << 10 | 1 << 7 | 15 << 3        # keeps the wire after some addresses
-    chip = await teach(dut, mdio.CONTROLLER, alphabet)
+    chip = await teach(dut, (mdio.CONTROLLER, alphabet))
     assert int(dut.uio_oe.value) >> MDC & 3 == 1, "MDC is driven at rest and MDIO is not"
     readings, count = [], 0
     clock, data = Edges(dut.bus, MDC), Edges(dut.bus, MDIO)
@@ -232,3 +340,238 @@ async def mdio_controller(dut):
     assert dut.clash.value == 0
     await keep.stop(dut, reel, "mdio", [mdio_tape(MDC, MDIO, readings)])
     dut._log.info(f"mdio: {count} frames, a quarter of them for a PHY that is not there")
+
+
+# ---- NEC infrared ---------------------------------------------------------------------------------
+
+def lin_tape(channel, frames):
+    """Each frame is (identifier, bytes), and all of them are right."""
+    expect = []
+    for identifier, data in frames:
+        pid = lin_judge.pid(identifier)
+        expect += ["Break condition", "Sync", f"ID: {identifier:02X} Parity: {pid >> 6} (ok)"]
+        expect += [f"Data: 0x{byte:02X}" for byte in data] + [f"Checksum: 0x{lin_judge.checksum(pid, data):02X}"]
+    return {"stack": [["uart", {"rx": channel, "baudrate": 19200}], ["lin", {"version": 2}]], "show": "lin", "expect": expect}
+
+
+def nec_tape(channel, codes):
+    """Each code is (address, command), or None for a repeat code."""
+    expect = []
+    for code in codes:
+        if code is None:
+            expect.append("Repeat code")
+        else:
+            a, c = code
+            expect += [f"Address: 0x{a:02X}", f"Address#: 0x{a ^ 255:02X}", f"Command: 0x{c:02X}", f"Command#: 0x{c ^ 255:02X}"]
+    return {"stack": [["ir_nec", {"ir": channel, "polarity": "active-high", "cd_freq": 38000}]],
+            "show": "ir_nec=addr:addr-inv:cmd:cmd-inv:repeat-code:warnings", "expect": expect}
+
+
+NEC_PPM, NEC_SHAKE = 30_000, 40_000_000         # 3 % is far more than a remote control needs. ps to each side
+
+
+@cocotb.test()
+async def nec_both(dut):
+    """One sender, and three receivers with remote controls that are right, slow and fast. All at the same time."""
+    rng = draw("nec")
+    speaks, hears = nec.sender(OUT), [nec.receiver(IN + k) for k in range(3)]
+    if WRONG:
+        speaks[48] = speaks[48] * 107 // 100                             # a carrier of 40.7 kHz
+    names, receiver = {"WATCH": nec.watch()}, nec.RECEIVER
+    if EARS:
+        receiver = receiver.replace("br zero fits", "br always fits")    # does not look at the inverted bytes
+    chip = await teach(dut, (nec.SENDER, speaks), *((receiver, h, names) for h in hears))
+    host = Host(chip, 50)
+    wire = Edges(dut.uo_out, said(OUT))
+    assert wire.trace[0][1] == 0, "there is light at rest"
+    reel = await keep.start(dut)
+
+    codes = []
+    for repeats in (1, 0):
+        code = rng.randrange(256), rng.randrange(256)
+        host.waiting[0] += [code[1] << 8 | code[0], repeats]
+        codes += [code] + [None] * repeats
+
+    async def remote(k, ppm):
+        want = []
+        for kind in ("sum", "right", "repeat", "cut", "right", "hole", "right"):
+            address, command = rng.randrange(256), rng.randrange(256)
+            edges = nec_judge.wave(address, command, kind == "repeat", False, ppm, shaker(rng, NEC_SHAKE), kind == "sum")
+            if kind == "cut":
+                edges = edges[: 2 * rng.randrange(1, 33)]
+            if kind == "hole":                                           # the mark of one bit is missing
+                hole = 2 * rng.randrange(1, 33)
+                del edges[hole : hole + 2]
+            await play(edges, lambda level: put(dut, IN + k, level))
+            want += {"right": [1, command << 8 | address], "repeat": [2]}.get(kind, [0])
+            await Timer(rng.randrange(6000, 9000), "us")
+            assert host.got[1 + k] == want, f"receiver {k}, {kind}: {host.got[1 + k]}, right is {want}"
+
+    remotes = [cocotb.start_soon(remote(k, ppm)) for k, ppm in enumerate((0, -NEC_PPM, NEC_PPM))]
+    for task in remotes:
+        await task
+    dut._log.info(f"nec: the receivers are done after {ps() / 1e9:.0f} ms")
+    while ps() - wire.trace[-1][0] < 45e9:
+        await Timer(1, "ms")
+    await host.stop()
+    edges = wire.cut()[1:]
+    starts = [0] + [k for k in range(2, len(edges), 2) if edges[k][0] - edges[k - 1][0] > 10e9] + [len(edges)]
+    parts = [edges[a:b] for a, b in zip(starts, starts[1:])]
+    assert [nec_judge.read(part, carrier=True) for part in parts] == codes
+    for a, b in zip(parts, parts[1:]):
+        assert abs(b[0][0] - a[0][0] - 110e9) < 1.1e9, "a code does not start 110 ms after the one before"
+    await slow_stop(dut, reel, "nec", [nec_tape(keep.sent(OUT), codes)])
+
+
+# ---- LIN ---------------------------------------------------------------------------------------------
+
+LIN_SHAKE = 160_000                             # ps to each side: more, and the judge can refuse a right frame
+LIN_LATE = 6_000_000                            # ps, the longest delay of a receiver in a LIN transceiver
+
+
+async def lin_commander(dut, host):
+    """The chip gives orders to a responder of the judge, which answers, stays silent, or makes mistakes."""
+    rng = draw("lin commander")
+    wire = Wire(dut, OUT, IN, rng.randrange(LIN_LATE + 1))
+    bit, count, reel, right = lin_judge.BIT, 0, await keep.start(dut), []
+    kinds = ["answer", "send"] * 4 + ["tape"] + ["sum", "answer", "silence", "send", "cut", "answer", "stop", "answer", "clash", "send", "clash", "answer"]
+    for n, kind in enumerate(kinds):
+        if kind == "tape":
+            await Timer(2, "ms")
+            await slow_stop(dut, reel, "lin", [lin_tape(keep.heard(IN), right)])
+            continue
+        identifier, size = rng.randrange(60), (1, 8)[n] if n < 2 else rng.randrange(1, 9)
+        data = bytes(rng.randrange(256) for _ in range(size))
+        ppm = (0, -19_999, 19_999)[n % 3]
+        device = lin_judge.Device(identifier, data, kind == "silence", kind == "sum", ppm, shaker(rng, LIN_SHAKE))
+        begin = ps()
+        if kind in ("send", "clash"):
+            if kind == "clash":                                          # another node pulls for longer than a byte
+                data = bytes(byte | 0x99 for byte in data)               # so that ones are pulled down for sure
+            host.waiting[0] += [lin.order(identifier, size, send=True), *data]
+            while wire.says():
+                await dut.uo_out.value_change                            # the break begins
+            if kind == "clash":
+                cocotb.start_soon(wire.fault(0, (37 + 10 * rng.uniform(0, size - 1)) * bit, 11 * bit))
+            want = {"send": [1], "clash": [3]}[kind]
+            await Timer(round((40 + 10 * (size + 1)) * bit) + 100_000_000, "ps")
+        else:
+            side = FarEnd(device, [dut.uo_out], wire.says, wire.drive)
+            host.waiting[0].append(lin.order(identifier, size))
+            want = [1, *data] if kind == "answer" else [0] if kind in ("silence", "cut") else [2]
+            while device.due is None:
+                await dut.uo_out.value_change
+            after, byte = device.due - ps(), 10 * bit / (1 + ppm / 1e6)
+            if kind == "cut":
+                there = rng.randrange(1, size + 1)
+                cocotb.start_soon(wire.fault(1, after + byte * there, byte * (size + 1 - there)))
+            if kind == "stop":
+                cocotb.start_soon(wire.fault(0, after + byte * (rng.randrange(size + 1) + 0.9), byte / 10))
+            await Timer(round(after + 14 * (size + 1) * bit) + 500_000_000, "ps")
+            await side.stop()
+        got, host.got[0] = host.got[0], []
+        assert got == want, f"commander, {kind}: {got}, right is {want}"
+        trace = wire.cut()
+        if kind in ("answer", "send"):
+            assert lin_judge.read(trace) == (identifier, data)
+            right.append((identifier, data))
+        elif kind == "silence":
+            assert lin_judge.read(trace, header=True) == (identifier, None)
+        else:
+            dut._log.info(f"lin: {kind} after {(ps() - begin) / 1e9:.1f} ms, the judge says: {refused(lin_judge.read, trace)}")
+        count += 1
+    dut._log.info(f"lin: the commander gave {count} orders until {ps() / 1e9:.0f} ms")
+
+
+async def lin_responder(dut, host, give, take, size):
+    """The judge gives orders, also wrong ones, and the chip answers or takes what comes."""
+    rng = draw("lin responder")
+    wire = Wire(dut, OUT + 1, IN + 1, rng.randrange(LIN_LATE + 1))
+    count = 0
+    kinds = ["take", "give"] * 3 + ["sum", "take", "cut", "give", "stop", "take", "parity", "give", "sync", "take"]
+    kinds += ["other", "give", "clash", "take", "break", "give", "break", "take", "header", "take"]
+    for n, kind in enumerate(kinds):
+        ppm, most = rng.choice(((0, LIN_SHAKE), (-4600, LIN_SHAKE), (4600, LIN_SHAKE), (-4999, 0), (4999, 0)))
+        reply = rng.choice((0, -19_999, 19_999))
+        bit = lin_judge.BIT / (1 + ppm / 1e6)
+        data = bytes(rng.randrange(256) for _ in range(size))
+        shake = shaker(rng, most)
+        want, pause = [], rng.randrange(100, 2000)
+        if kind in ("give", "clash"):
+            if kind == "clash" or rng.random() < 0.7:                    # new bytes, in another place
+                own = [rng.randrange(256) | (0x99 if kind == "clash" else 0) for _ in range(rng.randrange(1, 9))]
+                place = 640 + 16 * rng.randrange(8)
+                await host.write(place, [len(own), *own])
+                host.waiting[1].append(place)
+                lin_responder.own = own
+                await Timer(200, "us")
+            own = lin_responder.own
+            edges = lin_judge.wave(give, None, ppm, shake)
+            pause += round(12 * (len(own) + 1) * bit / 1e6)
+            if kind == "clash":
+                want = [3]
+                cocotb.start_soon(wire.fault(0, (38 + 10 * rng.uniform(0, len(own) - 1)) * bit, 11 * bit))
+        elif kind in ("parity", "sync"):
+            wrong = [0x55, lin_judge.pid(take) ^ 1 << rng.choice((6, 7))] if kind == "parity" else [0x54, lin_judge.pid(take)]
+            edges = [(0, 0), (round(14 * bit), 1)] + lin_judge.serial(wrong, 16 * bit, bit, shake)
+            edges += lin_judge.answer(take, data, 37 * bit, bit, shake, False)
+        else:
+            identifier = take if kind != "other" else next(i for i in iter(lambda: rng.randrange(60), None) if i not in (give, take))
+            edges = lin_judge.wave(identifier, data, ppm, shake, kind == "sum", reply)
+            byte = 10 * bit / (1 + reply / 1e6)
+            if kind in ("take", "sum"):
+                want = [1, *data] if kind == "take" else [2]
+            if kind in ("cut", "break"):
+                end = 37 * bit + byte * rng.randrange(1, size + 1) - bit / 2
+                edges = [e for e in edges if e[0] < end]
+                want = [0]
+                pause = 12_000 if kind == "cut" else 0                   # or the next break comes at once
+            if kind == "stop":
+                cocotb.start_soon(wire.fault(0, 37 * bit + byte * (rng.randrange(size + 1) + 0.9), byte / 10))
+                want = [2]
+            if kind == "header":
+                edges = [e for e in edges if e[0] < 25 * bit]            # nothing after the sync byte
+        await play(edges, wire.drive)
+        await Timer(round(bit) + 100_000_000 + pause * 1_000_000, "ps")
+        if kind == "break":                                              # the next break comes in the middle
+            wire.cut()
+            continue
+        got, host.got[1] = host.got[1], []
+        if kinds[n - 1] == "break":
+            assert got.pop(0) in (0, 2), "a frame that was cut by a break"
+        assert got == want, f"responder, {kind}: {got}, right is {want}"
+        trace = wire.cut()
+        if kind in ("take", "other"):
+            assert lin_judge.read(trace) == (identifier, data)
+        elif kind == "give":
+            assert lin_judge.read(trace) == (give, bytes(own))
+        else:
+            dut._log.info(f"lin: {kind}, the judge says: {refused(lin_judge.read, trace)}")
+        count += 1
+    dut._log.info(f"lin: the responder heard {count} headers until {ps() / 1e9:.0f} ms")
+
+
+@cocotb.test()
+async def lin_both(dut):
+    """A commander and a responder on two buses at the same time. The far ends are the judge."""
+    rng = draw("lin")
+    give, take, *_ = rng.sample(range(60), 2)
+    size = rng.randrange(1, 9)
+    commander, responder = lin.COMMANDER, lin.RESPONDER
+    if WRONG:
+        commander = commander.replace("xor r0 r2", "or r0 r2", 1)        # wrong parity for some identifiers
+    if EARS:
+        responder = responder.replace("shr r0 8\n        ldih r3 0", "ldi r0 0\n        ldih r3 0")  # drops carries
+    more = {"GIVE": lin_judge.pid(give), "TAKE": lin_judge.pid(take), "COUNT": size}
+    chip = await teach(
+        dut, (commander, lin.bus(OUT, IN), lin.names(512)), (responder, lin.bus(OUT + 1, IN + 1), lin.names(528, **more))
+    )
+    await chip.write(DATA, 640, [2, 0x4F, 0x21])
+    lin_responder.own = [0x4F, 0x21]
+    host = Host(chip, 20)
+    host.waiting[1].append(640)
+    await Timer(1, "ms")
+    tasks = [cocotb.start_soon(lin_commander(dut, host)), cocotb.start_soon(lin_responder(dut, host, give, take, size))]
+    for task in tasks:
+        await task
+    await host.stop()

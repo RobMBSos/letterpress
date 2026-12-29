@@ -12,5 +12,8 @@ fast="SIM_BUILD=sim_build/more EXTRA_ARGS='--no-public-flat-rw --public-depth 1 
 tools/box.sh "cd test && export SEED='${SEED:-letterpress}' WRONG=$WRONG; SIM=${SIM:-verilator} timeout ${LIMIT:-3000} make COCOTB_TEST_MODULES=more_a COCOTB_RESULTS_FILE=sim_build/more_a.xml ${1:+COCOTB_TEST_FILTER=$1} TAPES=$TAPES $fast ${*:2} 2>&1" > build/more_a.log 2>&1
 grep -E "^%Error|Assertion|Wrong|Error:|clash|\*\* |INFO +cocotb.tb" build/more_a.log | grep -v '\*\*\*\*\*' | cut -c1-260
 if [ "$TAPES" = yes ]; then
-  docker run --rm -v "$PWD":/w -w /w letterpress-sigrok python3 test/outside.py
+  outside() { docker run --rm -v "$PWD":/w -w /w letterpress-sigrok python3 -c "import sys; sys.path.insert(0, 'test')
+import outside; outside.RATE = $1; sys.argv = ['outside.py', '$2']; outside.main()"; }
+  ls test/tapes/*.json > /dev/null 2>&1 && outside 60_000_000 test/tapes
+  ls test/tapes/slow/*.json > /dev/null 2>&1 && outside 1_000_000 test/tapes/slow
 fi
