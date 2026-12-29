@@ -205,7 +205,16 @@ async def peer(dut, device, width=1):
 
 
 @cocotb.test()
-async def modbus(dut):
+async def modbus19200(dut):
+    await holding_registers(dut, 19200, "even")
+
+
+@cocotb.test()
+async def modbus115200(dut):
+    await holding_registers(dut, 115200, "none")
+
+
+async def holding_registers(dut, baud, parity):
     tape_start_number()
     for i, rng in enumerate(seeds()):
         unit = rng.randint(1, 246)
@@ -213,25 +222,33 @@ async def modbus(dut):
         request = mj.question(unit, rng.randint(0, 120), rng.randint(1, 8))
         off = (0, 0.02, -0.02, 0.01999, -0.01999)[i % 5]
         requests = [(request, "crc"), request]
+        if i in (0, 4):
+            # Flip parity (first stop for 8N2) on a data byte or the last
+            # CRC byte. Keep all data and the checksum intact.
+            requests.insert(1, (request, (3 if i == 0 else 7, "parity")))
         if i == 0:
             requests += [(request, (3, "pause")), (request, (3, "stop")), request[:3],
                          mj.question(unit + 1, 1, 2), mj.question(unit, 127, 2),
                          mj.question(unit, 0, 0), mj.question(unit, 7, 1, 4), request]
         expected = [None if isinstance(q, tuple) or len(q) != 6 else mj.answer(q, regs, unit) for q in requests]
-        baud = 115200
-        client = mj.Client(requests, baud, "none", off=off, shake=mj.most_shake(baud, off) * 0.9,
-                           patience=3000 * US, rng=rng)
-        alphabet = mb.alphabet()
+        short, long = mj.silences(baud)
+        client = mj.Client(requests, baud, parity, off=off, shake=mj.most_shake(baud, off) * 0.9,
+                           patience=round(long) + 100 * US, rng=rng)
+        alphabet, source = mb.alphabet(baud), mb.source(baud)
         if BROKEN:
-            alphabet[52] ^= 0x100
-        chip = await load(dut, mb.SOURCE, alphabet, UNIT=unit)
+            if parity == "even":
+                source = source.replace("say 0 1", "say 1 1")  # stuck high parity
+            else:
+                alphabet[52] ^= 0x100
+        chip = await load(dut, source, alphabet, UNIT=unit)
         await chip.write(DATA, 128, list(regs.values()))
         await chip.run(1)
         await Timer(40, "us")
         board = cocotb.start_soon(peer(dut, client))
         reel = None
         wire = Wire(dut)
-        for _ in range(50 * len(requests)):
+        for _ in range(125 * len(requests)):
+            assert client.results == expected[:len(client.results)], (client.results, expected, off)
             if keep.ON and reel is None and len(client.results) == len(requests) - 1:
                 reel = await keep.start(dut)
             await Timer(200, "us")
@@ -240,16 +257,19 @@ async def modbus(dut):
         board.cancel()
         assert client.results == expected and not client.errors, (client.results, expected, client.errors)
         replies = [r for r in expected if r]
-        assert [f.data for f in mj.read(wire.stop(), baud, "none")] == replies
+        assert [f.data for f in mj.read(wire.stop(), baud, parity)] == replies
         if reel:
             data = replies[-1]
             values = [int.from_bytes(data[k:k + 2], "big") for k in range(3, len(data), 2)]
-            stack = [["uart", {"rx": keep.sent(8), "baudrate": baud, "parity": "none", "stop_bits": "2.0"}],
+            stack = [["uart", {"rx": keep.sent(8), "baudrate": baud, "parity": parity,
+                               "stop_bits": "1.0" if parity == "even" else "2.0"}],
                      ["modbus", {"scchannel": "RX", "cschannel": "TX"}]]
             want = [f"Slave ID: {unit}", "Function 3: Read Holding Registers", f"Byte count: {data[2]}",
                     *(f"0x{v:04X} / {v}" for v in values), "CRC correct"]
-            await finish(dut, reel, "modbus", {"stack": stack, "show": "modbus=sc", "expect": want})
-        dut._log.info(f"Modbus {chip.top} words, {len(requests)} requests, {len(replies)} responses, {off:+.5f} clock")
+            await finish(dut, reel, "modbus", {"stack": stack, "show": "uart=rx-parity-err,modbus=sc", "expect": want})
+        dut._log.info(f"Modbus {baud} {parity}, {chip.top} words, {len(requests)} requests, "
+                      f"{len(replies)} responses, {off:+.5f} clock, t1.5/t3.5 {short / US:.3f}/{long / US:.3f} us, "
+                      f"shortest turnaround {min(client.pauses) / US:.3f} us")
 
 
 @cocotb.test()
