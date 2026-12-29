@@ -19,6 +19,8 @@ import tape as keep
 sys.path.insert(0, str(Path(__file__).resolve().parent / "more"))
 import dmx_judge as dj
 from more import dmx
+import arinc429_judge as aj
+from more import arinc429 as arinc
 
 US = 1_000_000
 BROKEN = os.getenv("BREAK") == "yes"
@@ -134,3 +136,40 @@ async def dmx512(dut):
             if not damage:
                 assert bytes(await chip.read(DATA, 64, size)) == packet
         dut._log.info(f"DMX TX {tx} RX {chip.top} words, 2 packets sent, 3 received, 2 bad stops, 1 cut")
+
+
+@cocotb.test()
+async def arinc429(dut):
+    for rng in seeds():
+        for speed in (100_000, 12_500):
+            def word():
+                return aj.word(rng.randrange(256), rng.getrandbits(19), rng.randrange(4), rng.randrange(4))
+
+            words = [word() for _ in range(3)]
+            alphabet = arinc.alphabet(speed, True)
+            if BROKEN:
+                alphabet[52] = 0
+            chip = await load(dut, arinc.TX, alphabet, idle=0)
+            await chip.run(1)
+            await Timer(40, "us")
+            wire = Wire(dut, 2)
+            for value in words:
+                await chip.send(0, value & 65535)
+                await chip.send(0, value >> 16 & 32767)
+                await Timer(38 * 1_000_000 // speed, "us")
+            assert [w.value for w in aj.read(*wire.stop(), speed)] == words
+            tx = chip.top
+            chip = await load(dut, arinc.RX, arinc.alphabet(speed, False), idle=0)
+            await chip.run(1)
+            for off, damage in [(0, None), (0, "parity"), (-0.01, None), (0, "short"),
+                                (0, "both"), (0.01, None)]:
+                value = word()
+                traces = aj.wave([value], speed, off=off, shake=aj.most_shake(speed, off) * 0.9,
+                                 rng=rng, spoil=(0, damage) if damage else None)
+                await drive(dut, *traces)
+                await Timer(5 * 1_000_000 // speed, "us")
+                assert await chip.receive(0, 10) == int(not damage), (speed, off, damage)
+                if not damage:
+                    low, high = await chip.receive(0), await chip.receive(0)
+                    assert low | high << 16 == value
+            dut._log.info(f"ARINC {speed} TX {tx} RX {chip.top} words, 3 sent, 3 received, parity/short/both refused")
