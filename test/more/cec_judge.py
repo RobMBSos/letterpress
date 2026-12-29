@@ -4,6 +4,7 @@
 wave(message, ack=False, ppm=0, jitter=lambda: 0) -> edges from first fall.
 ack=False gives initiator alone, True adds low ACKs (direct address).
 read(bus, follower=None) -> (bytes, list of ACK bits, 0 if pulled low).
+The result has .cut set if the initiator stopped at the first NACK before EOM.
 Optional follower edges (1=released) check who answered and onset delay.
 Device(address, missing=False).step(ps, initiator_level) -> 0 or None.
 Call on changes and at .due (ps or None). No check sum. Positive ppm faster.
@@ -55,6 +56,15 @@ def pulses(trace):
     return result
 
 
+class Reading(tuple):
+    """Keep the original pair for callers that unpack or compare it."""
+
+    def __new__(cls, message, replies, cut):
+        pair = super().__new__(cls, (message, replies))
+        pair.cut = cut
+        return pair
+
+
 def read(bus, follower=None):
     marks = pulses(bus)
     need(11 <= len(marks) <= 161 and len(marks) % 10 == 1, "wrong CEC block count or length")
@@ -72,16 +82,24 @@ def read(bus, follower=None):
     for i in range(0, len(bits), 10):
         message.append(sum(x << (7 - j) for j, x in enumerate(bits[i:i + 8])))
         eom, ack = bits[i + 8:i + 10]
-        need(eom == (i + 10 == len(bits)), "misplaced CEC end of message")
+        need(not eom or i + 10 == len(bits), "misplaced CEC end of message")
         replies.append(ack)
         if not ack:
             lows.append(marks[i + 10])
+    # Linux CEC pin error injection, "Transmit Messages", tx-ignore-nack-until-eom:
+    # the initiator can finish the message or stop at the first refusal.
+    # See also Linux v6.12 drivers/media/cec/core/cec-pin.c, lines 603-619.
+    cut = not eom
+    if cut:
+        nack = 0 if message[0] & 15 == 15 else 1
+        need(len(message) < 16 and replies[-1] == nack and nack not in replies[:-1],
+             "misplaced CEC end of message")
     if follower is not None:
         answers = pulses(follower)
         need(len(answers) == len(lows), "unexpected or missing follower pulse")
         for (start, end), (a, b) in zip(lows, answers):
             need(0 <= a - start <= 350 * US and b == end, "late or misplaced CEC acknowledge")
-    return bytes(message), replies
+    return Reading(bytes(message), replies, cut)
 
 
 class Device:
