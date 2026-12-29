@@ -19,6 +19,8 @@ import tape as keep
 sys.path.insert(0, str(Path(__file__).resolve().parent / "more"))
 import dmx_judge as dj
 from more import dmx
+import mil1553_judge as mil
+from more import mil1553 as avionics
 import modbus_judge as mj
 from more import modbus as mb
 import arinc429_judge as aj
@@ -244,3 +246,64 @@ async def modbus(dut):
                     *(f"0x{v:04X} / {v}" for v in values), "CRC correct"]
             await finish(dut, reel, "modbus", {"stack": stack, "show": "modbus=sc", "expect": want})
         dut._log.info(f"Modbus {chip.top} words, {len(requests)} requests, {len(replies)} responses, {off:+.5f} clock")
+
+
+@cocotb.test()
+async def mil1553(dut):
+    for i, rng in enumerate(seeds()):
+        address, sub, count = rng.randint(1, 30), rng.randint(1, 30), rng.randint(1, 8)
+        if i == 4:
+            count = 32
+        data = [rng.getrandbits(16) for _ in range(count)]
+        off = (0, 0.001, -0.001)[i % 3]
+        shake = 12_500
+        command = mil.command(address, 0, sub, count)
+        query = mil.command(address, 1, sub, count)
+        sent = [command, *map(mil.data, data)]
+        alphabet = avionics.alphabet()
+        if BROKEN:
+            alphabet[48] *= 2
+        chip = await load(dut, avionics.BC, alphabet, idle=0)
+        await chip.write(DATA, 65, data)
+        await chip.run(1)
+        await Timer(40, "us")
+        rt = mil.RemoteTerminal(address, wait=(4, 8, 12)[i % 3] * US, off=off, shake=shake, rng=rng)
+        board = cocotb.start_soon(peer(dut, rt, 2))
+        wire = Wire(dut, 2)
+        for word, silent, spoil in [(command, 0, 0), (query, 1, 0), (query, 0, 1), (query, 0, 0)]:
+            rt.silent, rt.spoil = silent, spoil
+            await chip.send(0, word.value)
+            await Timer((count + 3) * 20, "us")
+            assert await chip.receive(0, 200) == int(not silent and not spoil), (word, silent, spoil, rt.errors)
+            if not (silent or spoil):
+                got = await chip.read(DATA, 128, 1 + word.transmit * count)
+                assert got == [mil.status(address).value] + (data if word.transmit else [])
+        board.cancel()
+        heard = mil.read(*wire.stop())
+        assert not rt.errors and len(rt.heard) == 4 and rt.memory[sub][:count] == data
+        assert [[w[:2] for w in m] for m in heard] == [[w[:2] for w in m] for m in [sent, [query], [query], [query]]]
+        bc = chip.top
+        chip = await load(dut, avionics.RT, avionics.alphabet(), idle=0, RT=address, SUB=sub)
+        reply = [rng.getrandbits(16) for _ in range(count)]
+        await chip.write(DATA, 65, reply)
+        messages = [(sent, (1, "parity")), (sent, (0, "code")), (sent, (count, "short")),
+                    [mil.command(0, 1, sub, count)], sent, [query]]
+        controller = mil.BusController(messages, off=off, shake=shake, rng=rng)
+        await chip.run(1)
+        board = cocotb.start_soon(peer(dut, controller, 2))
+        for word in (command, query):
+            assert await chip.receive(0, 1200) == word.value, controller.results
+        await Timer(25, "us")
+        board.cancel()
+        assert not controller.errors and controller.done, (controller.results, controller.errors)
+        assert controller.results[:4] == [None] * 4
+        for (status, words), expect in zip(controller.results[4:], [[], reply], strict=True):
+            assert status.same(mil.status(address)) and words == expect
+        assert await chip.read(DATA, 129, count) == data
+        wire = Wire(dut, 2)
+        await drive(dut, *mil.wave([query], off=off, shake=shake, rng=rng))
+        await Timer(35 + count * 20, "us")
+        assert await chip.receive(0, 10) == query.value
+        answer, = mil.read(*wire.stop())
+        assert mil.check_answer([query], answer)[1] == reply
+        dut._log.info(f"1553 BC {bc} RT {chip.top} words, 4 BC and 7 RT exchanges ({count} data words), response ps {controller.waits}")
