@@ -9,6 +9,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build
+w=/w; [[ ${BOX:-} == none ]] && w=$PWD          # where box.sh has this folder
 name=${1:-}
 [[ "$name" =~ ^[a-z0-9_]*$ && ${SEEDS:-1} =~ ^[1-9][0-9]*$ ]] || exit 2
 seed=$(printf %s "${SEED:-letterpress}" | base64 | tr -d '\n')
@@ -24,7 +25,7 @@ if [[ ${GATES:-no} == yes ]]; then
     root="build/more_b_gates/${name:-all}"
     mkdir -p "$root"
     log="$root/gate.log"
-    sim="icarus SIM_BUILD=/w/$root COCOTB_RESULTS_FILE=/w/$root/results.xml"
+    sim="icarus SIM_BUILD=$w/$root COCOTB_RESULTS_FILE=$w/$root/results.xml"
     flags="$flags GATES=yes"
     limit=${LIMIT:-43200}
 fi
@@ -39,5 +40,7 @@ fi
 grep -E 'INFO +cocotb.tb|TESTS=' "$log"
 grep -q 'PASS=[1-9].*FAIL=0' "$log"
 if [[ ${TAPES:-no} == yes && "$name" != arinc429 && "$name" != mil1553 ]]; then
-    docker run --rm --network none -v "$PWD":/w:ro -w /w letterpress-sigrok python3 test/outside.py test/tapes/more_b
+    sigrok="docker run --rm --network none -v $PWD:/w:ro -w /w letterpress-sigrok"
+    [[ ${BOX:-} == none ]] && sigrok=
+    $sigrok python3 test/outside.py test/tapes/more_b
 fi
