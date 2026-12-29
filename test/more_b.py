@@ -19,6 +19,8 @@ import tape as keep
 sys.path.insert(0, str(Path(__file__).resolve().parent / "more"))
 import dmx_judge as dj
 from more import dmx
+import usbpd_judge as pd
+from more import usbpd as power
 import dali_judge as lamp
 from more import dali as light
 import mil1553_judge as mil
@@ -342,3 +344,121 @@ async def dali(dut):
         board.cancel()
         assert len(gear.heard) == len(cases)
         dut._log.info(f"DALI {chip.top} words, queries {len(cases)}, {off:+.5f} clock, reply {level}")
+
+
+async def cc(dut, port, outputs):
+    start = now()
+    while True:
+        t = now() - start
+        level = int(dut.uio_out.value) & 1 if int(dut.uio_oe.value) & 1 else None
+        if not outputs or outputs[-1][1] != level:
+            outputs.append((t, level))
+        other = port.step(t, level)
+        assert not port.errors, port.errors
+        dut.ext_oe.value = int(other is not None)
+        dut.ext_o.value = other or 0
+        events = [dut.uio_out.value_change, dut.uio_oe.value_change]
+        if port.due is not None:
+            events.append(Timer(max(1, port.due - t), "ps"))
+        await First(*events)
+
+
+def pd_lines(header, objects):
+    crc = int.from_bytes(pd.crc(pd.payload(header, objects)), "little")
+    return [f"H:{header:04x}", *(f"[{i}]{o:08x}" for i, o in enumerate(objects)), f"CRC:{crc:08x}", "EOP"]
+
+
+async def pd_tape(dut, reel, first, second):
+    if reel is not None:
+        # The decoder waits a millisecond for another edge before it
+        # reports the last packet.
+        await Timer(1100, "us")
+        await finish(dut, reel, "usbpd", {"stack": [["usb_power_delivery", {"cc1": 0}]],
+                     "show": "usb_power_delivery=header:data:crc:eop:warnings", "expect": first + second})
+
+
+async def pd_damage(dut, chip, header, objects, damage):
+    start = now()
+    trace = pd.wave(header, objects, spoil=damage)
+    wire = []
+
+    async def watch():
+        while True:
+            if int(dut.uio_oe.value) & 1:
+                wire.append(now())
+            await dut.uio_oe.value_change
+
+    watcher = cocotb.start_soon(watch())
+    for t, b in trace:
+        if start + t > now():
+            await Timer(start + t - now(), "ps")
+        dut.ext_oe.value = int(b is not None)
+        dut.ext_o.value = b or 0
+    await Timer(200, "us")
+    assert await chip.receive(0, 400) == 0, damage
+    watcher.cancel()
+    assert not wire, f"GoodCRC after {damage}"
+
+
+@cocotb.test()
+async def usbpd(dut):
+    tape_start_number()
+    for i, rng in enumerate(seeds()):
+        off = (0, 0.1, -0.1)[i % 3]
+        image = power.image()
+        if BROKEN:
+            image[112:128] = [1] * 16
+        chip = await load(dut, power.TX, image)
+        await chip.run(1)
+        await Timer(40, "us")
+        for k in range(3 if i == 0 else 1):
+            port = pd.Port(off=off, shake=0.015, rng=rng, silent=int(k == 1), spoil=int(k == 2))
+            outputs = []
+            board = cocotb.start_soon(cc(dut, port, outputs))
+            objects = (rng.getrandbits(32),)
+            header = pd.header(pd.REQUEST, 1, rng.randrange(8))
+            fields = power.nibbles(header, objects)
+            await chip.write(DATA, 128, fields)
+            reel = await keep.start(dut) if not k else None
+            await chip.send(0, len(fields))
+            await Timer(1250, "us")
+            got = await chip.receive(0, 200)
+            board.cancel()
+            message = pd.read(outputs)
+            assert (message.header, message.objects) == (header, objects)
+            assert got == int(k == 0), (got, k, port.errors)
+            assert len(port.heard) == 1 and not port.errors
+            ack = pd.header(pd.GOOD_CRC, 0, message.id, 1, 1, 0)
+            await pd_tape(dut, reel, pd_lines(header, objects), pd_lines(ack, ()))
+        tx = chip.top
+        chip = await load(dut, power.RX, power.image())
+        await chip.run(1)
+        await Timer(40, "us")
+        if i == 0:
+            for damage in ("crc", "symbol", "eop"):
+                await pd_damage(dut, chip, header, objects, damage)
+        port = pd.Port(off=off, shake=0.015, rng=rng)
+        objects = tuple(rng.getrandbits(32) for _ in range((2, 1, 7, 3, 5)[i % 5]))
+        identifier = rng.randrange(8)
+        port.next_id = identifier
+        port.send(pd.SOURCE_CAPABILITIES, objects)
+        outputs = []
+        reel = await keep.start(dut)
+        board = cocotb.start_soon(cc(dut, port, outputs))
+        await Timer(100, "us")
+        sent, _ = port.expect
+        await Timer(900, "us")
+        received = await chip.receive(0, 500)
+        await Timer(30, "us")
+        board.cancel()
+        fields = power.nibbles(pd.header(pd.SOURCE_CAPABILITIES, len(objects), identifier, 1, 1), objects)
+        assert received == len(fields), (received, off, port.errors)
+        assert await chip.read(DATA, 192, received) == fields
+        assert port.sent == [(pd.SOURCE_CAPABILITIES, objects)] and not port.errors
+        answer = pd.read(outputs)
+        gap = pd.check_answer(sent, answer)
+        ack = pd.header(pd.GOOD_CRC, 0, identifier, 0, 0, 0)
+        assert answer.header == ack
+        await pd_tape(dut, reel, pd_lines(sent.header, objects), pd_lines(ack, ()))
+        dut._log.info(f"USB PD TX {tx} RX {chip.top} words, clock {off:+.2f}, {3 if i == 0 else 1} requests, "
+                      f"1 capabilities message with {len(objects)} objects, GoodCRC after {gap / US:.3f} us")
