@@ -207,6 +207,34 @@ def check_cec():
     bad += refused(cec, edges[:-2])
     bad += refused(cec, bus, moved(follower, 0, 351 * cec.US))
     bad += refused(cec, edges[:6] + [(t + 351 * cec.US, b) for t, b in edges[6:]])
+
+    # One start pulse and ten pulses per block. The two traces differ
+    # only in the ACK slots. Broadcast reverses the meaning of the bit.
+    for data, ack, nack in [(b"\x40\x0f\x12", 0, 1), (b"\x4f\x82\x10", 1, 0)]:
+        yes = cec.wave(data, ack=not ack)
+        no = cec.wave(data, ack=not nack)
+        for blocks in (1, 2):
+            start = 2 + 20 * (blocks - 1)
+            end = start + 20
+            attempt = yes[:start] + no[start:end]
+            replies = [ack] * (blocks - 1) + [nack]
+            lows = [edge for i, bit in enumerate(replies, 1) if not bit
+                    for edge in attempt[20*i:20*i + 2]]
+            result = cec.read(attempt, lows)
+            need(result.cut and result == (data[:blocks], replies), "CEC cut at first NACK")
+            bad += refused(cec, yes[:end])       # stopped after success
+            bad += refused(cec, attempt[:-2])   # missing the ACK slot itself
+            bad += refused(cec, attempt, [] if lows else attempt[-2:])
+        bad += refused(cec, no[:42])            # stopped after a second NACK
+        bad += refused(cec, moved(no, 19, -900 * cec.US))  # EOM then more data
+        for trace, bit in [(yes, ack), (no, nack)]:
+            result = cec.read(trace)
+            need(not result.cut and result == (data, [bit] * len(data)), "CEC sent through EOM")
+        final = cec.read(yes[:42] + no[42:])
+        need(not final.cut and final == (data, [ack, ack, nack]), "CEC NACK on EOM")
+    # EOM cannot promise a seventeenth block, even on a refusal.
+    longest = cec.wave(bytes(16), ack=True)
+    bad += refused(cec, moved(moved(longest, -3, 900 * cec.US), -1, -900 * cec.US))
     return bad
 
 
