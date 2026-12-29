@@ -52,6 +52,14 @@ def ps():
     return round(get_sim_time("ps"))
 
 
+async def until(ready, what, every_us=1, most_ms=100):
+    """Waits for something that the chip has to do. A program that stays silent fails here, and does not go on for ever."""
+    end = ps() + most_ms * 1_000_000_000
+    while not ready():
+        assert ps() < end, f"{what}: nothing after {most_ms} ms"
+        await Timer(every_us, "us")
+
+
 def draw(name):
     return random.Random(f"{SEED} {name}")
 
@@ -241,6 +249,7 @@ async def recorder(dut, path):
 
 async def teach(dut, *lessons):
     """A chip with one program in every thread, given as (source, alphabet, names) or (source, alphabet)."""
+    dut.spi.value = 0b100                       # a test that failed can leave the port of the host in the middle of a word
     chip, _ = await power_up(dut)
     dut.peer_rst_n.value = 0
     dut.ext_oe.value = 0
@@ -539,8 +548,7 @@ async def lin_commander(dut, host):
             if kind == "clash":                                          # another node pulls for longer than a byte
                 data = bytes(byte | 0x99 for byte in data)               # so that ones are pulled down for sure
             host.waiting[0] += [lin.order(identifier, size, send=True), *data]
-            while wire.says():
-                await Timer(1, "us")                                     # the break begins
+            await until(lambda: not wire.says(), f"commander, {kind}")   # the break begins
             if kind == "clash":
                 cocotb.start_soon(wire.fault(0, (37 + 10 * rng.uniform(0, size - 1)) * bit, 11 * bit))
             want = {"send": [1], "clash": [3]}[kind]
@@ -549,8 +557,7 @@ async def lin_commander(dut, host):
             side = FarEnd(device, [dut.uo_out], wire.says, wire.drive)
             host.waiting[0].append(lin.order(identifier, size))
             want = [1, *data] if kind == "answer" else [0] if kind in ("silence", "cut") else [2]
-            while device.due is None:
-                await Timer(1, "us")
+            await until(lambda: device.due is not None, f"commander, {kind}")
             after, byte = device.due - ps(), 10 * bit / (1 + ppm / 1e6)
             if kind == "cut":
                 there = rng.randrange(1, size + 1)
@@ -698,8 +705,7 @@ async def spdif_sender(dut):
     host.waiting[0].append(0)
     unit = 16_668 * 65_536 / alphabet[48]
     reel, given = None, 2
-    while len(wire.trace) == 1:
-        await Timer(10, "us")
+    await until(lambda: len(wire.trace) > 1, "sender", 10)
     start = wire.trace[1][0]
     second = start + (192 * 128 - 0.5) * unit                            # the next block
     while (len(wire.trace) == 1) or ps() < start + (len(frames) * 128 + 2) * unit:
@@ -850,8 +856,7 @@ class CecBus:
 
     async def falls(self, count):
         """Until the chip has pulled so many times since the last cut."""
-        while sum(level == 0 for _, level in self.chip.trace[1:]) < count:
-            await Timer(1, "us")
+        await until(lambda: sum(level == 0 for _, level in self.chip.trace[1:]) >= count, "speaker", 1, 2000)
 
 
 CEC_MISTAKES = {                                # name in more_a_mistakes.py: what changes in the program
@@ -950,8 +955,7 @@ async def cec_speaks(host, bus, kinds, rng, sizes=(1, 2, 3)):
     story, dut = [], bus.dut
 
     async def answer():
-        while not host.got[bus.thread]:
-            await Timer(100, "us")
+        await until(lambda: host.got[bus.thread], "speaker", 100, 2000)
         await Timer(3, "ms")                                             # the last bit ends
         got, host.got[bus.thread] = host.got[bus.thread], []
         return got

@@ -46,6 +46,7 @@ def now():
 
 
 async def load(dut, source, alphabet, idle=1, **names):
+    dut.spi.value = 0b100  # a failed test can stop in the middle of a transfer
     chip, _ = await power_up(dut)
     dut.peer_rst_n.value = 0
     dut.ext_oe.value = 0
