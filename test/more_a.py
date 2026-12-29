@@ -4,10 +4,9 @@
 (test/more/*_judge.py). Through the pins, so it also runs on the gates. tools/more_a.sh runs it.
 
     SEED    any text. It changes all contents, clock errors and edges.
-    WRONG   yes: every program or alphabet gets a small mistake, so every test has to fail.
-            ears: the same for the receiving side of the protocols that have two sides.
-            deaf, quits: only for cec_initiator. It goes on after a block that nobody acknowledged, or stops
-            after one that was acknowledged.
+    WRONG   a mistake on purpose. more_a_mistakes.py has the list, and which tests each one has to fail:
+            yes in one program of each protocol, ears in the receivers of NEC, LIN, S/PDIF and CEC, and more for
+            CEC, one for each check of its program. tools/more_a.sh compares the results with that list.
     SHORT   yes: as little content as covers each side with a good and a damaged message, for the gates. GATES
             means SHORT too."""
 
@@ -34,13 +33,16 @@ import lin  # noqa: E402
 import lin_judge  # noqa: E402
 import mdio  # noqa: E402
 import mdio_judge  # noqa: E402
+from more_a_mistakes import MISTAKES  # noqa: E402
 import nec  # noqa: E402
 import nec_judge  # noqa: E402
 import spdif  # noqa: E402
 import spdif_judge  # noqa: E402
 
 SEED = os.environ.get("SEED", "letterpress")
-WRONG, EARS, DEAF, QUITS = (os.environ.get("WRONG") == kind for kind in ("yes", "ears", "deaf", "quits"))
+MISTAKE = os.environ.get("WRONG", "")
+assert not MISTAKE or MISTAKE in MISTAKES, f"there is no mistake with the name {MISTAKE}"
+WRONG, EARS = MISTAKE == "yes", MISTAKE == "ears"
 SHORT = "yes" in (os.environ.get("SHORT"), os.environ.get("GATES"))
 OUT, IN = 8, 8                                  # P8 is bit 2 of uo_out, and its input is bit 0 of `in`
 
@@ -51,6 +53,25 @@ def ps():
 
 def draw(name):
     return random.Random(f"{SEED} {name}")
+
+
+class NoMistake(Exception):
+    """A mistake that changes nothing. Not an AssertionError, which would look like a mistake that was found."""
+
+
+def swapped(source, old, new):
+    """For the mistakes. If the program changes, a mistake cannot get lost without a word."""
+    if source.count(old) != 1 or old == new:
+        raise NoMistake(f"{old!r} is {source.count(old)} times in the program")
+    return source.replace(old, new)
+
+
+def altered(alphabet, words):
+    """The same for the words of an alphabet, {place: word}."""
+    for place, word in words.items():
+        if alphabet[place] == word:
+            raise NoMistake(f"word {place} of the alphabet is {word} without the mistake")
+        alphabet[place] = word
 
 
 def shaker(rng, most):
@@ -288,9 +309,9 @@ async def dshot600(dut):
     rng = draw("dshot")
     alphabet = dshot.sender(OUT)
     if WRONG:
-        alphabet[52] = 3 << 12                                           # another polynomial
+        altered(alphabet, {52: 3 << 12})                                      # another polynomial
     chip = await teach(dut, (dshot.SENDER, alphabet))
-    commands = [(0, 0), (2047, 1), (1046, 0), *((rng.randrange(2048), rng.randrange(2)) for _ in range(40))]
+    commands = [(0, 0), (2047, 1), (1046, 0), *((rng.randrange(2048), rng.randrange(2)) for _ in range(1 if SHORT else 40))]
     wire = Edges(dut.uo_out, said(OUT))
     assert wire.trace[0][1] == 0, "the wire does not rest low"
     for command, telemetry in commands:
@@ -315,7 +336,7 @@ async def mdio_controller(dut):
     rng = draw("mdio")
     alphabet = mdio.controller(MDC, MDIO)
     if WRONG:
-        alphabet[32 + 13] = 1 << 14 | 14 << 10 | 1 << 7 | 15 << 3        # keeps the wire after some addresses
+        altered(alphabet, {32 + 13: 1 << 14 | 14 << 10 | 1 << 7 | 15 << 3})     # keeps the wire after some addresses
     chip = await teach(dut, (mdio.CONTROLLER, alphabet))
     assert int(dut.uio_oe.value) >> MDC & 3 == 1, "MDC is driven at rest and MDIO is not"
     readings, count = [], 0
@@ -329,16 +350,16 @@ async def mdio_controller(dut):
         dut.ext_o.value = (level or 0) << MDIO
         dut.ext_oe.value = (level is not None) << MDIO
 
-    for delay in (0, 20_000, 300_000, rng.randrange(20_000, 300_001)):
+    for delay in (20_000,) if SHORT else (0, 20_000, 300_000, rng.randrange(20_000, 300_001)):
         if delay == 20_000:                 # a PHY without any delay moves in the same sample as MDC: not for a tape
             reel, readings = await keep.start(dut), []
         phy = rng.randrange(32)
         device = mdio_judge.Device(phy, {r: rng.randrange(65536) for r in range(32)}, delay=delay)
         model = dict(device.registers)
         side = FarEnd(device, (dut.uio_out, dut.uio_oe), levels, drive)
-        for step in range(12):
+        for step in (0, 1, 3) if SHORT else range(12):                   # write, read, nobody there
             there = step % 4 != 3
-            read, reg, value = rng.randrange(2) if there else 1, rng.randrange(32), rng.randrange(65536)
+            read, reg, value = (step if SHORT else rng.randrange(2)) if there else 1, rng.randrange(32), rng.randrange(65536)
             at = phy if there else (phy + rng.randrange(1, 32)) % 32
             await chip.send(0, mdio.request(read, at, reg))
             if not read:
@@ -421,12 +442,12 @@ NEC_PPM, NEC_SHAKE = 30_000, 40_000_000         # 3 % is far more than a remote 
 async def nec_both(dut):
     """One sender, and three receivers with remote controls that are right, slow and fast. All at the same time."""
     rng = draw("nec")
-    speaks, hears = nec.sender(OUT), [nec.receiver(IN + k) for k in range(3)]
+    speaks, hears = nec.sender(OUT), [nec.receiver(IN + k) for k in range(2 if SHORT else 3)]
     if WRONG:
-        speaks[48] = speaks[48] * 107 // 100                             # a carrier of 40.7 kHz
+        altered(speaks, {48: speaks[48] * 107 // 100})                          # a carrier of 40.7 kHz
     names, receiver = {"WATCH": nec.watch()}, nec.RECEIVER
     if EARS:
-        receiver = receiver.replace("br zero fits", "br always fits")    # does not look at the inverted bytes
+        receiver = swapped(receiver, "br zero fits", "br always fits")    # does not look at the inverted bytes
     chip = await teach(dut, (nec.SENDER, speaks), *((receiver, h, names) for h in hears))
     host = Host(chip, 50)
     wire = Edges(dut.uo_out, said(OUT))
@@ -434,31 +455,32 @@ async def nec_both(dut):
     reel = await keep.start(dut)
 
     codes = []
-    for repeats in (1, 0):
+    for repeats in (0,) if SHORT else (1, 0):
         code = rng.randrange(256), rng.randrange(256)
         host.waiting[0] += [code[1] << 8 | code[0], repeats]
         codes += [code] + [None] * repeats
 
     async def remote(k, ppm):
         want = []
-        for kind in ("sum", "right", "repeat", "cut", "right", "hole", "right"):
+        kinds = ("sum", "right", "repeat", "cut", "right", "hole", "right")
+        for kind in (("right",), ("cut", "repeat"))[k] if SHORT else kinds:
             address, command = rng.randrange(256), rng.randrange(256)
             edges = nec_judge.wave(address, command, kind == "repeat", False, ppm, shaker(rng, NEC_SHAKE), kind == "sum")
             if kind == "cut":
-                edges = edges[: 2 * rng.randrange(1, 33)]
+                edges = edges[: 2 * rng.randrange(1, 9 if SHORT else 33)]
             if kind == "hole":                                           # the mark of one bit is missing
                 hole = 2 * rng.randrange(1, 33)
                 del edges[hole : hole + 2]
             await play(edges, lambda level: put(dut, IN + k, level))
             want += {"right": [1, command << 8 | address], "repeat": [2]}.get(kind, [0])
-            await Timer(rng.randrange(6000, 9000), "us")
+            await Timer(rng.randrange(*((9500, 12_000) if kind == "cut" else (6000, 9000))), "us")   # 0 comes after 8.8 ms
             assert host.got[1 + k] == want, f"receiver {k}, {kind}: {host.got[1 + k]}, right is {want}"
 
-    remotes = [cocotb.start_soon(remote(k, ppm)) for k, ppm in enumerate((0, -NEC_PPM, NEC_PPM))]
+    remotes = [cocotb.start_soon(remote(k, ppm)) for k, ppm in enumerate((0, -NEC_PPM, NEC_PPM)[: len(hears)])]
     for task in remotes:
         await task
     dut._log.info(f"nec: the receivers are done after {ps() / 1e9:.0f} ms")
-    while ps() - wire.trace[-1][0] < 45e9:
+    while ps() - wire.trace[-1][0] < (1e9 if SHORT else 45e9):
         await Timer(1, "ms")
     await host.stop()
     edges = wire.cut()[1:]
@@ -482,12 +504,14 @@ async def lin_commander(dut, host):
     wire = Wire(dut, OUT, IN, rng.randrange(LIN_LATE + 1))
     bit, count, reel, right = lin_judge.BIT, 0, await keep.start(dut), []
     kinds = ["answer", "send"] * 4 + ["tape"] + ["sum", "answer", "silence", "send", "cut", "answer", "stop", "answer", "clash", "send", "clash", "answer"]
+    if SHORT:
+        kinds = ["answer", "sum"]
     for n, kind in enumerate(kinds):
         if kind == "tape":
             await Timer(2, "ms")
             await slow_stop(dut, reel, "lin", [lin_tape(keep.heard(IN), right)])
             continue
-        identifier, size = rng.randrange(60), (1, 8)[n] if n < 2 else rng.randrange(1, 9)
+        identifier, size = rng.randrange(60), 1 if SHORT else (1, 8)[n] if n < 2 else rng.randrange(1, 9)
         data = bytes(rng.randrange(256) for _ in range(size))
         ppm = (0, -19_999, 19_999)[n % 3]
         device = lin_judge.Device(identifier, data, kind == "silence", kind == "sum", ppm, shaker(rng, LIN_SHAKE))
@@ -537,15 +561,17 @@ async def lin_responder(dut, host, give, take, size):
     count = 0
     kinds = ["take", "give"] * 3 + ["sum", "take", "cut", "give", "stop", "take", "parity", "give", "sync", "take"]
     kinds += ["other", "give", "clash", "take", "break", "give", "break", "take", "header", "take"]
+    if SHORT:
+        kinds = ["give", "sum"]
     for n, kind in enumerate(kinds):
         ppm, most = rng.choice(((0, LIN_SHAKE), (-4600, LIN_SHAKE), (4600, LIN_SHAKE), (-4999, 0), (4999, 0)))
         reply = rng.choice((0, -19_999, 19_999))
         bit = lin_judge.BIT / (1 + ppm / 1e6)
         data = bytes(rng.randrange(256) for _ in range(size))
         shake = shaker(rng, most)
-        want, pause = [], rng.randrange(100, 2000)
+        want, pause = [], 100 if SHORT else rng.randrange(100, 2000)
         if kind in ("give", "clash"):
-            if kind == "clash" or rng.random() < 0.7:                    # new bytes, in another place
+            if kind == "clash" or not SHORT and rng.random() < 0.7:                    # new bytes, in another place
                 own = [rng.randrange(256) | (0x99 if kind == "clash" else 0) for _ in range(rng.randrange(1, 9))]
                 place = 640 + 16 * rng.randrange(8)
                 await host.write(place, [len(own), *own])
@@ -603,21 +629,21 @@ async def lin_both(dut):
     """A commander and a responder on two buses at the same time. The far ends are the judge."""
     rng = draw("lin")
     give, take, *_ = rng.sample(range(60), 2)
-    size = rng.randrange(1, 9)
+    size = 1 if SHORT else rng.randrange(1, 9)
     commander, responder = lin.COMMANDER, lin.RESPONDER
     if WRONG:
-        commander = commander.replace("xor r0 r2", "or r0 r2", 1)        # wrong parity for some identifiers
+        commander = swapped(commander, "xor r0 r2       ; which is inverted", "or r0 r2") # wrong parity for some identifiers
     if EARS:
-        responder = responder.replace("shr r0 8\n        ldih r3 0", "ldi r0 0\n        ldih r3 0")  # drops carries
+        responder = swapped(responder, "shr r0 8\n        ldih r3 0", "ldi r0 0\n        ldih r3 0")  # drops carries
     more = {"GIVE": lin_judge.pid(give), "TAKE": lin_judge.pid(take), "COUNT": size}
     chip = await teach(
         dut, (commander, lin.bus(OUT, IN), lin.names(512)), (responder, lin.bus(OUT + 1, IN + 1), lin.names(528, **more))
     )
-    await chip.write(DATA, 640, [2, 0x4F, 0x21])
-    lin_responder.own = [0x4F, 0x21]
+    lin_responder.own = [0x4F] if SHORT else [0x4F, 0x21]
+    await chip.write(DATA, 640, [len(lin_responder.own), *lin_responder.own])
     host = Host(chip, 20)
     host.waiting[1].append(640)
-    await Timer(1, "ms")
+    await Timer(100 if SHORT else 1000, "us")
     tasks = [cocotb.start_soon(lin_commander(dut, host)), cocotb.start_soon(lin_responder(dut, host, give, take, size))]
     for task in tasks:
         await task
@@ -640,12 +666,12 @@ async def spdif_sender(dut):
     rng = draw("spdif sender")
     alphabet, status = spdif.sender(OUT), spdif_status(rng)
     if WRONG:
-        alphabet[36:41] = [0] * 5                                        # rows of the table that nobody uses
-        alphabet[33] = alphabet[32]                                      # the level before is not looked at
+        altered(alphabet, {33: alphabet[32]})                                      # the level before is not looked at
     chip = await teach(dut, (spdif.SENDER, alphabet, {"STATUS": 128}))
-    frames = [(rng.getrandbits(24), rng.getrandbits(24)) for _ in range(rng.randrange(400, 512))]
+    frames = [(rng.getrandbits(24), rng.getrandbits(24)) for _ in range(12 if SHORT else rng.randrange(400, 512))]
     words = [w for left, right in frames for w in (left & 0xFFFF, left >> 16, right & 0xFFFF, right >> 16)]
-    words += [0] * (-len(words) % HALF + 2 * HALF)
+    if not SHORT:                                                        # what follows is not looked at
+        words += [0] * (-len(words) % HALF + 2 * HALF)
     await chip.write(DATA, 128, [status >> 16 * k & 0xFFFF for k in range(12)])
     await chip.write(DATA, RING, words[: 2 * HALF])
     wire = Edges(dut.uo_out, said(OUT))
@@ -685,7 +711,7 @@ async def spdif_receiver(dut):
     alphabets = [spdif.receiver(IN, inverted) for inverted in (False, True)]
     if WRONG or EARS:
         for alphabet in alphabets:
-            alphabet[33] = alphabet[32]                                  # the level before is not looked at
+            altered(alphabet, {33: alphabet[32]})                         # the level before is not looked at
     chip = await teach(dut, (spdif.RECEIVER, alphabets[0], {"STATE": 128}))
     await chip.write(DATA, 64, alphabets[1])
     host = Host(chip, 20)
@@ -693,6 +719,8 @@ async def spdif_receiver(dut):
     kinds = [("right", 0, 0, 0), ("right", -1000, 20_000, 1), ("right", 1000, 20_000, 0), ("parity", 0, 20_000, 1), ("hole", 1000, 20_000, 1),
              ("cut", -1000, 20_000, 0), ("right", rng.randrange(-1000, 1001), 20_000, 0)]
     kinds += [("start", rng.randrange(-1000, 1001), 20_000, rng.randrange(2)) for _ in range(12)]
+    if SHORT:                                                            # one signal, right before and after the fault
+        kinds = [("parity", rng.randrange(-1000, 1001), 20_000, rng.randrange(2))]
     signals, got, read, over = [], [], 0, []
 
     async def collect():
@@ -711,8 +739,8 @@ async def spdif_receiver(dut):
     task = cocotb.start_soon(reader())
     for kind, ppm, most, invert in kinds:
         frames = [(rng.getrandbits(24), rng.getrandbits(24)) for _ in range(rng.randrange(200, 260))]
-        frames = frames[:40] if kind == "start" else frames
-        spoil = rng.randrange(60, 300) if kind == "parity" else None
+        frames = frames[:40] if kind == "start" else frames[:48] if SHORT else frames
+        spoil = rng.randrange(*((36, 42) if SHORT else (60, 300))) if kind == "parity" else None
         edges = spdif_judge.wave(frames, status, ppm, shaker(rng, most), invert, spoil)
         if kind in ("right", "start"):
             assert spdif_judge.read(edges, status) == frames
@@ -775,6 +803,7 @@ async def spdif_receiver(dut):
         else:
             assert set(late) <= set(range(spoil // 2, spoil // 2 + START)), f"lost frames {late}, the fault is in {spoil // 2}"
             assert spoil // 2 in missing, f"a frame with a {kind} was delivered"
+            assert not SHORT or min(heard[k]) < spoil // 2 < max(heard[k]), "nothing was heard before or after the fault"
     dut._log.info(f"spdif: {len(got) // 4} frames in the ring. Of the signals were lost, at the start or at a fault: {lost}")
 
 
@@ -805,17 +834,28 @@ class CecBus:
             await First(self.dut.uio_oe.value_change, self.dut.uio_out.value_change)
 
 
+CEC_MISTAKES = {                                # name in more_a_mistakes.py: what changes in the program
+    "yes": [("say 0 0 0", "say 0 0 1")],                                 # a start bit that is too short
+    "ears": [("br nonzero idle         ; not for this node", "")],       # answers for every address
+    "deaf": [("bnl 0 refuse", ""), ("wide:   bl 0 refuse", "wide:")],
+    "quits": [("br zero done", "jmp done")],
+    "start-short": [("br negative idle        ; too short", "")],
+    "start-long": [("jmp idle                ; too long", "")],
+    "bit-shape": [("br bad idle             ; the message was cut", "")],
+    "bit-watch": [("timer set r0 watch", "timer set r0")],
+    "ack-missing": [("br negative idle        ; the bit did not come", "")],
+    "ack-watch": [("timer set r1 watch", "timer set r1")],
+    "all-missing": [("all:    read 1\n        getl r0 pop\n        br bad idle", "all:    read 1\n        getl r0 pop")],
+    "all-rejected": [("bnl 7 idle              ; somebody rejected it", "")],
+    "too-many": [("br zero idle            ; more than 16 blocks", "")],
+}  # fmt: skip
+
+
 async def cec_nodes(dut, owns):
     CecBus.pulls = 0
     source = cec.NODE
-    if WRONG:
-        source = source.replace("say 0 0 0", "say 0 0 1")                # a start bit that is too short
-    if EARS:
-        source = source.replace("br nonzero idle         ; not for this node", "")   # answers for every address
-    if DEAF:
-        source = source.replace("bnl 0 refuse", "").replace("bl 0 refuse", "")
-    if QUITS:
-        source = source.replace("br zero done", "jmp done")
+    for old, new in CEC_MISTAKES.get(MISTAKE, ()):
+        source = swapped(source, old, new)
     chip = await teach(dut, *((source, cec.node(2 + t), cec.names(2 + t, BOX + 48 * t)) for t in range(len(owns))))
     for t, own in enumerate(owns):
         await chip.write(DATA, BOX + 48 * t + 32, [own])
@@ -826,40 +866,60 @@ def cec_bytes(rng, first, blocks):
     return bytes([first, *(rng.randrange(256) for _ in range(blocks - 1))])
 
 
+def cec_endless(message, ppm, jitter):
+    """17 blocks, which the standard and the judge do not know: 16 from the judge without the end, and one more."""
+    most = cec_judge.wave(message[:16], False, ppm, jitter)
+    zero, one = (width * 1_000_000 / (1 + ppm / 1e6) for width in (1500, 600))
+    most[-3] = (most[-3][0] + round(zero - one), 1)                      # the end of message bit of block 16
+    more = cec_judge.wave(message[15:], False, ppm, jitter)[2 + 20 :]
+    return most + [(most[-2][0] + t - more[0][0] + round(2_400_000_000 / (1 + ppm / 1e6)), level) for t, level in more]
+
+
 async def cec_listens(host, bus, kinds, rng, sizes=(1, 2, 3)):
-    for kind in kinds:
+    """Goes on after a fault, so that the log shows each kind of message that finds a mistake."""
+    faults = []
+    for n, kind in enumerate(kinds):
         me, other = bus.own, rng.choice([a for a in range(15) if a != bus.own])
-        to = {"all": 15, "rejected": 15, "other": rng.choice([a for a in range(15) if a not in (me, other)])}.get(kind, me)
-        message = cec_bytes(rng, other << 4 | to, rng.choice(sizes))
-        edges = cec_judge.wave(message, kind == "rejected", rng.choice((0, -CEC_PPM, CEC_PPM)), shaker(rng, CEC_SHAKE))
+        to = {"all": 15, "rejected": 15, "silent all": 15, "other": rng.choice([a for a in range(15) if a not in (me, other)])}.get(kind, me)
+        late = kind.startswith("late")                                   # the fault is in block two of three. In the first
+        message = cec_bytes(rng, other << 4 | to, 3 if late else 17 if kind == "endless" else 1 if n and kinds[n - 1] == "endless" else rng.choice(sizes))
+        ppm, shake = rng.choice((0, -CEC_PPM, CEC_PPM)), shaker(rng, CEC_SHAKE)
+        edges = cec_endless(message, ppm, shake) if kind == "endless" else cec_judge.wave(message, kind == "rejected", ppm, shake)
         pulse = rng.randrange(1, len(edges) // 2 - 1)                    # any but the start and the last acknowledge
+        if late:                                                         # block it can hide behind a wrong address
+            pulse = 10 + rng.randrange(1, 9)
         if kind == "cut":
-            edges = edges[: 2 * pulse + 2]
-        if kind == "silent":                                             # the bit for the acknowledge does not come
+            edges = edges[: 2 * (rng.randrange(1, 4) if SHORT else pulse) + 2]
+        if kind in ("silent", "silent all"):                                         # the bit for the acknowledge does not come
             edges = edges[:-2]
         if kind == "middle":                                             # low for neither a zero nor a one
             pulse -= pulse % 10 == 0                                     # in an acknowledge the chip pulls as well
             edges[2 * pulse + 1] = (edges[2 * pulse][0] + 1_050_000_000, 1)
-        if kind == "hole":
+        if kind.endswith("hole"):
             del edges[2 * pulse : 2 * pulse + 2]
-        if kind == "long":                                               # two bits melt together
+        if kind.endswith("long"):                                        # two bits melt together
             del edges[2 * pulse + 1 : 2 * pulse + 3]
         if kind in ("short", "held"):                                    # the start bit has a wrong length
-            edges[1] = (3_000_000_000 if kind == "short" else 4_200_000_000, 1)
+            edges[1] = (3_000_000_000 if kind == "short" else 4_100_000_000, 1)
         if kind == "spike":                                              # a pulse on the quiet wire, not longer than a tick
             await play([(0, 0), (rng.randrange(1, 100) * 1_000_000, 1)], bus.drive)
             await Timer(20, "ms")
             bus.cut()
         await play(edges, bus.drive)
-        await Timer(rng.randrange(8000, 12_000), "us")
+        await Timer(rng.randrange(*((3500, 4000) if SHORT else (8000, 12_000))), "us")
         got, host.got[bus.thread] = host.got[bus.thread], []
         want = [len(message), *message] if kind in ("mine", "all", "spike") else []
         wire, chip = bus.cut()
-        assert got == want, f"listener, {kind}: {got}, right is {want}, wire {wire}, chip {chip}"
-        if kind in ("mine", "all", "other", "spike"):
-            assert cec_judge.read(wire, chip) == (message, [int(kind in ("all", "other"))] * len(message))
-        elif kind != "rejected":
-            assert not chip or kind != "silent" or len(chip) == 2 * len(message) - 2, "an acknowledge without its bit"
+        try:
+            assert got == want, f"{got}, right is {want}, wire {wire}, chip {chip}"
+            if kind in ("mine", "all", "other", "spike"):
+                assert cec_judge.read(wire, chip) == (message, [int(kind in ("all", "other"))] * len(message))
+            elif kind == "silent":
+                assert len(chip) == 2 * len(message) - 2, "an acknowledge without its bit"
+        except (AssertionError, Wrong) as fault:
+            faults.append(f"{kind} (message {n}{', after ' + kinds[n - 1] if n else ''}): {fault}")
+            bus.dut._log.info(f"cec: node {bus.thread} caught by {faults[-1][:110]}")
+    assert not faults, f"listener, {len(faults)} of {len(kinds)} messages, the first is {faults[0]}"
 
 
 async def cec_speaks(host, bus, kinds, rng, sizes=(1, 2, 3)):
@@ -935,11 +995,21 @@ async def cec_test(dut, kinds, sizes=(1, 2, 3)):
     host, buses = await cec_nodes(dut, owns)
     reel = await keep.start(dut) if kinds[0][0] is cec_speaks else None
     await Timer(1, "ms")
-    tasks = [cocotb.start_soon(who(host, bus, rest, random.Random(rng.random()), sizes)) for bus, (who, rest) in zip(buses, kinds)]
-    stories = []
+    stories, faults = [None] * len(kinds), []
+
+    async def node(k, who, rest, own):
+        try:
+            stories[k] = await who(host, buses[k], rest, own, sizes)
+        except (AssertionError, Wrong) as fault:                         # the other nodes go on
+            dut._log.info(f"cec: node {k} has found: {str(fault)[:110]}")
+            faults.append(fault)
+
+    tasks = [cocotb.start_soon(node(k, who, rest, random.Random(rng.random()))) for k, (who, rest) in enumerate(kinds)]
     for task in tasks:
-        stories.append(await task)
+        await task
     await host.stop()
+    if faults:
+        raise faults[0]
     if reel:
         await Timer(8, "ms")                                             # sigrok wants to see a quiet wire at the end
         await slow_stop(dut, reel, "cec", [cec_tape(bus.pin, story) for bus, story in zip(buses, stories) if story])
@@ -949,6 +1019,8 @@ async def cec_test(dut, kinds, sizes=(1, 2, 3)):
 @cocotb.test()
 async def cec_initiator(dut):
     """The chip sends to a follower, to nobody, to all, to a bus in use, and against a node that wins."""
+    if SHORT:                                                            # as long as the listener needs for a cut and a right one
+        return await cec_test(dut, [(cec_speaks, ["one"]), (cec_speaks, ["nobody"]), (cec_listens, ["cut", "mine"])], (1,))
     await cec_test(dut, [
         (cec_speaks, ["one", "nobody", "beaten", "one"]),
         (cec_speaks, ["all", "rejected", "all", "one"]),
@@ -956,27 +1028,27 @@ async def cec_initiator(dut):
     ])  # fmt: skip
 
 
-@cocotb.test()
+@cocotb.test(skip=SHORT)
 async def cec_follower(dut):
     """The chip hears messages for itself, for others and for all, and some that are cut."""
     await cec_test(dut, [
         (cec_listens, ["cut", "mine", "other", "mine"]),
         (cec_listens, ["mine", "all", "rejected", "mine"]),
-        (cec_listens, ["silent", "mine", "cut", "all"]),
+        (cec_listens, ["silent", "mine", "cut", "all", "silent all", "mine"]),
     ])  # fmt: skip
 
 
-@cocotb.test()
+@cocotb.test(skip=SHORT)
 async def cec_damaged(dut):
     """The chip hears messages with a pulse that is wrong, and a right one after each."""
     await cec_test(dut, [
-        (cec_listens, ["middle", "mine", "short", "mine"]),
+        (cec_listens, ["middle", "mine", "short", "mine", "late long", "mine"]),
         (cec_listens, ["hole", "all", "held", "mine"]),
-        (cec_listens, ["long", "mine", "spike", "mine"]),
+        (cec_listens, ["long", "mine", "spike", "mine", "late hole", "mine"]),
     ])  # fmt: skip
 
 
-@cocotb.test()
+@cocotb.test(skip=SHORT)
 async def cec_longest(dut):
-    """Messages of 16 blocks, one in each direction."""
-    await cec_test(dut, [(cec_speaks, ["one"]), (cec_listens, ["mine"])], (16,))
+    """Messages of 16 blocks, one in each direction, and one with 17 that has to be ignored."""
+    await cec_test(dut, [(cec_speaks, ["one"]), (cec_listens, ["mine"]), (cec_listens, ["endless", "mine"])], (16,))
