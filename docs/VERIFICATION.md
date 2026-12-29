@@ -283,9 +283,12 @@ The tests of the second six draw new values in every round, and some cases come 
 
 For the first six we also compared every state of all output pins between RTL and gates, 12,529 states in one run with one seed. They are the same, and the gates are later by 0 to 100 ps, the delay that every flip-flop has there.
 
-GitHub runs both lists and the wrong programs in Verilator with every push (`test.yaml`), and the shorter tests on the gates of the same run (`gds.yaml`, the jobs `gl_more`). A failure of `gl_more` shows an error but leaves the run green, because Tiny Tapeout takes no project whose gds action fails. **HDMI-CEC, NEC and DALI on the gates are not in it.** They are the slowest, 61, 98 and 107 minutes on our machine, and are run by hand with a copy of the netlist in `test/gate_level_netlist.v`:
+GitHub has two workflows for this. `test.yaml` runs both lists and the wrong programs in Verilator with every push. `gates.yaml` starts when a run of `gds` has made a netlist, and runs the shorter tests on it. It is not a part of `gds.yaml`, because Tiny Tapeout takes no project whose gds action fails. So a failure on the gates is red in the list of runs, under `gates`, and does not change the result of `gds`. **`gates.yaml` and the new jobs of `test.yaml` have not run on GitHub yet.** Their commands ran in a container with the same Ubuntu, on our machine: both lists, and one test on the gates with a netlist that GitHub made.
+
+HDMI-CEC, NEC and DALI on the gates do not start by themselves. They are the slowest, 61, 98 and 107 minutes on our machine. By hand, with the number of a `gds` run, or here with a copy of its netlist in `test/gate_level_netlist.v`:
 
 ```sh
+gh workflow run gates.yaml -f run=<number> -f tests=cec_initiator     # or nec_both, dali, short
 GATES=yes tools/more_a.sh cec_initiator
 GATES=yes tools/more_a.sh nec_both
 GATES=yes tools/more_b.sh dali
@@ -293,7 +296,7 @@ GATES=yes tools/more_b.sh dali
 
 ## What is not covered
 
-- **Nothing here has run on a chip.** No protocol, old or new, has run on a real board or with a real device. That needs the finished chip.
+- **Nothing here has run on a chip.** No protocol, old or new, has run on a real board or with a real device. An FPGA board with the design or the finished chip could show that. Neither has been tried.
 - The gate simulation of the twelve later protocols has the same limit as the one of all other tests: 0.1 ns in the storage cells, no delay in other gates and none in the wires. It shows that the logic is right, not that it is fast enough. When two outputs change together, it cannot show whether a very short pulse comes between them. The bench looks at the wires when all changes of an instant are done.
 - The twelve programs speak the parts of their standards that are listed [above](#twelve-more-protocols), and no more. No one certified them.
 
