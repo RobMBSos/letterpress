@@ -608,7 +608,7 @@ async def lin_responder(dut, host, give, take, size):
             edges = [(0, 0), (round(14 * bit), 1)] + lin_judge.serial(wrong, 16 * bit, bit, shake)
             edges += lin_judge.answer(take, data, 37 * bit, bit, shake, False)
         else:
-            identifier = take if kind != "other" else next(i for i in iter(lambda: rng.randrange(60), None) if i not in (give, take))
+            identifier = take if kind != "other" else rng.choice([i for i in range(60) if i not in (give, take)])
             edges = lin_judge.wave(identifier, data, ppm, shake, kind == "sum", reply)
             byte = 10 * bit / (1 + reply / 1e6)
             if kind in ("take", "sum"):
@@ -717,7 +717,9 @@ async def spdif_sender(dut):
     if reel:
         await keep.stop(dut, reel, "spdif", [spdif_tape(keep.sent(OUT), frames[192:-1], status, 192)])
     edges = wire.cut()[1:]
-    last = next(k for k, (t, _) in enumerate(edges) if t > start + (len(frames) * 128 - 0.5) * unit)
+    end = start + (len(frames) * 128 - 0.5) * unit
+    assert edges and edges[-1][0] > end, f"the signal stops {(end - (edges[-1][0] if edges else start)) / 1e6:.1f} us before its end"
+    last = min(k for k, (t, _) in enumerate(edges) if t > end)
     assert spdif_judge.read(edges[: last + 1], (status, status)) == frames
     dut._log.info(f"spdif: the judge read {len(frames)} frames, {(edges[last][0] - start) / 1e6:.0f} us")
 
@@ -765,7 +767,7 @@ async def spdif_receiver(dut):
         else:
             if kind == "hole":
                 spoil = rng.randrange(60, 300)
-                at = next(k for k, (t, _) in enumerate(edges) if t > spdif_judge.UI * 64 * (spoil + 0.2))
+                at = min(k for k, (t, _) in enumerate(edges) if t > spdif_judge.UI * 64 * (spoil + 0.2))
                 spoil = int(edges[at][0] / spdif_judge.UI * (1 + ppm / 1e6) / 64)
                 del edges[at : at + 2]
             if kind == "cut":
