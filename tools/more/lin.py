@@ -1,7 +1,6 @@
 # Copyright (c) 2026 The Letterpress authors
 # SPDX-License-Identifier: Apache-2.0
 """LIN 2.x at 19200 baud. COMMANDER and RESPONDER are two programs. Pins: TXD and RXD of a LIN transceiver.
-
 Commander, host: writes order(identifier, count) and gets the bytes of the answer, or writes order(..., send=True)
 and then count words with one byte each. Commander, chip: break, sync, parity of the identifier, check sum.
 Responder, host: puts a count and that many bytes anywhere in the data memory and writes the address into the
@@ -9,14 +8,14 @@ mailbox. From then on these bytes answer the identifier GIVE. It gets the bytes 
 Every message to the host begins with a word: 1 good, the bytes follow. 0 the bytes did not come or stopped.
 2 a wrong check sum or stop bit. 3 the wire did not follow while the chip was sending. All answers are the chip's work.
 Left out: classic check sums (identifiers 60 and 61), sleep. The sync byte is checked but its speed is not measured.
-Outside: the transceiver, which may answer up to 20 us late.
-
-One letter is one bit, eight ticks. A break is heard with the same letters at another tempo: one tick for each
-bit, so eleven low ticks are eleven low bits, and no byte has more than nine.
+Outside: the transceiver, tested with a delay of up to 6 us.
 """
 
 from alphabet import rate, voice
 from programs import BEGIN
+
+# One letter is one bit, eight ticks. A break is heard with the same letters at another tempo: one tick for each
+# bit, so eleven low ticks are eleven low bits, and no byte has more than nine.
 
 BAUD = 19200
 

@@ -8,15 +8,15 @@ Receiver, host: gets 1 and then command * 256 + address, or 2 for a repeat code,
 whose inverted bytes do not fit. Receiver, chip: all the rest. Left out: codes with an address of 16 bits.
 Outside: a transistor and the infrared LED at the sender (high is light). At the receiver a demodulator for 38 kHz,
 like the TSOP382xx, whose output is low while it sees the carrier.
-
-The sender has two letters, three periods of the carrier or three periods of silence. The table says a letter seven
-times for each bit it gets, which is one unit of the code, 553 us. So a zero is spelled 10, and a one is spelled 1000.
-The receiver has two letters of one unit, low and high. Its table knows that the third unit of a bit decides:
-low is the start of the next bit, so this one was a zero, and high means one.
 """
 
 from alphabet import rate, voice
 from programs import BEGIN
+
+# The sender has two letters, three periods of the carrier or three periods of silence. The table says a letter seven
+# times for each bit it gets, which is one unit of the code, 553 us. So a zero is spelled 10, and a one is spelled 1000.
+# The receiver has two letters of one unit, low and high. Its table knows that the third unit of a bit decides:
+# low is the start of the next bit, so this one was a zero, and high means one.
 
 CARRIER, UNIT = 38_000, 562.5e-6
 

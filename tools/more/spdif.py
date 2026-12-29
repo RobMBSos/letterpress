@@ -1,25 +1,21 @@
 # Copyright (c) 2026 The Letterpress authors
 # SPDX-License-Identifier: Apache-2.0
-"""S/PDIF, 48 kHz stereo, 24 bits. SENDER and RECEIVER are two programs, one pin each.
-
-Both use a ring of 128 stereo frames in the data memory, words 512 to 1023: low 16 bits and high 8 bits of the
-left sample, then of the right one. The chip tells the host 0 or 1 when it is through with that half of the ring.
+"""S/PDIF, 48 kHz stereo, 24 bits. SENDER and RECEIVER are two programs, one pin each. Both use words 512 to 1023
+as a ring of 128 frames: low 16 bits, high 8 bits, left then right. The chip says 0 or 1 when a half is done.
 Sender, host: fills the ring and 12 words of channel status, writes any word to start, and keeps ahead.
-Sender, chip: preambles, the biphase code, the status bit of every frame, and parity.
-Receiver, host: gets the ring with more bits in the high words: 8 to 11 are V, U, C, P as they came, 14 in the right
-word says that a block ends here. A frame with 0x2000 in the left high word is a gap: frames were lost there, because
-of a damaged code, a wrong parity, or no signal. Receiver, chip: finds the preambles, also of an inverted signal,
-decodes, and checks code, parity, and that the right preamble follows, before it gives a sample away.
-So the very last frame of a signal is lost. After a fault it needs up to half a millisecond to begin again.
-Left out: other sample rates, and channel status that differs between left and right in the sender.
-Outside: an RS-422 or coax driver, or the optical parts, and for coax a comparator at the receiver.
-
-Biphase mark is a drawing: a letter is one bit, and the table knows the level before it. Preambles are said and
-heard with the same letters, in an order that data never has: a high bit cell, and after it a cell that starts high.
+Sender, chip: preambles, biphase code, status bits and parity. The status is the same for left and right.
+Receiver, host: high words also have V, U, C, P in bits 8 to 11, and 14 in the right word where a block ends. A
+frame with 0x2000 in the left high word is a gap: frames were lost by a damaged code, parity, or no signal.
+Receiver, chip: finds preambles, also of an inverted signal, decodes, and checks code, parity and the preamble
+that follows, before it gives a sample away. So the very last frame is lost. A new start takes up to half a ms.
+Left out: other sample rates. Outside: RS-422 or coax drivers and receivers, or the optical parts.
 """
 
 from alphabet import rate, voice
 from programs import BEGIN
+
+# Biphase mark is a drawing: a letter is one bit, and the table knows the level before it. Preambles are said and
+# heard with the same letters, in an order that data never has: a high bit cell, and after it a cell that starts high.
 
 BIT = 48_000 * 64
 LETTERS = ("00", "11", "01", "10")                  # the wire in the two halves of a bit
