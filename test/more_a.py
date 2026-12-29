@@ -5,7 +5,11 @@
 
     SEED    any text. It changes all contents, clock errors and edges.
     WRONG   yes: every program or alphabet gets a small mistake, so every test has to fail.
-            ears: the same for the receiving side of the protocols that have two sides."""
+            ears: the same for the receiving side of the protocols that have two sides.
+            deaf, quits: only for cec_initiator. It goes on after a block that nobody acknowledged, or stops
+            after one that was acknowledged.
+    SHORT   yes: as little content as covers each side with a good and a damaged message, for the gates. GATES
+            means SHORT too."""
 
 import os
 import random
@@ -36,7 +40,8 @@ import spdif  # noqa: E402
 import spdif_judge  # noqa: E402
 
 SEED = os.environ.get("SEED", "letterpress")
-WRONG, EARS = (os.environ.get("WRONG") == kind for kind in ("yes", "ears"))
+WRONG, EARS, DEAF, QUITS = (os.environ.get("WRONG") == kind for kind in ("yes", "ears", "deaf", "quits"))
+SHORT = "yes" in (os.environ.get("SHORT"), os.environ.get("GATES"))
 OUT, IN = 8, 8                                  # P8 is bit 2 of uo_out, and its input is bit 0 of `in`
 
 
@@ -807,6 +812,10 @@ async def cec_nodes(dut, owns):
         source = source.replace("say 0 0 0", "say 0 0 1")                # a start bit that is too short
     if EARS:
         source = source.replace("br nonzero idle         ; not for this node", "")   # answers for every address
+    if DEAF:
+        source = source.replace("bnl 0 refuse", "").replace("bl 0 refuse", "")
+    if QUITS:
+        source = source.replace("br zero done", "jmp done")
     chip = await teach(dut, *((source, cec.node(2 + t), cec.names(2 + t, BOX + 48 * t)) for t in range(len(owns))))
     for t, own in enumerate(owns):
         await chip.write(DATA, BOX + 48 * t + 32, [own])
@@ -866,7 +875,7 @@ async def cec_speaks(host, bus, kinds, rng, sizes=(1, 2, 3)):
 
     for kind in kinds:
         me, other = bus.own, rng.choice([a for a in range(15) if a != bus.own])
-        size = rng.choice(sizes)
+        size = max(rng.choice(sizes), 1 + (kind == "nobody"))            # with two blocks or more it has to stop
         message = cec_bytes(rng, me << 4 | (15 if kind in ("all", "rejected") else other), size)
         # how many blocks the chip will say, and the acknowledge bits after them
         said, acks = {"one": (size, [0] * size), "all": (size, [1] * size)}.get(kind, (1, [1]))
@@ -911,12 +920,10 @@ async def cec_speaks(host, bus, kinds, rng, sizes=(1, 2, 3)):
             assert cec_judge.read(wire) == (winner, [int(kind != "beaten")] * size)
             story.append((winner, True))
             continue
-        good = kind in ("one", "all")
+        good, reading = kind in ("one", "all"), cec_judge.read(wire)     # refuses a message that ends without a reason
+        assert reading == (message[:said], acks), f"speaker, {kind}: {reading}, right is {message[:said]}, {acks}"
+        assert reading.cut == (said < size), "the end of message bit is wrong"
         assert got == [0x101 if good else 0x100], f"speaker, {kind}: {got}"
-        if said == size:
-            assert cec_judge.read(wire) == (message, acks)
-        else:
-            assert len(wire) == 2 + 20 * said and "misplaced CEC end" in refused(cec_judge.read, wire)
         story.append((message[:said], good))
     return story
 
