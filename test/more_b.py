@@ -9,10 +9,10 @@ import sys
 from pathlib import Path
 
 import cocotb
-from cocotb.triggers import First, Timer
+from cocotb.triggers import First, ReadOnly, ReadWrite, Timer
 from cocotb.utils import get_sim_time
 
-from chip import DATA
+from chip import DATA, GATES
 from test import power_up
 import tape as keep
 
@@ -32,6 +32,7 @@ from more import arinc429 as arinc
 
 US = 1_000_000
 BROKEN = os.getenv("BREAK") == "yes"
+SHORT = os.getenv("SHORT", "yes" if GATES else "no") == "yes"
 
 
 def seeds():
@@ -59,19 +60,19 @@ class Wire:
         self.signal = dut.uo_out
         self.width = width
         self.traces = [[] for _ in range(width)]
-        self.sample()
         self.task = cocotb.start_soon(self.run())
 
     def sample(self):
         for i, trace in enumerate(self.traces):
-            level = int(self.signal.value) >> (2 + i) & 1
+            level = int(self.signal.value[2 + i])
             if not trace or trace[-1][1] != level:
                 trace.append((now(), level))
 
     async def run(self):
         while True:
-            await self.signal.value_change
+            await ReadOnly()
             self.sample()
+            await self.signal.value_change
 
     def stop(self):
         self.task.cancel()
@@ -153,7 +154,10 @@ async def arinc429(dut):
             def word():
                 return aj.word(rng.randrange(256), rng.getrandbits(19), rng.randrange(4), rng.randrange(4))
 
-            words = [word() for _ in range(3)]
+            # At 12.5 kb/s the short gate run skips the gap between TX
+            # words and the short and both-high errors. Keep recovery.
+            brief = SHORT and speed == 12_500
+            words = [word() for _ in range(1 if brief else 3)]
             alphabet = arinc.alphabet(speed, True)
             if BROKEN:
                 alphabet[52] = 0
@@ -169,8 +173,9 @@ async def arinc429(dut):
             tx = chip.top
             chip = await load(dut, arinc.RX, arinc.alphabet(speed, False), idle=0)
             await chip.run(1)
-            for off, damage in [(0, None), (0, "parity"), (-0.01, None), (0, "short"),
-                                (0, "both"), (0.01, None)]:
+            cases = [(0, "parity"), (0, None)] if brief else [
+                (0, None), (0, "parity"), (-0.01, None), (0, "short"), (0, "both"), (0.01, None)]
+            for off, damage in cases:
                 value = word()
                 traces = aj.wave([value], speed, off=off, shake=aj.most_shake(speed, off) * 0.9,
                                  rng=rng, spoil=(0, damage) if damage else None)
@@ -180,21 +185,26 @@ async def arinc429(dut):
                 if not damage:
                     low, high = await chip.receive(0), await chip.receive(0)
                     assert low | high << 16 == value
-            dut._log.info(f"ARINC {speed} TX {tx} RX {chip.top} words, 3 sent, 3 received, parity/short/both refused")
+            refused = [d for _, d in cases if d]
+            dut._log.info(f"ARINC {speed} TX {tx} RX {chip.top} words, {len(words)} sent, "
+                          f"{len(cases) - len(refused)} received, {'/'.join(refused)} refused")
 
 
 async def peer(dut, device, width=1):
     """Call a judge at each output edge and every deadline, relative to connection."""
     start = now()
     while True:
+        # Gate outputs can change one at a time at the same ps. Wait for
+        # HDL evaluation, still early enough to drive a reply at that ps.
+        await ReadWrite()
         t = now() - start
-        pins = int(dut.uo_out.value) >> 2
+        pins = dut.uo_out.value
         if width == 2:
-            reply = device.step(t, (pins & 1, pins >> 1 & 1))
+            reply = device.step(t, (int(pins[2]), int(pins[3])))
             p, n = reply or (0, 0)
             value = p | n << 1
         else:
-            reply = device.step(t, pins & 1)
+            reply = device.step(t, int(pins[2]))
             value = 1 if reply is None else reply
         getattr(dut, "in").value = value
         assert not device.errors, device.errors
@@ -230,6 +240,10 @@ async def holding_registers(dut, baud, parity):
             requests += [(request, (3, "pause")), (request, (3, "stop")), request[:3],
                          mj.question(unit + 1, 1, 2), mj.question(unit, 127, 2),
                          mj.question(unit, 0, 0), mj.question(unit, 7, 1, 4), request]
+        if SHORT and baud == 19200:
+            # One parity error and a read. The fast mode still exercises
+            # exceptions, addressing, CRC, pauses and damaged framing.
+            requests = [(request, (3, "parity")), request]
         expected = [None if isinstance(q, tuple) or len(q) != 6 else mj.answer(q, regs, unit) for q in requests]
         short, long = mj.silences(baud)
         client = mj.Client(requests, baud, parity, off=off, shake=mj.most_shake(baud, off) * 0.9,
@@ -350,10 +364,15 @@ async def dali(dut):
         await Timer(40, "us")
         board = cocotb.start_soon(peer(dut, gear))
         cases = [(1, 0, 256), (0, 1, 257), (0, 0, level)] if i == 2 else [(0, 0, level)]
-        for silent, spoil, expected in cases:
+        if SHORT:
+            # The short gate run checks a collision and recovery, skips silence.
+            cases = [(0, 1, 257), (0, 0, level)]
+        for n, (silent, spoil, expected) in enumerate(cases):
             gear.silent, gear.spoil = silent, spoil
             command = lamp.forward(address, lamp.LEVEL)
-            reel = await keep.start(dut) if i != 2 or silent else None
+            # Record the first forward frame. Later ones can have a long
+            # settling pause before them that trips the sigrok decoder.
+            reel = await keep.start(dut) if n == 0 else None
             await chip.send(0, command)
             await Timer(34000, "us")
             got = await chip.receive(0, 5500)
@@ -369,8 +388,9 @@ async def dali(dut):
 async def cc(dut, port, outputs):
     start = now()
     while True:
+        await ReadWrite()  # sample data and enable together, as in peer()
         t = now() - start
-        level = int(dut.uio_out.value) & 1 if int(dut.uio_oe.value) & 1 else None
+        level = int(dut.uio_out.value[0]) if int(dut.uio_oe.value[0]) else None
         if not outputs or outputs[-1][1] != level:
             outputs.append((t, level))
         other = port.step(t, level)
@@ -404,7 +424,8 @@ async def pd_damage(dut, chip, header, objects, damage):
 
     async def watch():
         while True:
-            if int(dut.uio_oe.value) & 1:
+            await ReadOnly()
+            if int(dut.uio_oe.value[0]):
                 wire.append(now())
             await dut.uio_oe.value_change
 
