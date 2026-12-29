@@ -30,6 +30,8 @@ import mdio  # noqa: E402
 import mdio_judge  # noqa: E402
 import nec  # noqa: E402
 import nec_judge  # noqa: E402
+import spdif  # noqa: E402
+import spdif_judge  # noqa: E402
 
 SEED = os.environ.get("SEED", "letterpress")
 WRONG, EARS = (os.environ.get("WRONG") == kind for kind in ("yes", "ears"))
@@ -344,6 +346,16 @@ async def mdio_controller(dut):
 
 # ---- NEC infrared ---------------------------------------------------------------------------------
 
+def spdif_tape(channel, frames, status, first):
+    """The tape begins half a unit before a block. The decoder takes the first subframe to find the speed."""
+    expect = []
+    for n, (left, right) in enumerate(frames):
+        c = status >> n % 192 & 1
+        for kind, sample in (("M" if n % 192 else "B", left), ("W", right)):
+            expect += [f"Preamble {kind}", f"Audio 0x{sample:x}", f"C: {c}", f"P: {bin(sample).count('1') + c & 1}"]
+    return {"stack": [["spdif", {"data": channel}]], "show": "spdif=preamble:samples:chan_stat:parity", "expect": expect[4:] + ["..."]}
+
+
 def lin_tape(channel, frames):
     """Each frame is (identifier, bytes), and all of them are right."""
     expect = []
@@ -575,3 +587,157 @@ async def lin_both(dut):
     for task in tasks:
         await task
     await host.stop()
+
+
+# ---- S/PDIF -------------------------------------------------------------------------------------------
+RING, HALF = 512, 256
+START = 24                                      # frames that the receiver may need to find the preambles, half a ms
+
+
+def spdif_status(rng):
+    """Random channel status, but consumer, no compressed sound, and 48 kHz."""
+    return rng.getrandbits(192) & ~(3 | 0xBF << 24) | 2 << 24
+
+
+@cocotb.test()
+async def spdif_sender(dut):
+    """More than two blocks of random sound and channel status. The test fills the ring behind the chip."""
+    rng = draw("spdif sender")
+    alphabet, status = spdif.sender(OUT), spdif_status(rng)
+    if WRONG:
+        alphabet[36:41] = [0] * 5                                        # rows of the table that nobody uses
+        alphabet[33] = alphabet[32]                                      # the level before is not looked at
+    chip = await teach(dut, (spdif.SENDER, alphabet, {"STATUS": 128}))
+    frames = [(rng.getrandbits(24), rng.getrandbits(24)) for _ in range(rng.randrange(400, 512))]
+    words = [w for left, right in frames for w in (left & 0xFFFF, left >> 16, right & 0xFFFF, right >> 16)]
+    words += [0] * (-len(words) % HALF + 2 * HALF)
+    await chip.write(DATA, 128, [status >> 16 * k & 0xFFFF for k in range(12)])
+    await chip.write(DATA, RING, words[: 2 * HALF])
+    wire = Edges(dut.uo_out, said(OUT))
+    assert wire.trace[0][1] == 0, "the wire does not rest low"
+    host = Host(chip, 20)
+    host.waiting[0].append(0)
+    unit = 16_668 * 65_536 / alphabet[48]
+    reel, given = None, 2
+    while len(wire.trace) == 1:
+        await Timer(10, "us")
+    start = wire.trace[1][0]
+    second = start + (192 * 128 - 0.5) * unit                            # the next block
+    while (len(wire.trace) == 1) or ps() < start + (len(frames) * 128 + 2) * unit:
+        if keep.ON and reel is None and second - ps() < 20_000_000:
+            await Timer(round(second - ps()), "ps")
+            reel = await keep.start(dut)
+        await Timer(5, "us")
+        for half in host.got[0]:
+            assert half == given % 2, "the halves of the ring do not take turns"
+            if given * HALF < len(words):
+                await host.write(RING + HALF * half, words[given * HALF : (given + 1) * HALF])
+            given += 1
+        host.got[0] = []
+    await host.stop()
+    if reel:
+        await keep.stop(dut, reel, "spdif", [spdif_tape(keep.sent(OUT), frames[192:-1], status, 192)])
+    edges = wire.cut()[1:]
+    last = next(k for k, (t, _) in enumerate(edges) if t > start + (len(frames) * 128 - 0.5) * unit)
+    assert spdif_judge.read(edges[: last + 1], (status, status)) == frames
+    dut._log.info(f"spdif: the judge read {len(frames)} frames, {(edges[last][0] - start) / 1e6:.0f} us")
+
+
+@cocotb.test()
+async def spdif_receiver(dut):
+    """Signals of both polarities, with clocks at both ends of the tolerance and edges that shake, and wrong ones."""
+    rng = draw("spdif receiver")
+    alphabets = [spdif.receiver(IN, inverted) for inverted in (False, True)]
+    if WRONG or EARS:
+        for alphabet in alphabets:
+            alphabet[33] = alphabet[32]                                  # the level before is not looked at
+    chip = await teach(dut, (spdif.RECEIVER, alphabets[0], {"STATE": 128}))
+    await chip.write(DATA, 64, alphabets[1])
+    host = Host(chip, 20)
+    status = spdif_status(rng), spdif_status(rng)
+    kinds = [("right", 0, 0, 0), ("right", -1000, 20_000, 1), ("right", 1000, 20_000, 0), ("parity", 0, 20_000, 1), ("hole", 1000, 20_000, 1),
+             ("cut", -1000, 20_000, 0), ("right", rng.randrange(-1000, 1001), 20_000, 0)]
+    kinds += [("start", rng.randrange(-1000, 1001), 20_000, rng.randrange(2)) for _ in range(12)]
+    signals, got, read, over = [], [], 0, []
+
+    async def collect():
+        nonlocal read
+        while host.got[0]:
+            half = host.got[0].pop(0)
+            assert half == read % 2, "the halves of the ring do not take turns"
+            got.extend(await host.read(RING + HALF * half, HALF))
+            read += 1
+
+    async def reader():
+        while not over:
+            await collect()
+            await Timer(20, "us")
+
+    task = cocotb.start_soon(reader())
+    for kind, ppm, most, invert in kinds:
+        frames = [(rng.getrandbits(24), rng.getrandbits(24)) for _ in range(rng.randrange(200, 260))]
+        frames = frames[:40] if kind == "start" else frames
+        spoil = rng.randrange(60, 300) if kind == "parity" else None
+        edges = spdif_judge.wave(frames, status, ppm, shaker(rng, most), invert, spoil)
+        if kind in ("right", "start"):
+            assert spdif_judge.read(edges, status) == frames
+        else:
+            if kind == "hole":
+                spoil = rng.randrange(60, 300)
+                at = next(k for k, (t, _) in enumerate(edges) if t > spdif_judge.UI * 64 * (spoil + 0.2))
+                spoil = int(edges[at][0] / spdif_judge.UI * (1 + ppm / 1e6) / 64)
+                del edges[at : at + 2]
+            if kind == "cut":
+                frames = frames[: rng.randrange(60, 150)]
+                spoil = 2 * len(frames) - 1
+                end = spdif_judge.UI * (128 * len(frames) - rng.randrange(8, 40))
+                edges = [e for e in edges if e[0] < end]
+            refused(spdif_judge.read, edges, status)
+        signals.append((kind, frames, spoil))
+        await play(edges, lambda level: put(dut, IN, level))
+        await Timer(rng.randrange(20, 300), "us")
+    await Timer(100, "us")
+    over.append(True)
+    await task
+    await collect()
+    pointer = (await host.read(128, 1))[0]                               # where the last signal was lost
+    rest = pointer - RING - HALF * (read % 2)
+    assert 0 <= rest < HALF, "the pointer is not in the half that is being filled"
+    got += await host.read(RING + HALF * (read % 2), rest)
+    await host.stop()
+
+    # Runs of frames between gaps. Each one has to be a part of one signal, in the same order.
+    runs = [[]]
+    for left_low, left_high, right_low, right_high in zip(got[::4], got[1::4], got[2::4], got[3::4]):
+        if left_high & 0x2000:
+            runs.append([])
+        else:
+            runs[-1].append((left_low, left_high, right_low, right_high))
+    where, lost = 0, []
+    heard = {k: [] for k in range(len(signals))}
+    for run in filter(None, runs):
+        plain = [(a | (b & 255) << 16, c | (d & 255) << 16) for a, b, c, d in run]
+        found = [(s, f) for s in range(where, len(signals)) for f in range(len(signals[s][1])) if signals[s][1][f] == plain[0]]
+        assert found, "a frame that nobody sent"
+        where, first = found[0]
+        kind, frames, spoil = signals[where]
+        assert frames[first : first + len(plain)] == plain, f"wrong frames from a signal with a {kind}"
+        heard[where] += range(first, first + len(plain))
+        for n, words in enumerate(run, first):
+            for channel, high in enumerate((words[1], words[3])):
+                sample = plain[n - first][channel]
+                c = status[channel] >> n % 192 & 1
+                parity = bin(sample).count("1") + c & 1
+                want = parity << 11 | c << 10 | sample >> 16 | (channel and n % 192 == 191) << 14
+                assert high == want, f"flags of frame {n}, channel {channel}: {high:04x}, right is {want:04x}"
+    for k, (kind, frames, spoil) in enumerate(signals):
+        missing = [n for n in range(len(frames)) if n not in heard[k]]
+        lost.append(len(missing))
+        late = [n for n in missing[:-1] if n >= START]
+        assert missing[-1] == len(frames) - 1 or kind == "cut", "the last frame is not followed by a preamble, how was it checked?"
+        if kind in ("right", "start"):
+            assert not late, f"lost frames {late} of a right signal"
+        else:
+            assert set(late) <= set(range(spoil // 2, spoil // 2 + START)), f"lost frames {late}, the fault is in {spoil // 2}"
+            assert spoil // 2 in missing, f"a frame with a {kind} was delivered"
+    dut._log.info(f"spdif: {len(got) // 4} frames in the ring. Of the signals were lost, at the start or at a fault: {lost}")
