@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Mistakes on purpose for more_a.py, chosen with WRONG, and the tests that each one has to fail.
 
+`python3 more_a_mistakes.py list` prints the mistakes of HDMI-CEC with their tests, for tools/more_mistakes.sh.
 `python3 more_a_mistakes.py results.xml [mistake] [short]` checks a run: without a mistake every test has to pass, with
 one the listed tests have to fail, and a judge or a comparison has to be the reason. The other tests may do
 what they want: they do not use the part that is wrong, or see the mistake only with some seeds."""
@@ -28,6 +29,8 @@ MISTAKES = {                                    # name: tests that have to fail,
     "all-rejected": "cec_follower",             # somebody rejects a message for all
     "too-many": "cec_longest",                  # more than 16 blocks
 }  # fmt: skip
+# more_b.py has one mistake, BREAK=yes, that damages the alphabet of every program.
+BREAK = "dmx512 arinc429 modbus19200 modbus115200 mil1553 dali usbpd"
 # With SHORT there is less to see. What is not here can pass.
 SHORT = {
     "yes": "dshot600 mdio_controller nec_both spdif_sender spdif_receiver cec_initiator",
@@ -49,22 +52,28 @@ def main(path, wrong="", short=""):
     if not wrong:
         faults += [f"{name} failed" for name, reason in results.items() if reason]
     else:
-        must = ((SHORT if short else MISTAKES).get(wrong, "")).split()
-        ran = [name for name in must if name in results]
-        if not ran:
-            faults.append(f"no test ran that has to fail with WRONG={wrong}")
-        for name in ran:
-            if results[name] is None:
-                faults.append(f"{name} passed, and has to fail with WRONG={wrong}")
-            elif results[name] not in REASONS:
-                faults.append(f"{name} failed with {results[name]}, not by a judge or a comparison")
-        others = [name for name in results if name not in must]
-        print(f"WRONG={wrong}: has to fail: {', '.join(ran)}. The others:",
-              ", ".join(f"{name} {'fails' if results[name] else 'passes'}" for name in others) or "none")
+        name = "BREAK=yes" if wrong == "BREAK" else f"WRONG={wrong}"
+        must = (BREAK if wrong == "BREAK" else (SHORT if short else MISTAKES).get(wrong, "")).split()
+        ran = [test for test in must if test in results]
+        if not ran or wrong == "BREAK" and ran != must:
+            faults.append(f"not every test ran that has to fail with {name}")
+        for test in ran:
+            if results[test] is None:
+                faults.append(f"{test} passed, and has to fail with {name}")
+            elif results[test] not in REASONS:
+                faults.append(f"{test} failed with {results[test]}, not by a judge or a comparison")
+        others = [test for test in results if test not in must]
+        print(f"{name}: has to fail: {', '.join(ran)}. The others:",
+              ", ".join(f"{test} {'fails' if results[test] else 'passes'}" for test in others) or "none")
     for fault in faults:
         print("NOT AS IT SHOULD BE:", fault)
     return 1 if faults else 0
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["list"]:
+        for mistake, tests in MISTAKES.items():
+            if mistake not in ("yes", "ears"):
+                print(mistake, tests)
+        sys.exit()
     sys.exit(main(*sys.argv[1:]))
