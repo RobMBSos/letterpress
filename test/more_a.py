@@ -22,6 +22,8 @@ from chip import DATA, MAILBOX  # noqa: E402
 from test import power_up  # noqa: E402
 import tape as keep  # noqa: E402
 from standards import Wrong  # noqa: E402
+import cec  # noqa: E402
+import cec_judge  # noqa: E402
 import dshot  # noqa: E402
 import dshot_judge  # noqa: E402
 import lin  # noqa: E402
@@ -72,6 +74,24 @@ class Edges:
         """The edges so far. The next ones go into a new trace."""
         trace, self.trace = self.trace, [(ps(), self.trace[-1][1])]
         return trace
+
+
+class Pulls(Edges):
+    """What the chip does to an open drain wire, P0 to P7: 0 while it pulls."""
+
+    def __init__(self, dut, pin):
+        self.dut, self.pin = dut, pin
+        self.trace = [(ps(), self.level())]
+        self.task = cocotb.start_soon(self.record())
+
+    def level(self):
+        return 1 - (int(self.dut.uio_oe.value) >> self.pin & ~int(self.dut.uio_out.value) >> self.pin & 1)
+
+    async def record(self):
+        while True:
+            await First(self.dut.uio_oe.value_change, self.dut.uio_out.value_change)
+            if self.level() != self.trace[-1][1]:
+                self.trace.append((ps(), self.level()))
 
 
 def said(pin):
@@ -354,6 +374,16 @@ def spdif_tape(channel, frames, status, first):
         for kind, sample in (("M" if n % 192 else "B", left), ("W", right)):
             expect += [f"Preamble {kind}", f"Audio 0x{sample:x}", f"C: {c}", f"P: {bin(sample).count('1') + c & 1}"]
     return {"stack": [["spdif", {"data": channel}]], "show": "spdif=preamble:samples:chan_stat:parity", "expect": expect[4:] + ["..."]}
+
+
+def cec_tape(channel, messages):
+    """Each message is (bytes that were on the wire, good). The last block of one that is not good has a NACK."""
+    expect = []
+    for blocks, good in messages:
+        for k, byte in enumerate(blocks):
+            expect += [f"0x{byte:02x}", "ACK" if good or k < len(blocks) - 1 else "NACK"]
+        expect.append(":".join(f"{byte:02x}" for byte in blocks))
+    return {"stack": [["cec", {"cec": channel}]], "show": "cec=bytes:ack:nack:frames:warnings", "expect": expect}
 
 
 def lin_tape(channel, frames):
@@ -741,3 +771,205 @@ async def spdif_receiver(dut):
             assert set(late) <= set(range(spoil // 2, spoil // 2 + START)), f"lost frames {late}, the fault is in {spoil // 2}"
             assert spoil // 2 in missing, f"a frame with a {kind} was delivered"
     dut._log.info(f"spdif: {len(got) // 4} frames in the ring. Of the signals were lost, at the start or at a fault: {lost}")
+
+
+# ---- HDMI-CEC ------------------------------------------------------------------------------------------
+BOX = 512                                       # and 48 words for every node
+CEC_PPM, CEC_SHAKE = 35_000, 10_000_000         # with more the judge can refuse a right start bit
+
+
+class CecBus:
+    """The wire of one node, with everybody else on it."""
+    pulls = 0
+
+    def __init__(self, dut, thread, own):
+        self.dut, self.thread, self.pin, self.box, self.own = dut, thread, 2 + thread, BOX + 48 * thread, own
+        self.wire, self.chip = Edges(dut.bus, self.pin), Pulls(dut, self.pin)
+
+    def drive(self, level):
+        CecBus.pulls = CecBus.pulls & ~(1 << self.pin) | (level == 0) << self.pin
+        self.dut.ext_o.value = 0
+        self.dut.ext_oe.value = CecBus.pulls
+
+    def cut(self):
+        return self.wire.cut()[1:], self.chip.cut()[1:]
+
+    async def falls(self, count):
+        """Until the chip has pulled so many times since the last cut."""
+        while sum(level == 0 for _, level in self.chip.trace[1:]) < count:
+            await First(self.dut.uio_oe.value_change, self.dut.uio_out.value_change)
+
+
+async def cec_nodes(dut, owns):
+    CecBus.pulls = 0
+    source = cec.NODE
+    if WRONG:
+        source = source.replace("say 0 0 0", "say 0 0 1")                # a start bit that is too short
+    if EARS:
+        source = source.replace("br nonzero idle         ; not for this node", "")   # answers for every address
+    chip = await teach(dut, *((source, cec.node(2 + t), cec.names(2 + t, BOX + 48 * t)) for t in range(len(owns))))
+    for t, own in enumerate(owns):
+        await chip.write(DATA, BOX + 48 * t + 32, [own])
+    return Host(chip, 100), [CecBus(dut, t, own) for t, own in enumerate(owns)]
+
+
+def cec_bytes(rng, first, blocks):
+    return bytes([first, *(rng.randrange(256) for _ in range(blocks - 1))])
+
+
+async def cec_listens(host, bus, kinds, rng, sizes=(1, 2, 3)):
+    for kind in kinds:
+        me, other = bus.own, rng.choice([a for a in range(15) if a != bus.own])
+        to = {"all": 15, "rejected": 15, "other": rng.choice([a for a in range(15) if a not in (me, other)])}.get(kind, me)
+        message = cec_bytes(rng, other << 4 | to, rng.choice(sizes))
+        edges = cec_judge.wave(message, kind == "rejected", rng.choice((0, -CEC_PPM, CEC_PPM)), shaker(rng, CEC_SHAKE))
+        pulse = rng.randrange(1, len(edges) // 2 - 1)                    # any but the start and the last acknowledge
+        if kind == "cut":
+            edges = edges[: 2 * pulse + 2]
+        if kind == "silent":                                             # the bit for the acknowledge does not come
+            edges = edges[:-2]
+        if kind == "middle":                                             # low for neither a zero nor a one
+            pulse -= pulse % 10 == 0                                     # in an acknowledge the chip pulls as well
+            edges[2 * pulse + 1] = (edges[2 * pulse][0] + 1_050_000_000, 1)
+        if kind == "hole":
+            del edges[2 * pulse : 2 * pulse + 2]
+        if kind == "long":                                               # two bits melt together
+            del edges[2 * pulse + 1 : 2 * pulse + 3]
+        if kind in ("short", "held"):                                    # the start bit has a wrong length
+            edges[1] = (3_000_000_000 if kind == "short" else 4_200_000_000, 1)
+        if kind == "spike":                                              # a pulse on the quiet wire, not longer than a tick
+            await play([(0, 0), (rng.randrange(1, 100) * 1_000_000, 1)], bus.drive)
+            await Timer(20, "ms")
+            bus.cut()
+        await play(edges, bus.drive)
+        await Timer(rng.randrange(8000, 12_000), "us")
+        got, host.got[bus.thread] = host.got[bus.thread], []
+        want = [len(message), *message] if kind in ("mine", "all", "spike") else []
+        wire, chip = bus.cut()
+        assert got == want, f"listener, {kind}: {got}, right is {want}, wire {wire}, chip {chip}"
+        if kind in ("mine", "all", "other", "spike"):
+            assert cec_judge.read(wire, chip) == (message, [int(kind in ("all", "other"))] * len(message))
+        elif kind != "rejected":
+            assert not chip or kind != "silent" or len(chip) == 2 * len(message) - 2, "an acknowledge without its bit"
+
+
+async def cec_speaks(host, bus, kinds, rng, sizes=(1, 2, 3)):
+    """Returns what was on the wire, for the tape."""
+    story, dut = [], bus.dut
+
+    async def answer():
+        while not host.got[bus.thread]:
+            await Timer(100, "us")
+        await Timer(3, "ms")                                             # the last bit ends
+        got, host.got[bus.thread] = host.got[bus.thread], []
+        return got
+
+    for kind in kinds:
+        me, other = bus.own, rng.choice([a for a in range(15) if a != bus.own])
+        size = rng.choice(sizes)
+        message = cec_bytes(rng, me << 4 | (15 if kind in ("all", "rejected") else other), size)
+        # how many blocks the chip will say, and the acknowledge bits after them
+        said, acks = {"one": (size, [0] * size), "all": (size, [1] * size)}.get(kind, (1, [1]))
+        side = FarEnd(cec_judge.Device(other), [dut.uio_oe, dut.uio_out], bus.chip.level, bus.drive) if kind == "one" else None
+        if kind == "busy":                                               # the wire is in use when the host asks
+            to = rng.choice([me, 15, rng.choice([a for a in range(15) if a not in (me, other)])])
+            first = cec_bytes(rng, other << 4 | to, 1)
+            cocotb.start_soon(play(cec_judge.wave(first), bus.drive))
+            await Timer(rng.randrange(1000, 25_000), "us")
+        await host.write(bus.box + 16, message)
+        host.waiting[bus.thread].append(size)
+        if kind == "busy":
+            await bus.falls(1 + (to == me))
+            await Timer(1, "us")                                         # the recorder of the wire has seen it too
+            *wire, (fell, _) = bus.cut()[0]
+            assert cec_judge.read(wire) == (first, [int(to != me)])
+            assert host.got[bus.thread] == ([1, *first] if to in (me, 15) else [])
+            host.got[bus.thread].clear()
+            story.append((first, to in (me, 15)))
+            assert fell - wire[-2][0] >= 6 * 2.4e9, "the chip did not wait until the bus was free"
+            bus.wire.trace = [(fell - 1, 1), (fell, 0)]
+        if kind == "rejected":                                           # somebody pulls in the bit after a block
+            said = rng.randrange(1, size + 1)
+            acks = [1] * (said - 1) + [0]
+            await bus.falls(10 * said + 1)
+            await Timer(100, "us")
+            bus.drive(0)
+            await Timer(1400, "us")
+            bus.drive(1)
+        if kind in ("beaten", "beaten by all"):                          # a node with a smaller address, at the same time
+            winner = cec_bytes(rng, rng.randrange(me) << 4 | (me if kind == "beaten" else 15), size)
+            await bus.falls(1)
+            await Timer(rng.randrange(1, 50), "us")
+            await play(cec_judge.wave(winner), bus.drive)
+        got = await answer()
+        if side:
+            await side.stop()
+        wire = bus.cut()[0]
+        if kind in ("beaten", "beaten by all"):
+            want = [0x102, size, *winner]                                # it lost, and it heard the message of the winner
+            assert got == want, f"speaker, {kind}: {got}, right is {want}"
+            assert cec_judge.read(wire) == (winner, [int(kind != "beaten")] * size)
+            story.append((winner, True))
+            continue
+        good = kind in ("one", "all")
+        assert got == [0x101 if good else 0x100], f"speaker, {kind}: {got}"
+        if said == size:
+            assert cec_judge.read(wire) == (message, acks)
+        else:
+            assert len(wire) == 2 + 20 * said and "misplaced CEC end" in refused(cec_judge.read, wire)
+        story.append((message[:said], good))
+    return story
+
+
+async def cec_test(dut, kinds, sizes=(1, 2, 3)):
+    """A node for every entry of kinds, and all of them work at the same time."""
+    rng = draw(f"cec {[(who.__name__, rest) for who, rest in kinds]}")
+    owns = [rng.randrange(2, 15) for _ in kinds]
+    host, buses = await cec_nodes(dut, owns)
+    reel = await keep.start(dut) if kinds[0][0] is cec_speaks else None
+    await Timer(1, "ms")
+    tasks = [cocotb.start_soon(who(host, bus, rest, random.Random(rng.random()), sizes)) for bus, (who, rest) in zip(buses, kinds)]
+    stories = []
+    for task in tasks:
+        stories.append(await task)
+    await host.stop()
+    if reel:
+        await Timer(8, "ms")                                             # sigrok wants to see a quiet wire at the end
+        await slow_stop(dut, reel, "cec", [cec_tape(bus.pin, story) for bus, story in zip(buses, stories) if story])
+    dut._log.info(f"cec: {sum(len(rest) for _, rest in kinds)} messages on {len(kinds)} buses until {ps() / 1e9:.0f} ms")
+
+
+@cocotb.test()
+async def cec_initiator(dut):
+    """The chip sends to a follower, to nobody, to all, to a bus in use, and against a node that wins."""
+    await cec_test(dut, [
+        (cec_speaks, ["one", "nobody", "beaten", "one"]),
+        (cec_speaks, ["all", "rejected", "all", "one"]),
+        (cec_speaks, ["beaten by all", "busy", "one"]),
+    ])  # fmt: skip
+
+
+@cocotb.test()
+async def cec_follower(dut):
+    """The chip hears messages for itself, for others and for all, and some that are cut."""
+    await cec_test(dut, [
+        (cec_listens, ["cut", "mine", "other", "mine"]),
+        (cec_listens, ["mine", "all", "rejected", "mine"]),
+        (cec_listens, ["silent", "mine", "cut", "all"]),
+    ])  # fmt: skip
+
+
+@cocotb.test()
+async def cec_damaged(dut):
+    """The chip hears messages with a pulse that is wrong, and a right one after each."""
+    await cec_test(dut, [
+        (cec_listens, ["middle", "mine", "short", "mine"]),
+        (cec_listens, ["hole", "all", "held", "mine"]),
+        (cec_listens, ["long", "mine", "spike", "mine"]),
+    ])  # fmt: skip
+
+
+@cocotb.test()
+async def cec_longest(dut):
+    """Messages of 16 blocks, one in each direction."""
+    await cec_test(dut, [(cec_speaks, ["one"]), (cec_listens, ["mine"])], (16,))
