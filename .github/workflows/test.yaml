@@ -57,3 +57,65 @@ jobs:
             test/tb.fst
             test/results.xml
             test/output/*
+
+  # The twelve protocols of tools/more, next to the job above so that nothing waits for them. In Verilator, because
+  # they are slow. BOX=none: the scripts use the tools of this machine instead of the Docker image.
+  more:
+    name: more (${{ matrix.name }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: list A
+            run: python3 test/more/check_judges_a.py && tools/more_a.sh
+          # Some cases of list B come only in the second to the fifth round.
+          - name: list B
+            run: python3 test/more/check_judges_b.py && SEEDS=5 tools/more_b.sh && TAPES= FULL=yes tools/more_b.sh dmx512
+          # Programs with a mistake on purpose. A test that does not notice one is an error.
+          - name: mistakes in both lists
+            run: tools/more_mistakes.sh yes ears break
+          - name: mistakes in HDMI-CEC
+            run: tools/more_mistakes.sh cec
+    env:
+      BOX: none
+      LIMIT: 3000
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+
+      - name: Install the sigrok decoders
+        run: sudo apt-get update && sudo apt-get install -y sigrok-cli
+
+      - name: Setup python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install Python packages
+        run: pip install -r test/requirements.txt
+
+      # The Verilator of Ubuntu 26.04 is 5.032, and cocotb 2.1 needs a newer one.
+      - name: Install Verilator
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/suite.tgz" https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-29/oss-cad-suite-linux-x64-20261229.tgz
+          echo "935fb0e620bffd4f59a9e117dc839195fd1f3e938354ede72e161779ea552c24  $RUNNER_TEMP/suite.tgz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/suite.tgz" -C "$RUNNER_TEMP"
+
+      # The suite comes last in PATH: only Verilator is taken from it. The sigrok decoders read the tapes of the
+      # first two jobs. The others make none.
+      - name: Run
+        run: |
+          export PATH="$PATH:$RUNNER_TEMP/oss-cad-suite/bin"
+          verilator --version
+          ${{ matrix.run }}
+        env:
+          TAPES: ${{ startsWith(matrix.name, 'list') && 'yes' || '' }}
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: more ${{ matrix.name }}
+          path: build/more_*.log

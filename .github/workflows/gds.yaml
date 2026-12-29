@@ -37,6 +37,86 @@ jobs:
       - name: GL test
         uses: TinyTapeout/tt-gds-action/gl_test@ttihp27a
 
+  # Short tests of the protocols in tools/more on the gates of the same run, next to gl_test. Each job is expected
+  # to end before gl_test does. nec_both, cec_initiator and dali need longer or are close to it: they are run by
+  # hand, see docs/VERIFICATION.md. A failure here shows an error and a red job, but the run stays green, because
+  # Tiny Tapeout takes no project whose gds action fails. gl_test and the precheck decide as before.
+  gl_more:
+    name: gl_more (${{ matrix.name }})
+    needs: gds
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: DShot, MDIO, S-PDIF, LIN
+            run: tools/more_a.sh "more_a.[dmls]"
+          - name: ARINC 429, MIL-STD-1553
+            run: tools/more_b.sh arinc429 && tools/more_b.sh mil1553
+          - name: DMX512, USB PD
+            run: tools/more_b.sh dmx512 && tools/more_b.sh usbpd
+          - name: Modbus 19200
+            run: tools/more_b.sh modbus19200
+          - name: Modbus 115200
+            run: tools/more_b.sh modbus115200
+    env:
+      BOX: none
+      GATES: 'yes'
+      LIMIT: 6600
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@v7
+
+      # The same steps as in the action gl_test of Tiny Tapeout, up to its tests
+      - name: Download the netlist
+        uses: actions/download-artifact@v8
+        with:
+          name: tt_submission
+          path: build/netlist
+
+      - name: Read which PDK it was
+        run: |
+          cp build/netlist/tt_submission/*.v test/gate_level_netlist.v
+          {
+            echo "PDK=$(jq -r .PDK build/netlist/tt_submission/pdk.json)"
+            echo "PDK_VERSION=$(jq -r .PDK_VERSION build/netlist/tt_submission/pdk.json)"
+            echo "PDK_ROOT=/home/runner/pdk"
+          } >> "$GITHUB_ENV"
+
+      - name: Install the PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: ${{ env.PDK }}
+          pdk_version: ${{ env.PDK_VERSION }}
+          pdk_root: ${{ env.PDK_ROOT }}
+
+      - name: Setup python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install cocotb and Icarus
+        run: |
+          pip install -r test/requirements.txt
+          wget -q https://github.com/TinyTapeout/iverilog/releases/download/v13.0/iverilog_13.0-1_amd64.deb
+          sudo apt-get update && sudo apt-get install -y ./iverilog_13.0-1_amd64.deb
+
+      - name: Run
+        run: ${{ matrix.run }}
+
+      - name: Report a failure
+        if: failure()
+        run: echo "::error::${{ matrix.name }} failed on the gates. The run stays green, so look at this job."
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gl_more ${{ matrix.name }}
+          path: build/more_*_gates/*/gate.log
+
   viewer:
     needs: gds
     runs-on: ubuntu-26.04
