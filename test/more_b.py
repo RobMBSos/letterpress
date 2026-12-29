@@ -19,6 +19,8 @@ import tape as keep
 sys.path.insert(0, str(Path(__file__).resolve().parent / "more"))
 import dmx_judge as dj
 from more import dmx
+import modbus_judge as mj
+from more import modbus as mb
 import arinc429_judge as aj
 from more import arinc429 as arinc
 
@@ -173,3 +175,72 @@ async def arinc429(dut):
                     low, high = await chip.receive(0), await chip.receive(0)
                     assert low | high << 16 == value
             dut._log.info(f"ARINC {speed} TX {tx} RX {chip.top} words, 3 sent, 3 received, parity/short/both refused")
+
+
+async def peer(dut, device, width=1):
+    """Call a judge at each output edge and every deadline, relative to connection."""
+    start = now()
+    while True:
+        t = now() - start
+        pins = int(dut.uo_out.value) >> 2
+        if width == 2:
+            reply = device.step(t, (pins & 1, pins >> 1 & 1))
+            p, n = reply or (0, 0)
+            value = p | n << 1
+        else:
+            reply = device.step(t, pins & 1)
+            value = 1 if reply is None else reply
+        getattr(dut, "in").value = value
+        assert not device.errors, device.errors
+        if device.due is None:
+            await dut.uo_out.value_change
+        else:
+            await First(dut.uo_out.value_change, Timer(max(1, device.due - t), "ps"))
+
+
+@cocotb.test()
+async def modbus(dut):
+    tape_start_number()
+    for i, rng in enumerate(seeds()):
+        unit = rng.randint(1, 246)
+        regs = {a: rng.getrandbits(16) for a in range(128)}
+        request = mj.question(unit, rng.randint(0, 120), rng.randint(1, 8))
+        off = (0, 0.02, -0.02, 0.01999, -0.01999)[i % 5]
+        requests = [(request, "crc"), request]
+        if i == 0:
+            requests += [(request, (3, "pause")), (request, (3, "stop")), request[:3],
+                         mj.question(unit + 1, 1, 2), mj.question(unit, 127, 2),
+                         mj.question(unit, 0, 0), mj.question(unit, 7, 1, 4), request]
+        expected = [None if isinstance(q, tuple) or len(q) != 6 else mj.answer(q, regs, unit) for q in requests]
+        baud = 115200
+        client = mj.Client(requests, baud, "none", off=off, shake=mj.most_shake(baud, off) * 0.9,
+                           patience=3000 * US, rng=rng)
+        alphabet = mb.alphabet()
+        if BROKEN:
+            alphabet[52] ^= 0x100
+        chip = await load(dut, mb.SOURCE, alphabet, UNIT=unit)
+        await chip.write(DATA, 128, list(regs.values()))
+        await chip.run(1)
+        await Timer(40, "us")
+        board = cocotb.start_soon(peer(dut, client))
+        reel = None
+        wire = Wire(dut)
+        for _ in range(50 * len(requests)):
+            if keep.ON and reel is None and len(client.results) == len(requests) - 1:
+                reel = await keep.start(dut)
+            await Timer(200, "us")
+            if client.done:
+                break
+        board.cancel()
+        assert client.results == expected and not client.errors, (client.results, expected, client.errors)
+        replies = [r for r in expected if r]
+        assert [f.data for f in mj.read(wire.stop(), baud, "none")] == replies
+        if reel:
+            data = replies[-1]
+            values = [int.from_bytes(data[k:k + 2], "big") for k in range(3, len(data), 2)]
+            stack = [["uart", {"rx": keep.sent(8), "baudrate": baud, "parity": "none", "stop_bits": "2.0"}],
+                     ["modbus", {"scchannel": "RX", "cschannel": "TX"}]]
+            want = [f"Slave ID: {unit}", "Function 3: Read Holding Registers", f"Byte count: {data[2]}",
+                    *(f"0x{v:04X} / {v}" for v in values), "CRC correct"]
+            await finish(dut, reel, "modbus", {"stack": stack, "show": "modbus=sc", "expect": want})
+        dut._log.info(f"Modbus {chip.top} words, {len(requests)} requests, {len(replies)} responses, {off:+.5f} clock")
