@@ -411,22 +411,23 @@ async def usbpd(dut):
         chip = await load(dut, power.TX, image)
         await chip.run(1)
         await Timer(40, "us")
-        for k in range(3 if i == 0 else 1):
-            port = pd.Port(off=off, shake=0.015, rng=rng, silent=int(k == 1), spoil=int(k == 2))
+        cases = ("silent", "crc", "good") if i == 0 else ("good",)
+        for case in cases:
+            port = pd.Port(off=off, shake=0.015, rng=rng, silent=int(case == "silent"), spoil=int(case == "crc"))
             outputs = []
             board = cocotb.start_soon(cc(dut, port, outputs))
             objects = (rng.getrandbits(32),)
             header = pd.header(pd.REQUEST, 1, rng.randrange(8))
             fields = power.nibbles(header, objects)
             await chip.write(DATA, 128, fields)
-            reel = await keep.start(dut) if not k else None
+            reel = await keep.start(dut) if case == "good" else None
             await chip.send(0, len(fields))
             await Timer(1250, "us")
             got = await chip.receive(0, 200)
             board.cancel()
             message = pd.read(outputs)
             assert (message.header, message.objects) == (header, objects)
-            assert got == int(k == 0), (got, k, port.errors)
+            assert got == int(case == "good"), (got, case, port.errors)
             assert len(port.heard) == 1 and not port.errors
             ack = pd.header(pd.GOOD_CRC, 0, message.id, 1, 1, 0)
             await pd_tape(dut, reel, pd_lines(header, objects), pd_lines(ack, ()))
@@ -460,5 +461,5 @@ async def usbpd(dut):
         ack = pd.header(pd.GOOD_CRC, 0, identifier, 0, 0, 0)
         assert answer.header == ack
         await pd_tape(dut, reel, pd_lines(sent.header, objects), pd_lines(ack, ()))
-        dut._log.info(f"USB PD TX {tx} RX {chip.top} words, clock {off:+.2f}, {3 if i == 0 else 1} requests, "
+        dut._log.info(f"USB PD TX {tx} RX {chip.top} words, clock {off:+.2f}, requests {len(cases)}, "
                       f"1 capabilities message with {len(objects)} objects, GoodCRC after {gap / US:.3f} us")
