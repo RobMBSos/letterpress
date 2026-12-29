@@ -19,6 +19,8 @@ import tape as keep
 sys.path.insert(0, str(Path(__file__).resolve().parent / "more"))
 import dmx_judge as dj
 from more import dmx
+import dali_judge as lamp
+from more import dali as light
 import mil1553_judge as mil
 from more import mil1553 as avionics
 import modbus_judge as mj
@@ -307,3 +309,36 @@ async def mil1553(dut):
         answer, = mil.read(*wire.stop())
         assert mil.check_answer([query], answer)[1] == reply
         dut._log.info(f"1553 BC {bc} RT {chip.top} words, 4 BC and 7 RT exchanges ({count} data words), response ps {controller.waits}")
+
+
+@cocotb.test()
+async def dali(dut):
+    tape_start_number()
+    for i, rng in enumerate(seeds()):
+        address, level = rng.randrange(64), rng.randrange(1, 255)
+        # One query per seed plus both error paths at nominal rate.
+        half = (366_668_000, 466_665_000, lamp.HALF)[i % 3]
+        off = lamp.HALF / half - 1
+        gear = lamp.ControlGear(address, level=level, off=off, shake=500, rng=rng)
+        alphabet = light.alphabet()
+        if BROKEN:
+            alphabet[48] *= 2
+        chip = await load(dut, light.SOURCE, alphabet)
+        await chip.run(1)
+        await Timer(40, "us")
+        board = cocotb.start_soon(peer(dut, gear))
+        cases = [(1, 0, 256), (0, 1, 257), (0, 0, level)] if i == 2 else [(0, 0, level)]
+        for silent, spoil, expected in cases:
+            gear.silent, gear.spoil = silent, spoil
+            command = lamp.forward(address, lamp.LEVEL)
+            reel = await keep.start(dut) if i != 2 or silent else None
+            await chip.send(0, command)
+            await Timer(34000, "us")
+            got = await chip.receive(0, 5500)
+            assert got == expected, (got, expected, off)
+            assert gear.heard[-1].value == command and not gear.errors
+            await finish(dut, reel, "dali", {"stack": [["dali", {"dali": keep.sent(8)}]], "show": "dali=raw",
+                         "expect": ["Startbit: 1", f"Raw data: {command >> 8:02X}", "Raw data: A0"]})
+        board.cancel()
+        assert len(gear.heard) == len(cases)
+        dut._log.info(f"DALI {chip.top} words, queries {len(cases)}, {off:+.5f} clock, reply {level}")
