@@ -1,0 +1,131 @@
+name: gates
+run-name: gates of gds run ${{ inputs.run || github.event.workflow_run.id }}
+
+# Tests of the protocols in tools/more on the gate netlist that the workflow gds made. They have a workflow of their
+# own because Tiny Tapeout takes no project whose gds action fails: a failure here is red, and gds stays as it is.
+# GitHub starts it only if this file is on the main branch. It shows the result in the list of runs, not at the commit.
+on:
+  workflow_run:
+    workflows: [gds]
+    types: [completed]
+  # By hand, for a run of gds that is over. The last three are the slow ones, which do not run by themselves.
+  workflow_dispatch:
+    inputs:
+      run:
+        description: The number of the gds run, from its address
+        required: true
+      tests:
+        description: What to run
+        type: choice
+        options: [short, cec_initiator, nec_both, dali]
+        default: short
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  netlist:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-26.04
+    outputs:
+      sha: ${{ steps.find.outputs.sha }}
+      tests: ${{ steps.find.outputs.tests }}
+    steps:
+      # Another job of gds may have failed, or gds itself: only the job that makes the netlist counts.
+      - name: Did the job gds make a netlist?
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run || github.event.workflow_run.id }}
+          TESTS: ${{ inputs.tests || 'short' }}
+          SHORT: |
+            [{"name": "DShot, MDIO, S-PDIF, LIN", "run": "tools/more_a.sh 'more_a.[dmls]'"},
+             {"name": "ARINC 429, MIL-STD-1553", "run": "tools/more_b.sh arinc429 && tools/more_b.sh mil1553"},
+             {"name": "DMX512, USB PD", "run": "tools/more_b.sh dmx512 && tools/more_b.sh usbpd"},
+             {"name": "Modbus 19200", "run": "tools/more_b.sh modbus19200"},
+             {"name": "Modbus 115200", "run": "tools/more_b.sh modbus115200"}]
+        run: |
+          [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "::error::The number of a run has only digits."; exit 1; }
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$RUN"
+          read -r sha path < <(gh api "$api" --jq '"\(.head_sha) \(.path)"')
+          [[ "$path" == .github/workflows/gds.yaml* ]] || { echo "::error::Run $RUN is not a run of gds."; exit 1; }
+          made=$(gh api "$api/jobs?per_page=100" --jq '.jobs[] | select(.name == "gds") | .conclusion')
+          if [ "$made" != success ]; then
+            echo "::warning::The job gds of run $RUN ended with '$made', so there is no netlist and nothing to test."
+            [ "$GITHUB_EVENT_NAME" = workflow_run ]
+            exit
+          fi
+          case $TESTS in
+            short) tests=$(jq -c . <<< "$SHORT") ;;
+            dali) tests='[{"name": "dali", "run": "tools/more_b.sh dali"}]' ;;
+            *) tests=$(jq -nc --arg t "$TESTS" '[{name: $t, run: "tools/more_a.sh \($t)"}]') ;;
+          esac
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+
+  gates:
+    name: gates (${{ matrix.name }})
+    needs: netlist
+    if: needs.netlist.outputs.tests != ''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.netlist.outputs.tests) }}
+    env:
+      BOX: none
+      GATES: 'yes'
+      LIMIT: 13000
+    steps:
+      - name: Checkout the commit of the netlist
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || needs.netlist.outputs.sha }}
+
+      # From here the same steps as in the action gl_test of Tiny Tapeout, up to its tests
+      - name: Download the netlist
+        uses: actions/download-artifact@v8
+        with:
+          name: tt_submission
+          path: build/netlist
+          run-id: ${{ inputs.run || github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Read which PDK it was
+        run: |
+          cp build/netlist/tt_submission/*.v test/gate_level_netlist.v
+          {
+            echo "PDK=$(jq -r .PDK build/netlist/tt_submission/pdk.json)"
+            echo "PDK_VERSION=$(jq -r .PDK_VERSION build/netlist/tt_submission/pdk.json)"
+            echo "PDK_ROOT=/home/runner/pdk"
+          } >> "$GITHUB_ENV"
+
+      - name: Install the PDK
+        uses: TinyTapeout/ciel-action@v1
+        with:
+          pdk_name: ${{ env.PDK }}
+          pdk_version: ${{ env.PDK_VERSION }}
+          pdk_root: ${{ env.PDK_ROOT }}
+
+      - name: Setup python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install cocotb and Icarus
+        run: |
+          pip install -r test/requirements.txt
+          wget -q https://github.com/TinyTapeout/iverilog/releases/download/v13.0/iverilog_13.0-1_amd64.deb
+          sudo apt-get update && sudo apt-get install -y ./iverilog_13.0-1_amd64.deb
+
+      - name: Run
+        run: ${{ matrix.run }}
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gates ${{ matrix.name }}
+          path: build/more_*_gates/*/gate.log
