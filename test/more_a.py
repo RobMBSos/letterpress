@@ -689,8 +689,7 @@ async def spdif_sender(dut):
     chip = await teach(dut, (spdif.SENDER, alphabet, {"STATUS": 128}))
     frames = [(rng.getrandbits(24), rng.getrandbits(24)) for _ in range(12 if SHORT else rng.randrange(400, 512))]
     words = [w for left, right in frames for w in (left & 0xFFFF, left >> 16, right & 0xFFFF, right >> 16)]
-    if not SHORT:                                                        # what follows is not looked at
-        words += [0] * (-len(words) % HALF + 2 * HALF)
+    words += [0] * (12 if SHORT else -len(words) % HALF + 2 * HALF)      # the chip says some frames more than are looked at
     await chip.write(DATA, 128, [status >> 16 * k & 0xFFFF for k in range(12)])
     await chip.write(DATA, RING, words[: 2 * HALF])
     wire = Edges(dut.uo_out, said(OUT))
