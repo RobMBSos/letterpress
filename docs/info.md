@@ -29,7 +29,7 @@ A first check without any wires: read control word 12. The answer is `4c50` hex.
 
 A second check with one wire: join P8 out (`uo[2]`) to P8 in (`ui[3]`), load the UART sender in thread 0 and the UART receiver in thread 1, and send bytes to the mailbox of thread 0. They come back in the mailbox of thread 1.
 
-`tools/programs.py` holds working programs for UART, SPI controller and target in the four modes, I2C controller and target, a USB low speed host and device, and 10BASE-T in both directions. `tools/taught.py` adds CAN, JTAG, SWD, 1-Wire, a PS/2 host, LED strips, a recorder of a wire and eight I2C memories in one program, all written after the layout was finished. `test/` runs all of them.
+`tools/programs.py` holds working programs for UART, SPI controller and target in the four modes, I2C controller and target, a USB low speed host and device, and 10BASE-T in both directions. `tools/taught.py` adds CAN, JTAG, SWD, 1-Wire, a PS/2 host, LED strips, a recorder of a wire and eight I2C memories in one program, all written after the layout was finished. `tools/more/` adds S/PDIF, HDMI-CEC, MDIO, LIN, NEC infrared, DShot600, MIL-STD-1553B, ARINC 429, DMX512, DALI, Modbus RTU and USB Power Delivery, each with a note of what it leaves out. `test/` runs all of them.
 
 ## External hardware
 
@@ -37,5 +37,9 @@ A second check with one wire: join P8 out (`uo[2]`) to P8 in (`ui[3]`), load the
 - I2C: pull-up resistors on both wires.
 - USB low speed: series resistors, and the 1.5 kilohm pull-up on D- when the chip is the device.
 - CAN: a transceiver.
+- LIN, DMX512, Modbus, MIL-STD-1553B, ARINC 429 and DALI: the transceiver or bus interface of each. MIL-STD-1553B also needs its transformer.
+- HDMI-CEC and MDIO: a pull-up resistor, 27 kilohm to 3.3 V and 1.5 kilohm. S/PDIF: a line driver and a comparator, or the optical parts.
+- NEC infrared: a transistor and a LED to send, a demodulator for 38 kHz to receive. DShot600: none.
+- USB Power Delivery: a driver and a comparator for the CC wire.
 - 1-Wire and PS/2: pull-up resistors, and a level shifter if the device runs from 5 V.
 - 10BASE-T: a line driver, a line receiver and the transformer. The chip gives and takes logic levels. The standard asks for a clock within 100 ppm. The demo board that was measured runs at +92 ppm and others will differ, so for a link to real equipment drive the clock pin from its own 60 MHz oscillator.

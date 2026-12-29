@@ -1,6 +1,6 @@
 # Letterpress
 
-**A protocol chip that you teach an alphabet.** One design, written once, speaks UART, SPI, I2C, USB low speed and 10BASE-T Ethernet, four at a time. After its layout was finished it learned CAN, JTAG, SWD, 1-Wire, PS/2 and LED strips. Not one gate changed.
+**A protocol chip that you teach an alphabet.** One design, written once, speaks UART, SPI, I2C, USB low speed and 10BASE-T Ethernet, four at a time. After its layout was finished it learned 18 more, from CAN, JTAG and SWD to HDMI-CEC, S/PDIF and DMX512. Not one gate changed.
 
 ![The letters of five protocols](docs/alphabets.svg)
 
@@ -102,6 +102,27 @@ The chip was laid out with the five protocols above in mind. Then we froze it an
 
 They are in [tools/taught.py](tools/taught.py). Each is tested against a device written from its standard or data sheet.
 
+### Twelve more
+
+Then it learned twelve more, again on the same gates. Two AI models shared the work, and neither judged its own programs: the judge of a protocol, which makes and reads its signals, was written from the standard by the other model, before the program existed.
+
+| Protocol | What it does | Words of program | Judge by | sigrok reads it | On the gates |
+|---|---|---|---|---|---|
+| S/PDIF, 48 kHz stereo | Sender, receiver | 83, 118 | Astra | yes | short |
+| HDMI-CEC | Sends, hears and acknowledges in one program | 177 | Astra | yes | short |
+| MDIO, clause 22, 2.5 MHz | Controller | 41 | Astra | yes | short |
+| LIN 2.x, 19200 baud | Commander, responder | 149, 139 | Astra | yes | short |
+| NEC infrared | Sender with its carrier, receiver | 65, 68 | Astra | yes | short |
+| DShot600 | Sender | 22 | Astra | no decoder | short |
+| MIL-STD-1553B | Bus controller, remote terminal | 111, 100 | Opus | no decoder | full |
+| ARINC 429, 100 and 12.5 kb/s | Sender, receiver | 22, 35 | Opus | no decoder | full, 12.5 kb/s short |
+| DMX512 | Sender, receiver | 34, 49 | Opus | yes | full |
+| DALI | Controller | 63 | Opus | yes | short |
+| Modbus RTU, 19200 and 115200 baud | Responder, reads registers | 152, 130 | Opus | yes | 115200 full, 19200 short |
+| USB Power Delivery | Sends and answers messages with their acknowledge | 217, 231 | Opus | yes | full |
+
+Each role uses one thread and one voice. The words include the 10 that load the alphabet. Astra is GPT-6.3 Astra and Opus is Claude Opus 5.6. The programs are in [tools/more](tools/more), and each one begins with what it leaves to the host and what it leaves out. Most speak a part of their standard, not all of it: [the limits](docs/VERIFICATION.md#twelve-more-protocols). "Full" is one run of the same test as on the RTL, "short" is a smaller one. **All of this is simulation.** None of the 23 protocols has run on a real board or with a real device.
+
 ## What is different from PIO and PRU
 
 The announcement names the PIO of the RP2040 and the PRU cores of TI's Sitara parts. Both can learn new protocols. The difference is what you write. A PIO or PRU program says when to look at the wire and what each look means. Here the shape of the signal is data, and the chip finds the nearest drawing and counts the wrong ticks.
@@ -126,7 +147,7 @@ The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the
 - **A second chip, written from the manual only.** The golden model in `model/` was written without seeing the RTL. Random programs, random alphabets and shaken wires run on both, and every result is compared.
 - **Devices written from the standards only.** `test/standards.py` knows nine of the protocols and imports nothing of ours. It found an error that the chip and the model shared.
 - **Proofs.** No program in one thread can change what another thread does, or when. The matcher always reports the nearest letter. An abort lets go of the wires on the next clock. These hold for every program and every alphabet, not only for the ones we tried.
-- **Decoders that are not ours.** The sigrok decoders that engineers use on real logic analysers read the wires of the chip in ten protocols, and print what the tests asked for in 67 of 67 readings. They found a late CAN acknowledge that our own nodes had accepted.
+- **Decoders that are not ours.** The sigrok decoders that engineers use on real logic analysers read the wires of the chip in 19 protocols, and print what the tests asked for in 110 of 110 readings. They found a late CAN acknowledge that our own nodes had accepted.
 - **A sealed round.** A public random number that did not exist when the files were published draws 256 line codes that nobody chose. The chip says and hears each one with the same two programs. It passed 256 of 256. [docs/SEALED.md](docs/SEALED.md) has the rules, and `tools/sealed.sh "any words"` draws your own.
 - **The same pins, twice.** `tools/five.sh` needs only Node and Python and takes less than a minute. A seed draws an alphabet, the chip says and hears bytes on clean and on damaged wires and sends a 10BASE-T frame, and the model gets the same pins. With 40 seeds they agree on 71 million clocks, 199,478 letters and every word. The 33 bytes that damage turned into other valid bytes are printed, wire by wire.
 - **Better ears, same gates.** After the layout was finished we improved only the words loaded into the chip. On bad wires, with line codes that nobody chose, it now loses 63 of 9,000 good frames, before 1,056. One wrong frame was reported as good, before none. [The test and its limits](docs/VERIFICATION.md#drawn-codes-on-bad-wires).
@@ -142,6 +163,9 @@ tools/five.sh 4                 # chip and model on the same pins, less than a m
 tools/test.sh                  # every test, in Verilator
 tools/test.sh four_protocols   # one test
 tools/judge.sh                 # every test, then the sigrok decoders read the wires
+tools/more_a.sh                # six of the twelve later protocols
+SEEDS=5 tools/more_b.sh        # the other six
+tools/more_mistakes.sh         # the same tests with wrong programs, each one has to be noticed
 tools/sealed.sh "any words" 50  # protocols drawn from your seed, said and heard
 python3 tools/relay.py score --run mine  # percent of good frames lost on bad wires
 python3 -m unittest discover -s model
@@ -156,6 +180,8 @@ tools/precheck.sh mine         # the official precheck
 The architecture, the RTL, the model, the tests and this text were written with AI models (Claude and Codex) under the direction of the author. Two models proposed an architecture each without seeing the other's. The golden model and the RTL were written by different models, and the only thing they shared was the manual. Where they disagreed, the manual was made clearer first, and then the side that was wrong was fixed.
 
 Later GPT-6.3 Astra (through Codex), Claude Opus 5.6 and Gemini 4 Neon each wrote an improvement of `tools/teach.py`, ranked on seeds they had not seen. Gemini's was the best and is the one published here.
+
+The twelve protocols in `tools/more` were crossed. GPT-6.3 Astra wrote the judges for S/PDIF, HDMI-CEC, MDIO, LIN, NEC and DShot600 from the standards, and Claude Opus 5.6 wrote the programs. For MIL-STD-1553, ARINC 429, DMX512, DALI, Modbus and USB Power Delivery it was the other way round. The judges came first and the author of a program could not change them. Each model also wrote the test bench around its own programs. One judge was changed after that, the one for HDMI-CEC: the author of the program reported a doubt, and the author of the judge decided it.
 
 ## Licence
 

@@ -51,6 +51,22 @@ Two of the jobs have to fail, and do: a thread core with a planted fault, and a 
 
 In one run they agree on 67 of 67 readings, on 56 tapes. 10BASE-T has no decoder there, so it stays with the first six judges.
 
+Nine of the [twelve later protocols](#twelve-more-protocols) have a decoder too. There one run agrees on 43 of 43 readings, on 41 tapes:
+
+| Protocol | Decoder | What it has to print |
+|---|---|---|
+| S/PDIF | `spdif` | Every preamble, sample, status bit and parity bit of the second block and after |
+| HDMI-CEC | `cec` | Every byte, its acknowledge, and the whole message |
+| MDIO | `mdio` | Read or write, both addresses, the word, and a frame without an answer |
+| LIN | `uart`, `lin` | Break, sync, identifier with its parity, every byte, the check sum |
+| NEC infrared | `ir_nec` | Address, command, their inverted bytes, the repeat code |
+| DMX512 | `dmx512` | Every slot |
+| DALI | `dali` | The two bytes that the chip sends. The answer is judged by our own device |
+| Modbus RTU | `uart`, `modbus` | The answer of the chip, field by field |
+| USB Power Delivery | `usb_power_delivery` | Preamble, start, header, objects, check sum, end |
+
+DShot600, MIL-STD-1553B and ARINC 429 have no decoder there.
+
 Where a decoder cannot follow, the tape says so and nothing is bent to fit:
 
 - The strip decoder takes the first falling edge it sees as the end of a bit. The wire of the chip is high before the pause that starts a picture, so the tape begins inside that pause.
@@ -223,7 +239,63 @@ The manual has the first three now, in section 5. The model has them as four num
 
 The eight memories ran again with the corrected model. The run with wrong programs then missed four more: all in the wait for the clock wire after a start. The controller of that test always made the shortest start that I2C allows, and with a command 4 clocks later the wait was never needed. Every other start of the test is now a slow one, of 4 us, and the numbers are as above again.
 
+## Twelve more protocols
+
+`tools/more` holds programs for twelve more protocols, written after the layout was finished, for the same gates. `test/more_a.py` and `test/more_b.py` test six each, through the pins.
+
+**Who judges whom.** Two AI models wrote these files. GPT-6.3 Astra wrote the judges for S/PDIF, HDMI-CEC, MDIO, LIN, NEC and DShot600, and Claude Opus 5.6 the programs. For the other six it was the other way round. A judge knows only the standard. It makes signals with a clock error and shaken edges, reads what the chip says, and plays the other device. The judges came first, `check_judges_a.py` and `check_judges_b.py` test them on right and wrong signals, and the author of a program was not allowed to change them. The one for HDMI-CEC was changed later by its own author, to report a message that stops after a block nobody acknowledged. What is not independent: each author also wrote the bench that joins judge and chip.
+
+| Protocol | What the program leaves out or leaves to the host |
+|---|---|
+| S/PDIF | Other rates than 48 kHz. The sender has the same channel status left and right. The receiver loses the last frame of a signal and needs up to half a millisecond to begin again. Both use the same memory, so one chip runs one of them |
+| HDMI-CEC | Sending again after a failure, and the long pulse that reports a wrong bit |
+| MDIO | Clause 45, and frames without a preamble |
+| LIN | The classic check sum, which the identifiers 60 and 61 need, and sleep. The speed of the sync byte is not measured. Transceivers were tested with a delay of up to 6 us |
+| NEC infrared | Addresses of 16 bits |
+| DShot600 | The answer of the bidirectional variant |
+| MIL-STD-1553B | Mode codes, broadcast, transfers between two terminals |
+| ARINC 429 | The exact length of the gap between two words is not measured. The host packs the label |
+| DMX512 | The meaning of the start code. The number of slots is set before |
+| DALI | The role of a lamp, several controllers on one bus. The host chooses commands and repeats them |
+| Modbus RTU | The role of the client. The responder knows function 03 and three exceptions, and no broadcast |
+| USB Power Delivery | Messages to cables, resets. The host decides on power, numbers the messages and repeats them |
+
+**Wrong programs.** `tools/more_mistakes.sh` puts mistakes into the programs on purpose and ends with an error if a test does not notice. A failure counts only if a judge or a comparison is the reason. Every program of the first six has at least one mistake, and the receivers of S/PDIF, NEC, LIN and HDMI-CEC have another one. In the second six the alphabet is damaged. The program for HDMI-CEC loses its checks one at a time, nine for listening and two for sending. The first version of the test did not notice when the check for a missing bit was gone, or the one for a start bit that is too long, and with some seeds the one for a start bit that is too short. The cases were too weak and are better now. No check in that program is without use. This was done in such detail for HDMI-CEC only.
+
+**On the gates.** All twelve pass on the gate netlist of the layout. These protocols are slow, so most tests are shorter there:
+
+| Test on the gates | What it does not cover, and the RTL test does |
+|---|---|
+| S/PDIF | More than one block of 192 frames, inverted signals next to normal ones, cut signals |
+| HDMI-CEC | Broadcast, two senders at once, a bus in use, more than one block, most kinds of damage |
+| MDIO | PHYs with the longest and the shortest delay |
+| LIN | The commander sending data and the responder taking good data. More than one byte of data. Silence, cut frames, collisions, wrong stop bits, identifiers and sync bytes |
+| NEC infrared | A wrong sum, a hole in a code, the repeat code of the sender |
+| DShot600 | 39 of 43 frames |
+| ARINC 429 | At 12.5 kb/s the gap between two sent words, clock errors, short pulses and both wires high. At 100 kb/s nothing is left out |
+| DALI | No answer from the lamp, and lamps with a slow or an exact clock. The clock of the lamp is fast there |
+| Modbus RTU | At 19200 baud all but a parity error and a read. At 115200 a clock error of the client |
+| MIL-STD-1553B | A clock error, and messages with 32 words |
+| USB Power Delivery | A bit rate that is 10 percent too fast or too slow |
+| DMX512 | Nothing, but see below |
+
+The tests of the second six draw new values in every round, and some cases come only in a later one: the clock errors of MIL-STD-1553B, Modbus and USB Power Delivery, 32 words for MIL-STD-1553B, and a silent lamp or a damaged answer for DALI. So the RTL needs `SEEDS=5 tools/more_b.sh`, which GitHub runs. The gates had one round. A DMX512 packet has 8 to 24 slots in these tests, and all 513 with `FULL=yes tools/more_b.sh dmx512`, on the RTL only.
+
+For the first six we also compared every state of all output pins between RTL and gates, 12,529 states in one run with one seed. They are the same, and the gates are later by 0 to 100 ps, the delay that every flip-flop has there.
+
+GitHub runs both lists and the wrong programs in Verilator with every push (`test.yaml`), and the shorter tests on the gates of the same run (`gds.yaml`, the jobs `gl_more`). A failure of `gl_more` shows an error but leaves the run green, because Tiny Tapeout takes no project whose gds action fails. **HDMI-CEC, NEC and DALI on the gates are not in it.** They are the slowest, 61, 98 and 107 minutes on our machine, and are run by hand with a copy of the netlist in `test/gate_level_netlist.v`:
+
+```sh
+GATES=yes tools/more_a.sh cec_initiator
+GATES=yes tools/more_a.sh nec_both
+GATES=yes tools/more_b.sh dali
+```
+
 ## What is not covered
+
+- **Nothing here has run on a chip.** No protocol, old or new, has run on a real board or with a real device. That needs the finished chip.
+- The gate simulation of the twelve later protocols has the same limit as the one of all other tests: 0.1 ns in the storage cells, no delay in other gates and none in the wires. It shows that the logic is right, not that it is fast enough. When two outputs change together, it cannot show whether a very short pulse comes between them. The bench looks at the wires when all changes of an instant are done.
+- The twelve programs speak the parts of their standards that are listed [above](#twelve-more-protocols), and no more. No one certified them.
 
 - Metastability is not simulated. Every input passes two flip-flops.
 - Simulation uses no analog levels. The line driver, the pull-ups and the transformer are outside.
