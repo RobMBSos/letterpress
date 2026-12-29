@@ -884,6 +884,9 @@ async def cec_listens(host, bus, kinds, rng, sizes=(1, 2, 3)):
         late = kind.startswith("late")                                   # the fault is in block two of three. In the first
         message = cec_bytes(rng, other << 4 | to, 3 if late else 17 if kind == "endless" else 1 if n and kinds[n - 1] == "endless" else rng.choice(sizes))
         ppm, shake = rng.choice((0, -CEC_PPM, CEC_PPM)), shaker(rng, CEC_SHAKE)
+        if kind in ("short", "held"):                                    # only the start bit is wrong. The gap after it
+            ppm = max(ppm, 0) if kind == "short" else min(ppm, 0)        # would be too long as well with a slow clock,
+                                                                         # and hard to see with a fast one
         edges = cec_endless(message, ppm, shake) if kind == "endless" else cec_judge.wave(message, kind == "rejected", ppm, shake)
         pulse = rng.randrange(1, len(edges) // 2 - 1)                    # any but the start and the last acknowledge
         if late:                                                         # block it can hide behind a wrong address
@@ -900,7 +903,7 @@ async def cec_listens(host, bus, kinds, rng, sizes=(1, 2, 3)):
         if kind.endswith("long"):                                        # two bits melt together
             del edges[2 * pulse + 1 : 2 * pulse + 3]
         if kind in ("short", "held"):                                    # the start bit has a wrong length
-            edges[1] = (3_000_000_000 if kind == "short" else 4_100_000_000, 1)
+            edges[1] = (3_200_000_000 if kind == "short" else 4_100_000_000, 1)
         if kind == "spike":                                              # a pulse on the quiet wire, not longer than a tick
             await play([(0, 0), (rng.randrange(1, 100) * 1_000_000, 1)], bus.drive)
             await Timer(20, "ms")
