@@ -6,13 +6,18 @@
     ear = learn.Ear()
     while (clocks := ear.wants()) is not None:
         ear.hear(clocks, words)
-    drawing = ear.answer()
+    drawing = ear.answer()       # drawn-family dict, or None
+    real = ear.name()            # real one-wire signal dict, or None
     print(ear.why)
 
 Pure Python, standard library only. Never guesses when it cannot be sure:
 a wrong answer is worse than None.
 """
 
+import zlib
+
+CLOCK_HZ = 60_000_000.0
+CLOCK_NS = 1e9 / CLOCK_HZ
 MAX_RECORDINGS = 40
 # (cells, allowed ticks in descending order) from the line-code family.
 TICKS_FOR_CELLS = {
@@ -23,8 +28,9 @@ TICKS_FOR_CELLS = {
 # Valid total bit counts L = 16 * words + crc_bits (words 1..4, crc_bits 8/12/16).
 VALID_L = (24, 28, 32, 40, 44, 48, 56, 60, 64, 72, 76, 80)
 
-# Precomputed LSB-first run-length table for every byte 0..255.
+
 def _make_byte_runs():
+    """Precomputed LSB-first run-length table for every byte 0..255."""
     table = []
     for byte in range(256):
         runs = []
@@ -143,6 +149,12 @@ def _ols(xs, ys):
     return a, b
 
 
+def _median(vals):
+    s = sorted(vals)
+    n = len(s)
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
 def _fit_frame(edges, cell_init):
     """Maps frame edges to integer cell indices and fits (t0, cell_clocks, ks, max_err)."""
     m = len(edges) - 1
@@ -213,9 +225,9 @@ def _choose_ticks(cells, cell_clocks):
     return None
 
 
-def _power_of_two_clocks(cell_clocks, min_samples=8.0, max_clocks=32):
-    """Largest power of two (at least 2) that keeps at least min_samples samples per cell."""
-    target = cell_clocks / min_samples
+def _power_of_two_clocks(unit_clocks, min_samples=8.0, max_clocks=32):
+    """Largest power of two (at least 2) that keeps at least min_samples samples per unit."""
+    target = unit_clocks / min_samples
     if target < 2.0:
         return 2
     clocks = 2
@@ -291,9 +303,234 @@ def _find_crc(vals, errs, crc_bits, min_distinct):
                     seen.add(cand)
                     if cand.bit_length() - 1 == crc_bits and (cand & 1) == 1:
                         good = [v for v in vals if _gf2_mod(v, cand) == 0]
-                        if len(good) >= len(vals) - 1 and len(good) / len(vals) >= 0.96 and len(set(good)) >= min_distinct:
+                        if (
+                            len(good) >= len(vals) - 1
+                            and len(good) / len(vals) >= 0.96
+                            and len(set(good)) >= min_distinct
+                        ):
                             return "exact", cand ^ (1 << crc_bits), len(good)
     return "none", deg, 0
+
+
+# ---- Real one-wire signal helpers ---------------------------------------------------------------
+
+def _level_at_runs(runs, clocks, t_clk):
+    """Level of a recording at time t_clk (in clocks) via binary search over runs."""
+    target = t_clk / clocks
+    lo, hi = 0, len(runs) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if runs[mid][1] <= target:
+            lo = mid
+        else:
+            hi = mid - 1
+    return runs[lo][0]
+
+
+def _next_falling_edge(runs, clocks, start_idx, after_clk):
+    """Finds the first falling edge (1 -> 0) at or after after_clk. Returns (run_idx, t_clk) or None."""
+    n = len(runs)
+    i = start_idx
+    while i < n:
+        lvl, start, _ = runs[i]
+        t_edge = (start - 0.5) * clocks
+        if lvl == 0 and i > 0 and t_edge >= after_clk:
+            return i, t_edge
+        i += 1
+    return None
+
+
+def _bits_to_bytes_lsb(bits):
+    n = len(bits) - len(bits) % 8
+    out = bytearray(n // 8)
+    for i in range(0, n, 8):
+        v = 0
+        for k in range(8):
+            if bits[i + k]:
+                v |= 1 << k
+        out[i // 8] = v
+    return bytes(out)
+
+
+def _decode_manchester_burst(runs, clocks, start_i, end_i):
+    """Attempts to lock a 10BASE-T half-bit grid (~3.0 clocks) onto runs[start_i:end_i].
+
+    Returns (t_half, halves, bit_phase, start_lvl) or None.
+    """
+    edges = [(runs[j][1] - 0.5) * clocks for j in range(start_i, end_i + 1)]
+    if len(edges) < 30:
+        return None
+    # Check interior runs are all short (1 or 2 half-bits, <= 10 clocks).
+    # Real 10BASE-T at clocks=2 produces abundant 2-clock and 6-clock runs; a 4-clock square wave does not.
+    durs = [edges[j] - edges[j - 1] for j in range(1, len(edges))]
+    if max(durs) > 10.5 or sum(d <= 8.5 for d in durs) < 0.98 * len(durs):
+        return None
+    if sum(d <= 2.5 for d in durs) < 0.05 * len(durs) or sum(d >= 5.5 for d in durs) < 0.05 * len(durs):
+        return None
+
+    start_lvl = runs[start_i][0]
+    probe = edges[: min(120, len(edges))]
+    t_ref = probe[0]
+    best_cand = None
+    for th_try in (2.997, 3.0, 3.003):
+        for s in range(12):
+            t0 = t_ref + s * 0.25
+            ks = [round((t - t0) / th_try) for t in probe]
+            k0 = ks[0]
+            if k0:
+                ks = [x - k0 for x in ks]
+            dks = [ks[j] - ks[j - 1] for j in range(1, len(ks))]
+            if any(d not in (1, 2) for d in dks):
+                continue
+            halves = []
+            lvl = start_lvl
+            for d in dks:
+                halves.extend((lvl,) * d)
+                lvl ^= 1
+            phases = [
+                ph
+                for ph in (0, 1)
+                if all(halves[ph + 2 * m] != halves[ph + 2 * m + 1] for m in range((len(halves) - ph) // 2))
+            ]
+            if len(phases) != 1:
+                continue
+            t0_f, th_f = _ols(ks, probe)
+            if not (2.94 <= th_f <= 3.06):
+                continue
+            res = [t - (t0_f + k * th_f) for k, t in zip(ks, probe)]
+            span = max(res) - min(res)
+            t0_mid = t0_f + 0.5 * (min(res) + max(res))
+            if best_cand is None or span < best_cand[0]:
+                best_cand = (span, t0_mid, th_f)
+    if best_cand is None:
+        return None
+
+    _, t0, _ = best_cand
+    th = 3.0
+    ks = [0]
+    k_ref = round((edges[0] - t0) / th)
+    t_cur = t0 + k_ref * th
+    repairs = 0
+    for j in range(1, len(edges)):
+        dk = round((edges[j] - t_cur) / th)
+        if dk == 0 and len(ks) >= 2 and (ks[-1] - ks[-2]) == 2:
+            ks[-1] -= 1
+            t_cur -= th
+            dk = 1
+            repairs += 1
+        elif dk == 3 and len(ks) >= 2 and (ks[-1] - ks[-2]) == 1:
+            ks[-1] += 1
+            t_cur += th
+            dk = 2
+            repairs += 1
+        if dk not in (1, 2):
+            return None
+        ks.append(ks[-1] + dk)
+        t_cur += dk * th
+        if j % 50 == 0 and j >= 100:
+            w0 = max(0, j - 200)
+            res = [edges[i] - (t_cur - (ks[j] - ks[i]) * th) for i in range(w0, j + 1)]
+            t_cur += 0.5 * (min(res) + max(res))
+            if j >= 400:
+                _, th_all = _ols(ks[: j + 1], edges[: j + 1])
+                if 2.994 <= th_all <= 3.006:
+                    th = th_all
+
+    if repairs > 0.02 * len(edges):
+        return None
+    _, th_final = _ols(ks, edges)
+    if not (2.94 <= th_final <= 3.06):
+        return None
+
+    dks = [ks[j] - ks[j - 1] for j in range(1, len(ks))]
+    # Reject plain square waves (all 1s or all 2s).
+    n1 = sum(d == 1 for d in dks)
+    n2 = len(dks) - n1
+    if n1 < 3 or n2 < 3:
+        return None
+
+    halves = []
+    lvl = start_lvl
+    for d in dks:
+        halves.extend((lvl,) * d)
+        lvl ^= 1
+
+    valid_phases = []
+    for phase in (0, 1):
+        nbits = (len(halves) - phase) // 2
+        if nbits < 20:
+            continue
+        ok = True
+        for m in range(nbits):
+            if halves[phase + 2 * m] == halves[phase + 2 * m + 1]:
+                ok = False
+                break
+        if ok:
+            valid_phases.append(phase)
+    if len(valid_phases) != 1:
+        return None
+    bit_phase = valid_phases[0]
+    # Reject purely periodic waves by checking 8-bit pattern diversity in the decoded bits.
+    nbits = (len(halves) - bit_phase) // 2
+    bits = [halves[bit_phase + 2 * m + 1] for m in range(nbits)]
+    if nbits >= 64:
+        pats = {tuple(bits[k : k + 8]) for k in range(0, nbits - 8, 4)}
+        if len(pats) < 4:
+            return None
+    return th_final, halves, bit_phase, start_lvl
+
+
+def _check_ethernet_frame(halves, bit_phase, has_tail_idle):
+    """Checks for IEEE 802.3 preamble + SFD + CRC-32 in either polarity.
+
+    Returns ("crc", polarity, nbits) or ("sfd", polarity, nbits) or None.
+    """
+    # Try both polarities: standard (0->1 is 1) and inverted (1->0 is 1).
+    for polarity, one_end in (("standard", 1), ("inverted", 0)):
+        seq = list(halves[bit_phase:])
+        # If frame ended on a bit whose second half merged with TP_IDL, append one final half-bit.
+        if has_tail_idle and len(seq) % 2 == 1:
+            seq.append(1 - seq[-1])
+        nbits = len(seq) // 2
+        if nbits < 30:
+            continue
+        bits = [1 if seq[2 * m + 1] == one_end else 0 for m in range(nbits)]
+
+        # Search for >= 16 alternating 1,0 bits ending with 1,1 (SFD).
+        for idx in range(16, min(nbits - 1, 90)):
+            if bits[idx] == 1 and bits[idx - 1] == 1:
+                alt = 0
+                k = idx - 1
+                while k >= 1 and bits[k - 1] == (1 - bits[k]):
+                    alt += 1
+                    k -= 1
+                if alt >= 16:
+                    body_bits = bits[idx + 1 :]
+                    # Complete frame check with CRC-32.
+                    if has_tail_idle and len(body_bits) >= 64 * 8 and len(body_bits) % 8 == 0:
+                        body = _bits_to_bytes_lsb(body_bits)
+                        if zlib.crc32(body[:-4]).to_bytes(4, "little") == body[-4:]:
+                            return "crc", polarity, nbits
+                    # Even without CRC (frame cut off), SFD confirms polarity.
+                    return "sfd", polarity, nbits
+    return None
+
+
+def _cluster_two(vals):
+    """Splits a 1D list into two clusters via iterative 2-means. Returns (c_lo, c_hi, lo_vals, hi_vals)."""
+    lo, hi = min(vals), max(vals)
+    c0 = lo + 0.25 * (hi - lo)
+    c1 = lo + 0.75 * (hi - lo)
+    for _ in range(8):
+        g0 = [v for v in vals if abs(v - c0) <= abs(v - c1)]
+        g1 = [v for v in vals if abs(v - c0) > abs(v - c1)]
+        if not g0 or not g1:
+            return c0, c1, g0, g1
+        c0 = sum(g0) / len(g0)
+        c1 = sum(g1) / len(g1)
+    if c0 > c1:
+        c0, c1, g0, g1 = c1, c0, g1, g0
+    return c0, c1, g0, g1
 
 
 class Ear:
@@ -304,11 +541,16 @@ class Ear:
         self._next_clocks = 2
         self._done = False
         self._drawing = None
+        self._named = None
         self.why = "no recordings yet"
         self._silent_probes = [16, 128, 1024, 8192]
         self._cell_hint = None
         self._no_rest_recs = 0
         self._failed_frame_recs = 0
+        self._drawn_alive = True
+        self._drawn_why = "the wire does not fit any protocol in the family"
+        self._real_recs = 0
+        self._real_partial = None
 
     def wants(self):
         """Clocks between two samples for the next recording, or None when finished."""
@@ -324,8 +566,20 @@ class Ear:
         self._analyse()
 
     def answer(self):
-        """The learned drawing dict, or None when the ear is not sure."""
+        """The learned drawn-family dict, or None when the ear is not sure."""
         return dict(self._drawing) if self._drawing is not None else None
+
+    def name(self):
+        """For real one-wire signals: dict with name, measured numbers and unknown list, or None."""
+        if self._named is None:
+            return None
+        return {
+            "name": self._named["name"],
+            "measured": dict(self._named["measured"]),
+            "unknown": list(self._named["unknown"]),
+        }
+
+    # ---- Main analysis dispatcher ---------------------------------------------------------------
 
     def _analyse(self):
         total_edges = sum(max(0, len(runs) - 1) for _, _, runs in self._recs)
@@ -343,39 +597,60 @@ class Ear:
         for clocks, _, runs in self._recs:
             for lvl, _, length in runs[1:-1]:
                 interior.append((lvl, length * clocks, clocks))
+
         if len(interior) < 4:
-            if len(self._recs) >= 6:
+            if len(self._recs) >= 8:
                 self._done = True
                 self.why = "too few edges on the wire"
             else:
-                self._next_clocks = min(self._next_clocks * 2, 1024)
+                # Step up quickly so slow real signals (9600 UART, NEC IR) come into view.
+                self._next_clocks = min(max(self._next_clocks * 8, 16), 2048)
                 self.why = "waiting for more edges"
             return
 
+        # If edges were first seen only at very coarse clocks (after a silent pause), zoom in once.
+        finest_with_edges = min(c for c, _, r in self._recs if len(r) > 2)
+        min_raw_len = min(length for c, _, r in self._recs if c == finest_with_edges for _, _, length in r[1:-1])
+        if finest_with_edges > 2 and min_raw_len <= 4 and len(self._recs) < 10:
+            self._next_clocks = max(2, finest_with_edges // 8)
+            self.why = "zooming in on the pulses"
+            return
+
+        if self._drawn_alive:
+            handled = self._analyse_drawn(interior)
+            if handled:
+                return
+
+        # Drawn family ruled out; try real one-wire signals.
+        self._analyse_real(interior)
+
+    # ---- Part 1: drawn.py family ----------------------------------------------------------------
+
+    def _analyse_drawn(self, interior):
+        """Runs the drawn-family learner. Returns True if done or still working on drawn family."""
         durs = sorted(dur for _, dur, _ in interior)
-        # Reject high-rate noise or signals much faster than the family (min cell 10 clocks).
         fine_durs = sorted(dur for _, dur, c in interior if c == 2)
         if fine_durs and len(fine_durs) >= 30:
             p5 = fine_durs[max(0, len(fine_durs) // 20)]
             if p5 < 6.0:
-                self._done = True
-                self.why = "transitions are faster than any protocol in the family"
-                return
+                self._drawn_alive = False
+                self._drawn_why = "transitions are faster than any protocol in the family"
+                return False
 
         cands = self._candidate_cells(durs)
         if not cands:
-            if len(self._recs) >= 4:
-                self._done = True
-                self.why = "run lengths are outside the family rate range"
-            else:
-                self._next_clocks = 2
-                self.why = "measuring run lengths"
-            return
+            # If durations are already well above drawn's max cell (205 clocks), move to real signals.
+            if durs[0] > 260.0 or len(self._recs) >= 4:
+                self._drawn_alive = False
+                self._drawn_why = "run lengths are outside the family rate range"
+                return False
+            self._next_clocks = 2
+            self.why = "measuring run lengths"
+            return True
 
         if self._cell_hint is None:
             self._cell_hint = cands[0]
 
-        # Try solving with each candidate cell duration.
         need_more = False
         need_rests = True
         viable_frames = -1
@@ -389,7 +664,7 @@ class Ear:
             if status == "found":
                 self._drawing, self.why = payload
                 self._done = True
-                return
+                return True
             if status == "ambiguous":
                 saw_ambiguous = payload
             elif status == "more":
@@ -414,7 +689,7 @@ class Ear:
             self._done = True
             self._drawing = None
             self.why = saw_ambiguous
-            return
+            return True
 
         if len(self._recs) >= MAX_RECORDINGS:
             self._done = True
@@ -425,44 +700,46 @@ class Ear:
                 self.why = "too few complete frames to be sure"
             else:
                 self.why = "the wire does not fit any protocol in the family"
-            return
+            return True
 
-        # Decide next sample spacing or stop early on clear non-family wires.
         if need_rests:
             self._no_rest_recs += 1
-            # A drawn.py frame is at most 32,800 clocks; a 16-clock recording covers 225,280 clocks.
             longest_win = max(ns * c for c, ns, _ in self._recs)
             max_possible_frame = min(36_000.0, 360.0 * self._cell_hint)
             if longest_win >= 2.5 * max_possible_frame and self._no_rest_recs >= 2:
-                self._done = True
-                self.why = "no inter-frame rests found (looks like a steady wave or unframed signal)"
-                return
-            # Step up clocks so a recording easily spans multiple full frames while keeping >= 7 samples/cell.
+                self._drawn_alive = False
+                self._drawn_why = "no inter-frame rests found (looks like a steady wave or unframed signal)"
+                return False
             target = _power_of_two_clocks(self._cell_hint, min_samples=7.0, max_clocks=32)
             if target <= self._next_clocks and self._cell_hint / (self._next_clocks * 2) >= 4.0:
                 target = min(self._next_clocks * 2, 32)
             self._next_clocks = max(2, target)
             self.why = "looking for inter-frame rests"
-            return
+            return True
 
         if need_more or viable_frames >= 0:
+            longest_win = max(ns * c for c, ns, _ in self._recs)
+            max_possible_frame = min(36_000.0, 360.0 * self._cell_hint)
+            if viable_frames == 0 and longest_win >= 2.5 * max_possible_frame and len(self._recs) >= 4:
+                self._drawn_alive = False
+                self._drawn_why = "no complete frames fit the family"
+                return False
             target = _power_of_two_clocks(self._cell_hint, min_samples=7.0, max_clocks=32)
-            # If no complete frames fit in the last window, step up clocks while keeping >= 5 samples/cell.
             last_c, _, _ = self._recs[-1]
             if viable_frames == 0 and self._cell_hint / (last_c * 2) >= 5.0:
                 target = max(target, min(last_c * 2, 32))
             self._next_clocks = target
             self.why = "collecting more frames to confirm the check sum"
-            return
+            return True
 
-        # We have complete frames, and every candidate failed to fit the family.
         self._failed_frame_recs += 1
         if failed_frames >= 24 or (failed_frames >= 12 and self._failed_frame_recs >= 3) or self._failed_frame_recs >= 6:
-            self._done = True
-            self.why = "the wire does not fit any protocol in the family"
-            return
+            self._drawn_alive = False
+            self._drawn_why = "the wire does not fit any protocol in the family"
+            return False
         self._next_clocks = _power_of_two_clocks(self._cell_hint, min_samples=7.0, max_clocks=32)
         self.why = "checking more frames"
+        return True
 
     def _candidate_cells(self, durs):
         """Estimates candidate cell durations in clocks from sorted interior run durations."""
@@ -475,10 +752,8 @@ class Ear:
         out = []
         if 9.0 <= u <= 205.0:
             out.append(u)
-        # Handle cells=4 with zero="0011", one="1100" where the shortest run may be 2 cells.
         if 9.0 <= u / 2.0 <= 105.0:
             out.append(u / 2.0)
-        # Also check a secondary cluster near the 5th percentile in case of a rare short pulse.
         if len(durs) >= 20:
             d_p5 = durs[len(durs) // 20]
             if d_p5 > 1.55 * d_min:
@@ -527,7 +802,6 @@ class Ear:
                 return "bad_grid", rejected_span, 0.0, []
             return None
 
-        # Pass 1: individual frame fits to find a clean global cell duration.
         fits = []
         for clocks, edges in raw_frames:
             fit = _fit_frame(edges, c_est)
@@ -539,12 +813,10 @@ class Ear:
         c_vals = sorted(f[2][1] for f in fits)
         c_med = c_vals[len(c_vals) // 2]
 
-        # Pass 2: pooled OLS for c_global across clean frames, weighted by sampling precision.
         c_global = self._pooled_cell_clocks(fits, c_med)
         if c_global is None:
             return "bad_grid", len(raw_frames), 0.0, []
 
-        # Pass 3: snap every frame onto c_global and decode its cell string.
         snapped = []
         for clocks, edges in raw_frames:
             snap = _snap_frame(edges, c_global)
@@ -555,7 +827,6 @@ class Ear:
         if len(snapped) < 0.9 * len(raw_frames):
             return "bad_grid", len(raw_frames), c_global, []
 
-        # Final pooled OLS on snapped frames for maximum rate accuracy.
         num = 0.0
         den = 0.0
         for clocks, edges, _, ks, _ in snapped:
@@ -569,7 +840,6 @@ class Ear:
         if den > 0.0:
             c_global = num / den
 
-        # Build cell strings starting from cell 0 (first non-idle cell of start).
         decoded = []
         for _, _, _, ks, max_err in snapped:
             parts = []
@@ -639,7 +909,6 @@ class Ear:
             letters = [padded[i : i + cells] for i in range(0, pad_len, cells)]
             frames.append((letters, err))
 
-        # Check start letter (position 0): must be consistent across frames.
         start_counts = {}
         for letters, _ in frames:
             st = letters[0]
@@ -648,7 +917,6 @@ class Ear:
         if st_cnt < 0.95 * len(frames) or not _start_ok(start, quiet):
             return ("none",)
 
-        # Identify the two data letters from positions 1..23 (always inside data+CRC).
         data_counts = {}
         for letters, _ in frames:
             if letters[0] != start or len(letters) < 25:
@@ -676,7 +944,6 @@ class Ear:
             if wc is None:
                 continue
             words, crc_bits = wc
-            # Check that matching frames have start, length letters in {A, B}, constant end, then idle.
             good_frames = []
             for letters, err in frames:
                 if letters[0] != start or len(letters) < length + 2:
@@ -689,7 +956,6 @@ class Ear:
             if len(good_frames) < max(min_distinct, int(0.95 * len(frames))):
                 continue
 
-            # End letter at position length + 1 must be constant and distinct from start, A, B.
             end_counts = {}
             for letters, _ in good_frames:
                 e = letters[length + 1]
@@ -705,7 +971,6 @@ class Ear:
                 need_more = True
                 continue
 
-            # Verify positions 1..length-1 vary (not a constant pattern).
             varying = 0
             for p in range(1, length):
                 seen_p = {letters[p] for letters, _ in matched}
@@ -714,11 +979,9 @@ class Ear:
             if varying < length // 2:
                 continue
 
-            # Convert each frame to binary symbols (0 for pat_a, 1 for pat_b).
             syms = [[0 if letters[p] == pat_a else 1 for p in range(1, length + 1)] for letters, _ in matched]
             errs = [err for _, err in matched]
 
-            # Test all 4 (code, zero, one) interpretations.
             interps = (
                 ("plain", pat_a, pat_b, [self._bits_to_int(s) for s in syms]),
                 ("plain", pat_b, pat_a, [self._bits_to_int([1 - x for x in s]) for s in syms]),
@@ -735,7 +998,6 @@ class Ear:
                 elif st == "more":
                     pending += 1
 
-            # Check algebraic ambiguity for plain mode: G(x) divides (x^L - 1)/(x - 1).
             for code, zero, one, poly, _, _ in exact:
                 if code == "plain":
                     g_full = (1 << crc_bits) | poly
@@ -755,13 +1017,11 @@ class Ear:
 
             if len(exact) == 1:
                 code, zero, one, poly, vals, cnt = exact[0]
-                # Reject degenerate repeating streams with very low linear rank.
                 if _gf2_rank(vals) < min(len(set(vals)), 8):
                     continue
 
                 out_cells, out_ticks, out_c = cells, ticks, c_global
                 out_z, out_o, out_s, out_e = zero, one, start, end
-                # Reduce doubled cells=4 drawings to equivalent cells=2 drawings.
                 if out_cells == 4 and all(p[0] == p[1] and p[2] == p[3] for p in (out_z, out_o, out_s, out_e)):
                     t2 = _choose_ticks(2, out_c * 2.0)
                     if t2 is not None:
@@ -799,6 +1059,729 @@ class Ear:
         if need_more:
             return ("more",)
         return ("none",)
+
+    # ---- Part 2: real one-wire signals (10BASE-T, WS2812, NEC, UART) ----------------------------
+
+    def _analyse_real(self, interior):
+        """Identifies real one-wire signals once the drawn family has been ruled out."""
+        self._real_recs += 1
+        final_pass = len(self._recs) >= MAX_RECORDINGS or self._real_recs >= 10
+
+        wants = []
+        partial = None
+        for checker in (self._try_ethernet, self._try_ws2812, self._try_nec, self._try_uart):
+            res = checker(interior, final_pass)
+            if res[0] == "found":
+                self._named, self.why = res[1], res[2]
+                self._done = True
+                return
+            if res[0] == "partial":
+                if partial is None:
+                    partial = (res[1], res[2])
+                if res[3] is not None:
+                    wants.append((res[3], res[2]))
+            elif res[0] == "want":
+                wants.append((res[1], res[2]))
+
+        if not final_pass and wants and len(self._recs) < MAX_RECORDINGS:
+            if partial is not None:
+                self._real_partial = partial
+            self._next_clocks, self.why = wants[0]
+            return
+
+        if partial is not None:
+            self._named, self.why = partial
+            self._done = True
+            return
+        if self._real_partial is not None:
+            self._named, self.why = self._real_partial
+            self._done = True
+            return
+
+        self._done = True
+        self._named = None
+        self.why = self._drawn_why
+
+    def _try_ethernet(self, interior, final_pass):
+        """Recognizes 10BASE-T Manchester (10 Mb/s, IEEE 802.3)."""
+        fine_recs = [(c, ns, r) for c, ns, r in self._recs if c == 2 and len(r) > 30]
+        if not fine_recs:
+            return ("none",)
+
+        ths = []
+        total_bits = 0
+        crc_frames = 0
+        polarities = set()
+        good_bursts = 0
+        bad_bursts = 0
+
+        for clocks, _, runs in fine_recs:
+            # Split into active bursts separated by steady runs >= 12 clocks (>= 6 samples).
+            idle_idx = [i for i, (_, _, length) in enumerate(runs) if length * clocks >= 12]
+            bounds = [-1] + idle_idx + [len(runs)]
+            for a, b in zip(bounds, bounds[1:]):
+                s_i = a + 1
+                e_i = b - 1
+                # Skip leading/trailing runs that are cut by recording edges (start at s_i+1 if s_i==0).
+                if s_i == 0:
+                    s_i = 1
+                if e_i >= len(runs) - 1:
+                    e_i = len(runs) - 2
+                if e_i - s_i < 29:
+                    continue
+                dec = _decode_manchester_burst(runs, clocks, s_i, e_i)
+                if dec is None:
+                    bad_bursts += 1
+                    continue
+                good_bursts += 1
+                th, halves, bit_phase, _ = dec
+                ths.append(th)
+                total_bits += (len(halves) - bit_phase) // 2
+                has_tail_idle = b < len(runs)
+                chk = _check_ethernet_frame(halves, bit_phase, has_tail_idle)
+                if chk is not None:
+                    kind, pol, _ = chk
+                    polarities.add(pol)
+                    if kind == "crc":
+                        crc_frames += 1
+
+        if good_bursts == 0 or bad_bursts > good_bursts:
+            return ("none",)
+
+        half_clk = _median(ths)
+        bit_rate = CLOCK_HZ / (2.0 * half_clk)
+        half_ns = half_clk * CLOCK_NS
+        pol = next(iter(polarities)) if len(polarities) == 1 else None
+        unknown = []
+        if crc_frames > 0:
+            unknown.append("differential voltage and link integrity pulses (not seen on a 1-bit wire)")
+            info = {
+                "name": "10BASE-T",
+                "measured": {
+                    "bit_rate": round(bit_rate, 1),
+                    "half_bit_ns": round(half_ns, 2),
+                    "frames": crc_frames,
+                    "crc_verified": True,
+                    "polarity": pol,
+                    "bits_seen": total_bits,
+                },
+                "unknown": unknown,
+            }
+            why = (
+                f"10BASE-T Manchester at {bit_rate / 1e6:.3f} Mb/s ({half_ns:.1f} ns half-bit), "
+                f"preamble, SFD and CRC-32 verified across {crc_frames} frame(s)"
+            )
+            return ("found", info, why)
+
+        if pol is None:
+            unknown.append("bit polarity (rising edge could be 0 or 1 without preamble or CRC-32)")
+        unknown.append("frame boundaries and CRC-32 (no complete frame fit inside one recording)")
+        info = {
+            "name": "10BASE-T",
+            "measured": {
+                "bit_rate": round(bit_rate, 1),
+                "half_bit_ns": round(half_ns, 2),
+                "frames": 0,
+                "crc_verified": False,
+                "polarity": pol,
+                "bits_seen": total_bits,
+            },
+            "unknown": unknown,
+        }
+        why = f"10BASE-T Manchester at {bit_rate / 1e6:.3f} Mb/s ({total_bits} bits, no complete frame seen)"
+        # Try up to 4 fine recordings to catch a full frame with preamble and CRC-32.
+        if len(fine_recs) < 4 and not final_pass:
+            return ("partial", info, why, 2)
+        if total_bits >= 200:
+            return ("found", info, why)
+        return ("none",)
+
+    def _try_ws2812(self, interior, final_pass):
+        """Recognizes WS2812 800 kb/s single-wire LED strip signalling."""
+        usable = [(c, ns, r) for c, ns, r in self._recs if c <= 8 and len(r) > 8]
+        if not usable:
+            return ("none",)
+
+        highs = []
+        periods = []
+        pairs = []       # (high_clk, low_clk) for non-reset bits
+        resets = []
+        frame_bits = []
+        bad_long_high = 0
+        bad_mid_low = 0
+
+        for clocks, _, runs in usable:
+            # Examine interior runs (1 .. len-2). Also track boundary low runs >= 2700 clocks as resets.
+            reset_positions = []
+            for i, (lvl, _, length) in enumerate(runs):
+                dur = length * clocks
+                if lvl == 0 and dur >= 2700.0:
+                    reset_positions.append(i)
+                    if 0 < i < len(runs) - 1:
+                        resets.append(dur)
+            for i in range(1, len(runs) - 1):
+                lvl, _, length = runs[i]
+                dur = length * clocks
+                if lvl == 1:
+                    if dur > 68.0 or dur < 10.0:
+                        bad_long_high += 1
+                    else:
+                        highs.append(dur)
+                        if i + 1 < len(runs) - 1:
+                            low_dur = runs[i + 1][2] * clocks
+                            if low_dur >= 2700.0:
+                                pass
+                            elif low_dur > 110.0:
+                                bad_mid_low += 1
+                            else:
+                                periods.append(dur + low_dur)
+                                pairs.append((dur, low_dur))
+            # Complete frames between two reset pauses.
+            for a, b in zip(reset_positions, reset_positions[1:]):
+                n_high = sum(1 for k in range(a + 1, b) if runs[k][0] == 1)
+                if n_high >= 24:
+                    frame_bits.append(n_high)
+
+        if len(periods) < 20 or bad_long_high > 0 or bad_mid_low > 0:
+            return ("none",)
+
+        t_bit = _median(periods)
+        if not (58.0 <= t_bit <= 92.0):
+            return ("none",)
+        if sum(abs(p - t_bit) <= 0.22 * t_bit for p in periods) < 0.98 * len(periods):
+            return ("none",)
+
+        c0, c1, g0, g1 = _cluster_two(highs)
+        has_both = len(g0) >= 3 and len(g1) >= 3 and (c1 - c0) >= 0.22 * t_bit
+        if has_both:
+            if not (0.18 * t_bit <= c0 <= 0.44 * t_bit and 0.54 * t_bit <= c1 <= 0.82 * t_bit):
+                return ("none",)
+            tight = sum(min(abs(h - c0), abs(h - c1)) <= 0.16 * t_bit for h in highs)
+            if tight < 0.98 * len(highs):
+                return ("none",)
+            # Verify low times complement high times (constant period, not pulse-distance).
+            low0 = [lo for hi, lo in pairs if abs(hi - c0) <= abs(hi - c1)]
+            low1 = [lo for hi, lo in pairs if abs(hi - c1) < abs(hi - c0)]
+            if not low0 or not low1:
+                return ("none",)
+            t0l = sum(low0) / len(low0)
+            t1l = sum(low1) / len(low1)
+            if t0l <= t1l + 0.15 * t_bit:
+                return ("none",)
+            t0h, t1h = c0, c1
+        else:
+            # Uniform bits (e.g. all-black or all-white) only accepted with clear reset pauses and 24-bit frames.
+            if not (resets and frame_bits and all(nb % 24 == 0 for nb in frame_bits)):
+                return ("none",)
+            mean_h = sum(highs) / len(highs)
+            if 0.18 * t_bit <= mean_h <= 0.44 * t_bit:
+                t0h, t0l, t1h, t1l = mean_h, t_bit - mean_h, None, None
+            elif 0.54 * t_bit <= mean_h <= 0.82 * t_bit:
+                t0h, t0l, t1h, t1l = None, None, mean_h, t_bit - mean_h
+            else:
+                return ("none",)
+
+        # Refine bit period across contiguous pulse trains by OLS on rising edges.
+        num = 0.0
+        den = 0.0
+        for clocks, _, runs in usable:
+            rises = []
+            for i in range(1, len(runs) - 1):
+                lvl, start, length = runs[i]
+                if lvl == 1:
+                    t_r = (start - 0.5) * clocks
+                    if rises and (t_r - rises[-1]) > 1.5 * t_bit:
+                        if len(rises) >= 10:
+                            n = len(rises)
+                            mk = (n - 1) / 2.0
+                            mt = sum(rises) / n
+                            for k, t in enumerate(rises):
+                                dk = k - mk
+                                num += dk * (t - mt)
+                                den += dk * dk
+                        rises = [t_r]
+                    else:
+                        rises.append(t_r)
+            if len(rises) >= 10:
+                n = len(rises)
+                mk = (n - 1) / 2.0
+                mt = sum(rises) / n
+                for k, t in enumerate(rises):
+                    dk = k - mk
+                    num += dk * (t - mt)
+                    den += dk * dk
+        if den > 0.0:
+            t_bit = num / den
+
+        bit_rate = CLOCK_HZ / t_bit
+        bit_ns = t_bit * CLOCK_NS
+        bits_per_frame = frame_bits[0] if (frame_bits and len(set(frame_bits)) == 1) else None
+        leds = bits_per_frame // 24 if (bits_per_frame is not None and bits_per_frame % 24 == 0) else None
+        reset_us = round(min(resets) * CLOCK_NS / 1e3, 1) if resets else None
+
+        unknown = [
+            "colour channel order (GRB, RGB, or RGBW cannot be told from the wire)",
+            "no check sum (bit meaning assumes standard short high = 0, long high = 1)",
+        ]
+        if bits_per_frame is None:
+            unknown.append("strip length (no complete frame between two reset pauses fit in one recording)")
+        info = {
+            "name": "WS2812",
+            "measured": {
+                "bit_rate": round(bit_rate, 1),
+                "bit_ns": round(bit_ns, 1),
+                "t0h_ns": round(t0h * CLOCK_NS, 1) if t0h is not None else None,
+                "t0l_ns": round(t0l * CLOCK_NS, 1) if t0l is not None else None,
+                "t1h_ns": round(t1h * CLOCK_NS, 1) if t1h is not None else None,
+                "t1l_ns": round(t1l * CLOCK_NS, 1) if t1l is not None else None,
+                "reset_us": reset_us,
+                "bits_per_frame": bits_per_frame,
+                "leds": leds,
+            },
+            "unknown": unknown,
+        }
+        if leds is not None:
+            why = (
+                f"WS2812 LED strip at {bit_rate / 1e3:.0f} kb/s "
+                f"(T0H {info['measured']['t0h_ns']} ns, T1H {info['measured']['t1h_ns']} ns), {leds} LEDs per frame"
+            )
+            return ("found", info, why)
+
+        why = (
+            f"WS2812 LED strip at {bit_rate / 1e3:.0f} kb/s "
+            f"(T0H {info['measured']['t0h_ns']} ns, T1H {info['measured']['t1h_ns']} ns)"
+        )
+        # Try wider recordings (clocks=4 and 8, up to 1.88 ms) to catch a full frame + reset pause.
+        have_clocks = {c for c, _, _ in usable}
+        if not final_pass and 8 not in have_clocks:
+            nxt = 8 if 4 in have_clocks else 4
+            return ("partial", info, why, nxt)
+        return ("found", info, why)
+
+    def _try_nec(self, interior, final_pass):
+        """Recognizes NEC infrared after the demodulator (9 ms leader, 4.5 ms space, 32 bits)."""
+        # Check if runs are in the NEC timescale (~562.5 us mark or ~9 ms leader).
+        durs = [dur for _, dur, _ in interior]
+        nec_marks = [d for d in durs if 22_000.0 <= d <= 48_000.0]
+        nec_leads = [d for d in durs if 420_000.0 <= d <= 660_000.0]
+        if not nec_marks and not nec_leads:
+            return ("none",)
+
+        # Need a recording long enough to hold a full 67.5 ms NEC frame (>= 100 ms = 6,000,000 clocks).
+        wide_recs = [(c, ns, r) for c, ns, r in self._recs if ns * c >= 5_500_000 and c <= 2048]
+        if not wide_recs:
+            if final_pass:
+                return ("none",)
+            return ("want", 1024, "capturing a full NEC infrared frame")
+
+        for mark_lvl in (0, 1):
+            space_lvl = 1 - mark_lvl
+            frames = []
+            repeats = 0
+            lead_marks = []
+            lead_spaces = []
+            unit_marks = []
+            zero_spaces = []
+            one_spaces = []
+
+            for clocks, _, runs in wide_recs:
+                n = len(runs)
+                i = 1
+                while i < n - 1:
+                    lvl, _, length = runs[i]
+                    dur = length * clocks
+                    # Leader mark: ~9.0 ms (420,000 .. 660,000 clocks).
+                    if lvl == mark_lvl and 420_000.0 <= dur <= 660_000.0 and i + 2 < n:
+                        sp_lvl, _, sp_len = runs[i + 1]
+                        sp_dur = sp_len * clocks
+                        # Repeat code: ~2.25 ms space + 1 short mark + long idle.
+                        if sp_lvl == space_lvl and 100_000.0 <= sp_dur <= 175_000.0:
+                            m_lvl, _, m_len = runs[i + 2]
+                            m_dur = m_len * clocks
+                            if m_lvl == mark_lvl and 22_000.0 <= m_dur <= 48_000.0:
+                                if i + 3 >= n or runs[i + 3][2] * clocks >= 300_000.0:
+                                    repeats += 1
+                                    i += 3
+                                    continue
+                        # Data frame: ~4.5 ms space + 32 (mark, space) + stop mark.
+                        if sp_lvl == space_lvl and 210_000.0 <= sp_dur <= 330_000.0 and i + 66 < n:
+                            m_durs = [runs[i + 2 + 2 * k][2] * clocks for k in range(33)]
+                            s_durs = [runs[i + 3 + 2 * k][2] * clocks for k in range(32)]
+                            t_u = _median(m_durs)
+                            if 22_000.0 <= t_u <= 48_000.0 and all(abs(m - t_u) <= 0.25 * t_u for m in m_durs):
+                                bits = []
+                                ok = True
+                                z_sp = []
+                                o_sp = []
+                                for s in s_durs:
+                                    if 0.65 * t_u <= s <= 1.45 * t_u:
+                                        bits.append(0)
+                                        z_sp.append(s)
+                                    elif 2.2 * t_u <= s <= 3.8 * t_u:
+                                        bits.append(1)
+                                        o_sp.append(s)
+                                    else:
+                                        ok = False
+                                        break
+                                # After the 33rd mark, expect idle >= 5 ms (or end of recording).
+                                after_ok = (i + 67 >= n) or (runs[i + 67][2] * clocks >= 300_000.0)
+                                if ok and after_ok:
+                                    b = _bits_to_bytes_lsb(bits)
+                                    frames.append(b)
+                                    lead_marks.append(dur)
+                                    lead_spaces.append(sp_dur)
+                                    unit_marks.extend(m_durs)
+                                    zero_spaces.extend(z_sp)
+                                    one_spaces.extend(o_sp)
+                                    i += 67
+                                    continue
+                    i += 1
+
+            if frames:
+                std_addr = all((b[0] ^ b[1]) == 0xFF for b in frames)
+                std_cmd = all((b[2] ^ b[3]) == 0xFF for b in frames)
+                unit_us = (sum(unit_marks) / len(unit_marks)) * CLOCK_NS / 1e3
+                lm_ms = (sum(lead_marks) / len(lead_marks)) * CLOCK_NS / 1e6
+                ls_ms = (sum(lead_spaces) / len(lead_spaces)) * CLOCK_NS / 1e6
+                zs_us = (sum(zero_spaces) / len(zero_spaces)) * CLOCK_NS / 1e3 if zero_spaces else unit_us
+                os_us = (sum(one_spaces) / len(one_spaces)) * CLOCK_NS / 1e3 if one_spaces else 3.0 * unit_us
+                pol = "active-low" if mark_lvl == 0 else "active-high"
+                extended = (not std_addr) and std_cmd
+                info = {
+                    "name": "NEC",
+                    "measured": {
+                        "unit_us": round(unit_us, 1),
+                        "leader_mark_ms": round(lm_ms, 2),
+                        "leader_space_ms": round(ls_ms, 2),
+                        "zero_space_us": round(zs_us, 1),
+                        "one_space_us": round(os_us, 1),
+                        "bits": 32,
+                        "polarity": pol,
+                        "extended": extended,
+                        "frames": len(frames),
+                        "repeats": repeats,
+                    },
+                    "unknown": [
+                        "carrier frequency and duty cycle (removed by the demodulator)",
+                        "bit order and zero/one mapping (byte complements hold under bit reversal and inversion)",
+                    ],
+                }
+                kind = "extended" if extended else ("standard" if std_addr and std_cmd else "32-bit")
+                why = (
+                    f"NEC infrared ({pol}, {kind}) at {unit_us:.0f} us unit "
+                    f"({lm_ms:.1f} ms leader, {ls_ms:.1f} ms space), {len(frames)} frame(s)"
+                )
+                if len(frames) >= 2 or final_pass or len(wide_recs) >= 3:
+                    return ("found", info, why)
+                return ("partial", info, why, 1024)
+
+        # If we saw a repeat code or leader marks without a full frame yet, widen to 480 ms (clocks=2048).
+        if not final_pass and not any(c == 2048 for c, _, _ in self._recs):
+            return ("want", 2048, "capturing a full NEC infrared frame")
+        return ("none",)
+
+    def _try_uart(self, interior, final_pass):
+        """Recognizes asynchronous UART and measures baud rate, parity and stop bits."""
+        zero_durs = sorted(dur for lvl, dur, _ in interior if lvl == 0)
+        one_durs = sorted(dur for lvl, dur, _ in interior if lvl == 1)
+        if not zero_durs or not one_durs:
+            return ("none",)
+
+        all_durs = sorted(zero_durs + one_durs)
+        d_min = all_durs[0]
+        if d_min < 14.0 or d_min > 65_000.0:
+            return ("none",)
+
+        # Use median of the shortest cluster to avoid bias from slightly wider runs.
+        c1 = [d for d in all_durs if d <= 1.45 * d_min]
+        u = _median(c1)
+        c1 = [d for d in all_durs if 0.72 * u <= d <= 1.32 * u]
+        if c1:
+            u = _median(c1)
+        if u < 16.0 or u > 60_000.0:
+            return ("none",)
+
+        opt_clocks = _power_of_two_clocks(u, min_samples=10.0, max_clocks=4096)
+        # If we have very few runs so far (e.g. slow baud at clocks=2), capture a wider window first.
+        if len(zero_durs) < 25 and not final_pass and not any(c == opt_clocks for c, _, _ in self._recs):
+            if max(zero_durs) <= 11.5 * u:
+                return ("want", opt_clocks, "capturing more UART characters")
+
+        # UART low runs cannot exceed 10 bits (start + 8 zero data + 1 zero parity).
+        if max(zero_durs) > 10.7 * u:
+            return ("none",)
+
+        # Refine T_bit using fine-resolution 0-runs (each is an exact integer multiple 1..10 of T_bit).
+        fine_z = [dur for lvl, dur, c in interior if lvl == 0 and (u / c) >= 6.0]
+        use_z = fine_z if len(fine_z) >= 12 else zero_durs
+        t_bit = u
+        for _ in range(2):
+            k_sum = 0
+            d_sum = 0.0
+            bad_z = 0
+            for d in use_z:
+                k = max(1, round(d / t_bit))
+                if k > 10 or abs(d / t_bit - k) > 0.30:
+                    bad_z += 1
+                else:
+                    k_sum += k
+                    d_sum += d
+            if bad_z > 0.05 * len(use_z) or k_sum == 0:
+                return ("none",)
+            t_bit = d_sum / k_sum
+
+        opt_clocks = _power_of_two_clocks(t_bit, min_samples=10.0, max_clocks=4096)
+        fine_recs = [
+            (c, ns, r)
+            for c, ns, r in self._recs
+            if (t_bit / c) >= 6.0 and (ns * c) >= 60.0 * t_bit and len(r) >= 20
+        ]
+        good_recs = fine_recs or [
+            (c, ns, r)
+            for c, ns, r in self._recs
+            if (t_bit / c) >= 4.0 and (ns * c) >= 35.0 * t_bit and len(r) >= 14
+        ]
+        if not good_recs:
+            if final_pass:
+                return ("none",)
+            return ("want", opt_clocks, "capturing more UART characters")
+
+        # Try all 5 standard (data_bits, parity) formats.
+        formats = (
+            (8, "even"),
+            (8, "odd"),
+            (8, "none"),
+            (7, "even"),
+            (7, "odd"),
+        )
+        results = {}
+        for data_bits, parity in formats:
+            parsed = self._parse_uart_format(good_recs, t_bit, data_bits, parity)
+            if parsed is not None:
+                results[(data_bits, parity)] = parsed
+
+        if not results:
+            # If we haven't sampled at opt_clocks yet (e.g. window was too short for sync), try once.
+            if not final_pass and not any(c == opt_clocks for c, _, _ in self._recs) and len(self._recs) < 12:
+                return ("want", opt_clocks, "measuring UART framing")
+            return ("none",)
+
+        # Check if we need more bytes to reliably distinguish parity and stop bits.
+        best_count = max(v["count"] for v in results.values())
+        if best_count < 16 and not final_pass:
+            return ("want", opt_clocks, "collecting more UART bytes to confirm parity and stop bits")
+
+        # Select winning (data_bits, parity).
+        winner = None
+        for fmt in ((8, "even"), (8, "odd")):
+            if fmt in results and results[fmt]["count"] >= 12 and results[fmt]["parity_varies"]:
+                winner = fmt
+                break
+        if winner is None:
+            for fmt in ((7, "even"), (7, "odd")):
+                if fmt in results and results[fmt]["count"] >= 20 and results[fmt]["parity_varies"]:
+                    winner = fmt
+                    break
+        if winner is None and (8, "none") in results and results[(8, "none")]["count"] >= 12:
+            winner = (8, "none")
+        if winner is None:
+            return ("none",)
+
+        res = results[winner]
+        data_bits, parity = winner
+        # Reject plain square waves / constant characters.
+        if res["distinct"] < 4:
+            return ("none",)
+
+        t_refined = res["t_bit"]
+        baud = CLOCK_HZ / t_refined
+        bit_ns = t_refined * CLOCK_NS
+
+        # Determine stop bits from measured high gaps after payload.
+        gaps = res["gaps"]
+        stop_bits = None
+        unknown = ["bit order (cannot be proved from data alone; standard UART is LSB first)"]
+        if gaps:
+            min_gap = min(gaps)
+            near_1 = sum(0.78 <= g <= 1.25 for g in gaps)
+            near_15 = sum(1.30 <= g <= 1.75 for g in gaps)
+            near_2 = sum(1.78 <= g <= 2.25 for g in gaps)
+            if near_1 >= 2 and min_gap >= 0.72:
+                stop_bits = 1
+            elif near_1 == 1 and near_2 == 0 and len(gaps) <= 6 and min_gap >= 0.72:
+                stop_bits = 1
+            elif near_15 >= 3 and min_gap >= 1.25:
+                stop_bits = 1.5
+            elif near_2 >= 3 and min_gap >= 1.72:
+                stop_bits = 2
+                unknown.append("2 stop bits back-to-back cannot be told from 1 stop bit with 1 idle bit")
+            else:
+                stop_bits = None
+                unknown.append("stop bits (all gaps were longer than 2 bits, so 1 and 2 stop bits look the same)")
+        else:
+            unknown.append("stop bits (too few consecutive bytes to measure inter-byte gap)")
+
+        if parity == "none":
+            unknown.append("framing beyond bytes (no parity or check sum on the wire)")
+
+        p_ch = {"none": "N", "even": "E", "odd": "O"}[parity]
+        s_str = "?" if stop_bits is None else str(stop_bits)
+        info = {
+            "name": "UART",
+            "measured": {
+                "baud": round(baud, 1),
+                "bit_ns": round(bit_ns, 1),
+                "data_bits": data_bits,
+                "parity": parity,
+                "stop_bits": stop_bits,
+                "bytes": res["count"],
+            },
+            "unknown": unknown,
+        }
+        why = f"UART at {baud:.0f} baud, {data_bits}{p_ch}{s_str} verified across {res['count']} bytes"
+        if stop_bits is None and res["count"] < 24 and not final_pass:
+            return ("partial", info, why, opt_clocks)
+        return ("found", info, why)
+
+    def _parse_uart_format(self, recs, t_bit, data_bits, parity):
+        """Parses UART bytes across recordings for one (data_bits, parity) format.
+
+        Returns dict with count, distinct, gaps, parity_varies, t_bit; or None if framing fails.
+        """
+        has_par = parity != "none"
+        payload = data_bits + (1 if has_par else 0)
+        want_par = 0 if parity == "even" else 1
+
+        all_bytes = []
+        all_gaps = []
+        par_bits = set()
+        ols_num = 0.0
+        ols_den = 0.0
+        total_rec_ok = 0
+
+        for clocks, nsamples, runs in recs:
+            win_end = nsamples * clocks
+            # Find candidate starting falling edges (either after a >= 10.5-bit idle, or first 14 falling edges).
+            idle_starts = []
+            for i in range(1, len(runs) - 1):
+                if runs[i][0] == 0 and runs[i - 1][0] == 1 and runs[i - 1][2] * clocks >= 10.5 * t_bit:
+                    idle_starts.append(i)
+                    break
+            idle_synced = bool(idle_starts)
+            if idle_synced:
+                cand_starts = idle_starts
+            else:
+                cand_starts = [i for i in range(1, min(len(runs) - 1, 30)) if runs[i][0] == 0][:14]
+
+            best_rec = None
+            for start_i in cand_starts:
+                parsed = self._walk_uart_rec(runs, clocks, win_end, start_i, t_bit, data_bits, payload, has_par, want_par)
+                if parsed is not None:
+                    if best_rec is None or parsed[0] > best_rec[0]:
+                        best_rec = parsed
+            if best_rec is None:
+                return None
+            cnt, bvals, gaps, pbits, num, den = best_rec
+            if cnt == 0:
+                continue
+            # When synced inside a continuous stream without an idle pause, drop the first 2 gaps
+            # in case the first candidate edge started mid-byte before re-syncing.
+            if not idle_synced and len(gaps) > 4:
+                gaps = gaps[2:]
+            total_rec_ok += 1
+            all_bytes.extend(bvals)
+            all_gaps.extend(gaps)
+            par_bits.update(pbits)
+            ols_num += num
+            ols_den += den
+
+        if total_rec_ok == 0 or len(all_bytes) < 6:
+            return None
+        t_ref = ols_num / ols_den if ols_den > 0.0 else t_bit
+        if abs(t_ref - t_bit) > 0.05 * t_bit:
+            t_ref = t_bit
+        return {
+            "count": len(all_bytes),
+            "distinct": len(set(all_bytes)),
+            "gaps": all_gaps,
+            "parity_varies": len(par_bits) == 2,
+            "t_bit": t_ref,
+        }
+
+    def _walk_uart_rec(self, runs, clocks, win_end, start_i, t_bit, data_bits, payload, has_par, want_par):
+        """Walks one recording from falling edge start_i. Returns (count, bytes, gaps, par_bits, num, den) or None."""
+        bvals = []
+        gaps = []
+        par_bits = set()
+        ols_num = 0.0
+        ols_den = 0.0
+        n_runs = len(runs)
+        idx = start_i
+        t_start = (runs[idx][1] - 0.5) * clocks
+        need_end = (1 + payload + 1) * t_bit
+
+        while t_start + need_end < win_end - clocks:
+            # Sample start bit, payload bits, and first stop bit.
+            if _level_at_runs(runs, clocks, t_start + 0.5 * t_bit) != 0:
+                return None
+            bits = []
+            for k in range(1, payload + 1):
+                bits.append(_level_at_runs(runs, clocks, t_start + (k + 0.5) * t_bit))
+            # Stop bit must stay high across its center.
+            stop_t0 = t_start + (1 + payload + 0.2) * t_bit
+            stop_t1 = t_start + (1 + payload + 0.8) * t_bit
+            if _level_at_runs(runs, clocks, stop_t0) != 1 or _level_at_runs(runs, clocks, stop_t1) != 1:
+                return None
+
+            if has_par:
+                if (sum(bits) & 1) != want_par:
+                    return None
+                par_bits.add(bits[-1])
+
+            # Verify every edge inside [t_start, t_start + (1 + payload) * t_bit] sits on the bit grid.
+            edge_tol = min(0.36, 0.25 + 0.6 * clocks / t_bit)
+            byte_end = t_start + (1 + payload + 0.35) * t_bit
+            edge_ks = [0]
+            edge_ts = [t_start]
+            j = idx + 1
+            while j < n_runs:
+                tj = (runs[j][1] - 0.5) * clocks
+                if tj > byte_end:
+                    break
+                kj = round((tj - t_start) / t_bit)
+                if kj < 1 or kj > 1 + payload or abs((tj - t_start) / t_bit - kj) > edge_tol:
+                    return None
+                edge_ks.append(kj)
+                edge_ts.append(tj)
+                j += 1
+            if len(edge_ks) >= 2:
+                mk = sum(edge_ks) / len(edge_ks)
+                mt = sum(edge_ts) / len(edge_ts)
+                for kj, tj in zip(edge_ks, edge_ts):
+                    dk = kj - mk
+                    ols_num += dk * (tj - mt)
+                    ols_den += dk * dk
+
+            val = 0
+            for k in range(data_bits):
+                if bits[k]:
+                    val |= 1 << k
+            bvals.append(val)
+
+            # Advance to next falling edge at or after t_start + (1 + payload + 0.7) * t_bit.
+            nxt = _next_falling_edge(runs, clocks, idx + 1, t_start + (1 + payload + 0.7) * t_bit)
+            if nxt is None:
+                break
+            idx, t_next = nxt
+            gap = (t_next - (t_start + (1 + payload) * t_bit)) / t_bit
+            if gap < 0.72:
+                return None
+            gaps.append(gap)
+            t_start = t_next
+
+        if not bvals:
+            return None
+        return len(bvals), bvals, gaps, par_bits, ols_num, ols_den
 
     @staticmethod
     def _bits_to_int(bits):
