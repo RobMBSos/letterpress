@@ -45,20 +45,20 @@ For the other 31 we see no limit of pins or speed. That is a guess from the manu
 
 ## The draw
 
-The seed is round **ROUND** of the drand beacon, the default chain of the League of Entropy. Its value comes out on **TIME**. Nobody can know it before, and anybody can read it after at `https://api.drand.sh/public/ROUND`.
+The seed is round **6774086** of the drand beacon, the default chain of the League of Entropy. Its value comes out on **2026-12-30 at 18:00:00 UTC**. Nobody can know it before, and anybody can read it after at `https://api.drand.sh/public/6774086`.
 
 This file and `test/pool.py` are pushed to GitHub before that moment. GitHub keeps the time of the push.
 
-The seed is the text `drand ROUND VALUE`, with one space between the three and the value as 64 small hexadecimal digits, as in the sealed round. For each name of the pool we take the SHA-256 of the seed, a new line and the name. The ten names with the smallest results are drawn, in that order.
+The seed is the text `drand 6774086 VALUE`, with one space between the three and the value as 64 small hexadecimal digits, as in the sealed round. For each name of the pool we take the SHA-256 of the seed, a new line and the name. The ten names with the smallest results are drawn, in that order.
 
 ```sh
-python3 test/pool.py "drand ROUND VALUE" 10
+python3 test/pool.py "drand 6774086 VALUE" 10
 ```
 
 Any other tool gives the same ten:
 
 ```sh
-seed="drand ROUND VALUE"
+seed="drand 6774086 VALUE"
 for name in $(python3 test/pool.py | awk '$1 == "pool" {print $3}'); do
   echo "$(printf '%s\n%s' "$seed" "$name" | shasum -a 256 | cut -c1-64) $name"
 done | sort | head -10
@@ -68,7 +68,7 @@ done | sort | head -10
 
 1. **One draw.** Ten protocols, no second draw, and none is exchanged for another.
 2. **All ten are published**, with their result, in the order of the draw.
-3. **The chip does not change.** The RTL is that of commit `9ddc23c`. `git diff 9ddc23c -- src` shows nothing. A protocol gets an alphabet, a program and data, and one chip with its four threads and 60 MHz.
+3. **The chip does not change.** The RTL is that of commit `9ddc23c`. `git diff 9ddc23c -- src` shows nothing. A protocol gets an alphabet, a program and data, and one chip with its four threads. Its clock is 60 MHz. Only if one message lasts longer than a tenth of a second, as one of `dcf77` does with its minute, may the clock be slower, because the simulator needs 9 to 26 hours for a minute at 60 MHz. The report says so then.
 4. **Work begins after the draw.** Until then nobody writes a program for a protocol of the pool.
 5. **The judges are not the authors.** The sigrok decoder reads the pins of the chip, as in judge 7 of [VERIFICATION.md](VERIFICATION.md). Where a device takes part, a model of it is written from its standard or data sheet by somebody who does not see the program. The author of the program does not see the code of the model.
 6. **The speed is one that the standard allows.** If the chip needs a slower one, the result is at best "works in part".
