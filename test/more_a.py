@@ -8,7 +8,8 @@
             yes in one program of each protocol, ears in the receivers of NEC, LIN, S/PDIF and CEC, and more for
             CEC, one for each check of its program. tools/more_a.sh compares the results with that list.
     SHORT   yes: as little content as covers each side with a good and a damaged message, for the gates. GATES
-            means SHORT too."""
+            means SHORT too.
+    TRACE   a file for a run of one test. It gets every settled state of all output pins, for more_a_compare.py."""
 
 import os
 import random
@@ -16,7 +17,7 @@ import sys
 from pathlib import Path
 
 import cocotb
-from cocotb.triggers import Event, First, Lock, Timer
+from cocotb.triggers import Event, First, Lock, ReadOnly, ReadWrite, Timer
 from cocotb.utils import get_sim_time
 
 for folder in ("tools/more", "test/more"):
@@ -79,22 +80,26 @@ def shaker(rng, most):
 
 
 class Edges:
-    """What one wire does, as [(ps, level), ...]. The first entry is its level now."""
+    """What one wire does, as [(ps, level), ...]. The first entry is its level now.
+    On the gates the outputs change one after the other at the same time. ReadOnly comes when all of them are done."""
 
     def __init__(self, signal, bit):
-        self.signal, self.bit = signal, bit
-        self.trace = [(ps(), int(signal.value) >> bit & 1)]
+        self.signals, self.bit = (signal,), bit
+        self.begin()
+
+    def begin(self):
+        self.trace = [(ps(), self.level())]
         self.task = cocotb.start_soon(self.record())
+
+    def level(self):
+        return int(self.signals[0].value) >> self.bit & 1
 
     async def record(self):
         while True:
-            await self.signal.value_change
-            now, level = ps(), int(self.signal.value) >> self.bit & 1
-            if level != self.trace[-1][1]:
-                if now == self.trace[-1][0] and len(self.trace) > 1:
-                    self.trace.pop()            # two steps of the simulator in one instant
-                else:
-                    self.trace.append((now, level))
+            await First(*(signal.value_change for signal in self.signals))
+            await ReadOnly()
+            if self.level() != self.trace[-1][1]:
+                self.trace.append((ps(), self.level()))
 
     def cut(self):
         """The edges so far. The next ones go into a new trace."""
@@ -106,18 +111,12 @@ class Pulls(Edges):
     """What the chip does to an open drain wire, P0 to P7: 0 while it pulls."""
 
     def __init__(self, dut, pin):
-        self.dut, self.pin = dut, pin
-        self.trace = [(ps(), self.level())]
-        self.task = cocotb.start_soon(self.record())
+        self.signals, self.pin = (dut.uio_oe, dut.uio_out), pin
+        self.begin()
 
     def level(self):
-        return 1 - (int(self.dut.uio_oe.value) >> self.pin & ~int(self.dut.uio_out.value) >> self.pin & 1)
-
-    async def record(self):
-        while True:
-            await First(self.dut.uio_oe.value_change, self.dut.uio_out.value_change)
-            if self.level() != self.trace[-1][1]:
-                self.trace.append((ps(), self.level()))
+        enable, out = (int(signal.value) >> self.pin & 1 for signal in self.signals)
+        return 1 - (enable & ~out & 1)
 
 
 def said(pin):
@@ -154,7 +153,8 @@ async def play(edges, drive):
 
 
 class FarEnd:
-    """Runs a device of a judge: step() at every change of its signals and when it is due."""
+    """Runs a device of a judge: step() at every change of its signals and when it is due. ReadWrite comes when
+    the outputs of the chip are done, and the device can still answer at the same time."""
 
     def __init__(self, device, signals, levels, drive):
         self.device, self.signals, self.levels, self.drive = device, signals, levels, drive
@@ -163,6 +163,7 @@ class FarEnd:
 
     async def run(self):
         while not self.over.is_set():
+            await ReadWrite()
             self.drive(self.device.step(ps(), self.levels()))
             waits = [self.over.wait(), *(signal.value_change for signal in self.signals)]
             if self.device.due is not None:
@@ -192,6 +193,7 @@ class Wire:
     async def follow(self):
         while True:
             await self.dut.uo_out.value_change
+            await ReadWrite()
             self.update()
 
     def update(self):
@@ -223,12 +225,29 @@ class Wire:
         return trace
 
 
+async def recorder(dut, path):
+    """Lines with the time in ps and uo_out, uio_out and uio_oe, once all changes of that time are done."""
+    signals = dut.uo_out, dut.uio_out, dut.uio_oe
+    start, last = ps(), None
+    with open(path, "w", buffering=1) as file:
+        while True:
+            await ReadOnly()
+            state = " ".join(str(signal.value) for signal in signals)
+            if state != last:
+                file.write(f"{ps() - start} {state}\n")
+            last = state
+            await First(*(signal.value_change for signal in signals))
+
+
 async def teach(dut, *lessons):
     """A chip with one program in every thread, given as (source, alphabet, names) or (source, alphabet)."""
     chip, _ = await power_up(dut)
     dut.peer_rst_n.value = 0
     dut.ext_oe.value = 0
     LEVELS[0] = dut.__getattr__("in").value = 0x1F
+    if os.environ.get("TRACE"):
+        await Timer(1, "ns")
+        cocotb.start_soon(recorder(dut, os.environ["TRACE"]))
     for thread, (source, alphabet, *names) in enumerate(lessons):
         await chip.write(DATA, 64 * thread, alphabet)
         size = await chip.load(thread, source, {"BASE": 64 * thread, **(names[0] if names else {})})
@@ -521,7 +540,7 @@ async def lin_commander(dut, host):
                 data = bytes(byte | 0x99 for byte in data)               # so that ones are pulled down for sure
             host.waiting[0] += [lin.order(identifier, size, send=True), *data]
             while wire.says():
-                await dut.uo_out.value_change                            # the break begins
+                await Timer(1, "us")                                     # the break begins
             if kind == "clash":
                 cocotb.start_soon(wire.fault(0, (37 + 10 * rng.uniform(0, size - 1)) * bit, 11 * bit))
             want = {"send": [1], "clash": [3]}[kind]
@@ -531,7 +550,7 @@ async def lin_commander(dut, host):
             host.waiting[0].append(lin.order(identifier, size))
             want = [1, *data] if kind == "answer" else [0] if kind in ("silence", "cut") else [2]
             while device.due is None:
-                await dut.uo_out.value_change
+                await Timer(1, "us")
             after, byte = device.due - ps(), 10 * bit / (1 + ppm / 1e6)
             if kind == "cut":
                 there = rng.randrange(1, size + 1)
@@ -831,7 +850,7 @@ class CecBus:
     async def falls(self, count):
         """Until the chip has pulled so many times since the last cut."""
         while sum(level == 0 for _, level in self.chip.trace[1:]) < count:
-            await First(self.dut.uio_oe.value_change, self.dut.uio_out.value_change)
+            await Timer(1, "us")
 
 
 CEC_MISTAKES = {                                # name in more_a_mistakes.py: what changes in the program
