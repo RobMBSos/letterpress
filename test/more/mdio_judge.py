@@ -49,7 +49,7 @@ def fields(bits):
 
 
 def value(bits):
-    return int("".join(map(str, bits)), 2)
+    return sum(bit << k for k, bit in enumerate(reversed(bits)))
 
 
 def read(mdc, mdio):
@@ -69,16 +69,18 @@ def read(mdc, mdio):
     need(times[0] <= rises[0], "missing initial MDIO level")
     # Sample immediately before the edge. A PHY with zero delay may
     # already be driving the next bit at that timestamp.
-    bits = [mdio[bisect_left(times, t, lo=1) - 1][1] for t in rises]
+    samples = [bisect_left(times, t, lo=1) for t in rises]
+    bits = [mdio[j - 1][1] for j in samples]
     op, phy, reg = fields(bits)
     need(bits[46:48] == [1, 0], "bad turnaround or absent PHY")
-    for k, t in enumerate(rises):
-        j = bisect_left(times, t, lo=1)
+    need(samples[0] == 1, "unexpected MDIO pulse before preamble")
+    for k, (t, j) in enumerate(zip(rises, samples)):
+        after = samples[k + 1] if k < 63 else len(times)
+        need(after - j <= 1, "extra MDIO pulse between samples")
         if j > 1:
             need(t - times[j - 1] >= SETUP, "short MDIO setup")
         if op == "read" and k >= 46:
-            changes = times[j:bisect_left(times, rises[k + 1])] if k < 63 else times[j:]
-            need(len(changes) <= 1 and all(x - t <= VALID for x in changes), "late or unstable PHY data")
+            need(after == j or times[j] - t <= VALID, "late PHY data")
         elif j < len(times):
             need(times[j] - t >= HOLD, "short MDIO hold")
     return op, phy, reg, value(bits[48:])
@@ -97,6 +99,8 @@ class Device:
         clock, sta = levels
         if self.due is not None and ps >= self.due:
             self.drive, self.due = self.next, None
+        if len(self.bits) >= 47 and self.op == "read":
+            need(sta is None, "controller drives during MDIO read")
         if clock and not self.clock:
             self.bits.append(1 if sta is None else sta)
             n = len(self.bits)

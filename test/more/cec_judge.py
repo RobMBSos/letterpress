@@ -24,7 +24,8 @@ def wave(message, ack=False, ppm=0, jitter=lambda: 0):
     edges = []
 
     def pulse(start, width):
-        edges.extend([(round(start * scale + jitter()), 0), (round((start + width) * scale + jitter()), 1)])
+        edges.append((round(start * scale + (jitter() if start else 0)), 0))
+        edges.append((round((start + width) * scale + jitter()), 1))
 
     pulse(0, 3700)
     at = 4500
@@ -98,6 +99,10 @@ class Device:
         if levels != self.last:
             self.last = levels
             if not levels:
+                if self.bits is not None:
+                    lo, hi = (4300, 4700) if self.header and not self.bits else (2050, 2750)
+                    if not lo * US <= ps - self.start <= hi * US:
+                        self.bits, self.selected = None, False
                 self.start = ps
                 if self.bits is not None and len(self.bits) == 9 and self.selected:
                     self.due = ps + 1500 * US

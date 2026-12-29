@@ -34,7 +34,7 @@ def wave(address=0, command=0, repeat=False, carrier=False, ppm=0, jitter=lambda
     edges = []
 
     def edge(t, level):
-        edges.append((round(t / (1 + ppm / 1e6) + jitter()), level))
+        edges.append((round(t / (1 + ppm / 1e6) + (jitter() if t else 0)), level))
 
     for start, width in marks:
         if carrier:

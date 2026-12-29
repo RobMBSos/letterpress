@@ -44,7 +44,7 @@ def serial(data, start, bit, jitter):
     for n, byte in enumerate(data):
         for j, b in enumerate([0] + bits_of([byte]) + [1]):
             if b != level:
-                edges.append((round(start + (10 * n + j) * bit + jitter()), b))
+                edges.append((round(start + (10 * n + j) * bit + (jitter() if edges else 0)), b))
                 level = b
     return edges
 
@@ -59,7 +59,7 @@ def wave(identifier, data=None, ppm=0, jitter=lambda: 0, spoil=False, reply_ppm=
     bit = BIT / (1 + ppm / 1e6)
     # One extra bit each for the break and delimiter so a fast commander
     # still meets both nominal minima. One bit of response space.
-    edges = [(round(jitter()), 0), (round(14 * bit + jitter()), 1)]
+    edges = [(0, 0), (round(14 * bit + jitter()), 1)]
     edges += serial([0x55, pid(identifier)], 16 * bit, bit, jitter)
     if data is not None:
         edges += answer(identifier, data, 37 * bit, bit / (1 + reply_ppm / 1e6), jitter, spoil)
@@ -74,7 +74,7 @@ def read(bus, header=False):
         need(level == k % 2 and (not k or t > bus[k - 1][0]), "invalid LIN edges")
     need(bus[1][0] - bus[0][0] >= 13 * BIT - 1, "short LIN break")
     need(bus[2][0] - bus[1][0] >= BIT - 1, "short break delimiter")
-    # Section 6.3, measure the five falling edges of sync.
+    # Section 6.4.2, measure the five falling edges of sync.
     master = (bus[10][0] - bus[2][0]) / 8
     need(abs(BIT / master - 1) < 0.005, "LIN sync rate outside 0.5 percent")
     index = 2

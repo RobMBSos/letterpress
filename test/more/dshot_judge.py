@@ -24,7 +24,7 @@ def wave(value, telemetry=False, ppm=0, jitter=lambda: 0, spoil=False):
     scale = 1 + ppm / 1e6
     edges = []
     for k, bit in enumerate(number(data << 4 | check ^ spoil, 16)):
-        edges.append((round(k * BIT / scale + jitter()), 1))
+        edges.append((round(k * BIT / scale + (jitter() if k else 0)), 1))
         edges.append((round((k * BIT + HIGH[bit]) / scale + jitter()), 0))
     return edges
 

@@ -43,7 +43,7 @@ def wave(frames, status=STATUS, ppm=0, jitter=lambda: 0, invert=False, spoil=Non
                 cells.append(level)
     need(cells, "empty S/PDIF stream")
     unit = UI / (1 + ppm / 1e6)
-    edges = [(round(k * unit + jitter()), bit) for k, bit in enumerate(cells)
+    edges = [(round(k * unit + (jitter() if k else 0)), bit) for k, bit in enumerate(cells)
              if not k or bit != cells[k - 1]]
     return edges + [(round(len(cells) * unit), level)]
 
