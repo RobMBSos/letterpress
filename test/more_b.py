@@ -125,13 +125,13 @@ async def dmx512(dut):
             # assumes 513 slots before looking for another break.
             reel = await keep.start(dut)
             await chip.send(0, 0)
-            await Timer(max(1300, size * 52 + 180), "us")
+            await Timer(max(1300, size * 45 + 145), "us")
             assert await chip.receive(0) == size
             await finish(dut, reel, "dmx", {"stack": [["dmx512", {"dmx": keep.sent(8)}]],
                      "show": "dmx512=data:error", "expect": [f"{b} / {hex(b)}" for b in packet]})
         assert [p.slots for p in dj.read(wire.stop(), now())] == packets
-        tx = chip.top
-        size = rng.randint(8, 24)
+        tx, sent_size = chip.top, size
+        size = 513 if os.getenv("FULL") == "yes" else rng.randint(8, 24)
         chip = await load(dut, dmx.RX, dmx.alphabet(False), COUNT=size)
         await chip.run(1)
         for damage, off in zip((None, "stop", None, "stop2", "cut", None), (0, 0, 0.0204, 0, 0, -0.0196)):
@@ -143,7 +143,7 @@ async def dmx512(dut):
             assert await chip.receive(0, 10) == (0 if damage else size)
             if not damage:
                 assert bytes(await chip.read(DATA, 64, size)) == packet
-        dut._log.info(f"DMX TX {tx} RX {chip.top} words, 2 packets sent, 3 received, 2 bad stops, 1 cut")
+        dut._log.info(f"DMX TX {tx} RX {chip.top} words, 2 packets of {sent_size} sent, 3 of {size} received, 2 bad stops, 1 cut")
 
 
 @cocotb.test()

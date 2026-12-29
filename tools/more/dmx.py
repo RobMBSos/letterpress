@@ -37,9 +37,8 @@ slot:   ld r0 r1 +
         say 0
         spell 8
         say 1 1
-        say 1 1                 ; 8 us extra mark
+        wait voice              ; leave a short mark while loading the next slot
         dbnz r2 slot
-        wait voice
         wait timer
         addi r1 -64
         out r1
