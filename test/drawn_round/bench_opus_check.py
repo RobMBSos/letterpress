@@ -14,6 +14,7 @@ MISTAKES = {                    # tests that speak with the program of the host 
     "dcf77_sender.*": "a mark of",
     "tdm_audio_roles/role=0.*": "but the first: .* frames, asked were",      # a right master has a no in its first frame too
     "tdm_audio_roles/role=1.*": "of them right",
+    "avr_pdi_programmer/case=[0-6]": "wrong parity",
 }
 
 

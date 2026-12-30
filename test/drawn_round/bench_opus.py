@@ -34,6 +34,8 @@ import graycode  # noqa: E402
 import graycode_model as gray  # noqa: E402
 import tdm_audio  # noqa: E402
 import tdm_audio_model as tdm  # noqa: E402
+import avr_pdi  # noqa: E402
+import avr_pdi_model as pdi  # noqa: E402
 
 SEED = os.environ.get("SEED", "letterpress")
 WRONG = os.environ.get("WRONG") == "yes"
@@ -975,4 +977,402 @@ async def tdm_audio_joins(dut, role, delay):
                 dut._log.info(f"  from frame {at} on")
         record.over = True
         dut.ext_oe.value = 0
+    point.end()
+
+
+# ---- avr_pdi -----------------------------------------------------------------------------------------
+
+class Partner:
+    """A model on the wires: move() runs at every change of `signals`, and at the time that due() gives."""
+
+    def __init__(self, signals, move, due):
+        self.signals, self.move, self.due, self.over = signals, move, due, False
+        cocotb.start_soon(self.run())
+
+    async def run(self):
+        while not self.over:
+            await ReadWrite()
+            self.move()
+            waits, due = [signal.value_change for signal in self.signals], self.due()
+            if due is not None:
+                waits.append(Timer(max(1, round(due - ps())), "ps"))
+            await First(*waits)
+
+
+def chip_side(dut):
+    """What the chip drives on P0, or None."""
+    return int(dut.uio_out.value) & 1 if int(dut.uio_oe.value) & 1 else None
+
+
+def keep_level(dut):
+    """The bus keeper of the data wire: P0 stays as it was when nobody drives."""
+    level = int(dut.bus.value) & 1
+    if int(dut.pull.value) & 1 != level:
+        dut.pull.value = 0xFE | level
+
+
+def pdi_ops(rng, guard, combos=None, repeats=((1, 0), (2, 3), (3, 1), (4, 5)), breaks=False, plain=True):
+    """A session as in the self-check, but every transfer stays inside 256 bytes. Gives the ops and what comes back."""
+    ops, want = [("key",)], [None]
+
+    def add(op, result=None):
+        ops.append(op)
+        want.append(result)
+
+    base = rng.randrange(1 << 24) << 8
+    add(("stcs", 2, guard))
+    add(("ldcs", 2), guard)
+    add(("ldcs", 0), 2)
+    add(("st", "ptr", 4, base))
+    for asize, dsize in combos if combos is not None else [(a, d) for a in (1, 2, 3, 4) for d in (1, 2, 3, 4)]:
+        address, value = base | rng.randrange(0xFC), rng.getrandbits(8 * dsize)
+        add(("sts", asize, dsize, address & (1 << 8 * asize) - 1, value))
+        add(("lds", asize, dsize, address & (1 << 8 * asize) - 1), value)
+    for turn, (size, count) in enumerate(repeats):
+        values = [rng.getrandbits(8 * size) for _ in range(count + 1)]
+        start = base | rng.randrange(256 - size * (count + 1))
+        add(("st", "ptr", 4, start))
+        add(("repeat", turn % 4 + 1, count))
+        add(("st", "*++", size, values))
+        add(("ld", "ptr", 4), start + size * (count + 1))
+        add(("st", "ptr", 4, start))
+        add(("repeat", (turn + 1) % 4 + 1, count))
+        add(("ld", "*++", size), values if count else values[0])
+        add(("st", "ptr", 4, start))
+        add(("st", "*", size, values[0]))
+        if count:                                           # the same address again and again
+            add(("repeat", 1, count))
+        add(("ld", "*", size), [values[0]] * (count + 1) if count else values[0])
+        add(("ld", "ptr", size), start & (1 << 8 * size) - 1)
+        if breaks:
+            if not plain:
+                add(("bad", rng.randrange(256), ("parity", "stop", "stop 2")[turn % 3]))
+            add(("break", 12))
+            if turn % 2 or not plain:
+                add(("break", 12))
+            add(("ldcs", 2), guard)
+    if combos is None:
+        add(("stcs", 1, 0x59))
+        add(("ldcs", 1), 1)
+        add(("stcs", 1, 0))
+        add(("ldcs", 1), 0)
+    return ops, want
+
+
+def pdi_texts(ops, want):
+    """What was asked, in the words of the decoder."""
+    out, shown = [], {"*": "*(ptr)", "*++": "*(ptr++)", "ptr": "ptr"}
+    for (kind, *a), result in zip(ops, want):
+        many = result if isinstance(result, list) else [result]
+        if kind == "key":
+            out.append(f"KEY 0x{pdi.KEY:016x}")
+        elif kind == "stcs":
+            out.append(f"STCS {pdi.REGISTERS[a[0]]} 0x{a[1]:02x}")
+        elif kind == "ldcs":
+            out.append(f"LDCS {pdi.REGISTERS[a[0]]} 0x{result:02x}")
+        elif kind == "sts":
+            out.append(f"STS 0x{a[2]:0{2 * a[0]}x} 0x{a[3]:0{2 * a[1]}x}")
+        elif kind == "lds":
+            out.append(f"LDS 0x{a[2]:0{2 * a[0]}x} 0x{result:0{2 * a[1]}x}")
+        elif kind == "repeat":
+            out.append(f"REPEAT 0x{a[1]:0{2 * a[0]}x}")
+        elif kind == "st":
+            values = a[2] if isinstance(a[2], list) else [a[2]]
+            out.append(f"ST {shown[a[0]]} " + " ".join(f"0x{v:0{2 * a[1]}x}" for v in values))
+        elif kind == "ld":
+            out.append(f"LD {shown[a[0]]} " + " ".join(f"0x{v:0{2 * a[1]}x}" for v in many))
+        elif kind == "break":
+            out.append("BREAK")
+    return out
+
+
+def pdi_script(ops):
+    """The ops in the words of the host note, and where each one begins."""
+    script, places, times = [], [], 1
+    for kind, *a in ops:
+        places.append(len(script))
+        count, times = times, 1
+        if kind == "key":
+            script += avr_pdi.instruction("KEY", avr_pdi.KEY)
+        elif kind == "break":
+            script += [avr_pdi.BREAK]
+        elif kind == "stcs":
+            script += avr_pdi.instruction("STCS", a[1], address=a[0])
+        elif kind == "ldcs":
+            script += avr_pdi.instruction("LDCS", address=a[0])
+        elif kind == "sts":
+            script += avr_pdi.instruction("STS", a[3], size=a[1], address=a[2], length=a[0])
+        elif kind == "lds":
+            script += avr_pdi.instruction("LDS", size=a[1], address=a[2], length=a[0])
+        elif kind == "repeat":
+            script += avr_pdi.instruction("REPEAT", a[1], size=a[0])
+            times = a[1] + 1
+        elif kind == "st":
+            values = a[2] if isinstance(a[2], list) else [a[2]]
+            value = sum(v << 8 * a[1] * k for k, v in enumerate(values))
+            script += avr_pdi.instruction("ST", value, size=a[1], mode=pdi.MODES[a[0]], repeat=count)
+        elif kind == "ld":
+            script += avr_pdi.instruction("LD", size=a[1], mode=pdi.MODES[a[0]], repeat=count)
+    return script, places + [len(script)]
+
+
+def pdi_answers(ops, script, places, memory):
+    """The words that the chip left for its host, joined to the numbers that each op asked for. A set bit 8 stays."""
+    out = []
+    for (kind, *a), begin, end in zip(ops, places, places[1:]):
+        got = [memory[k] for k in range(begin, end) if script[k] == avr_pdi.RX]
+        if not got:
+            out.append(None)
+            continue
+        size = {"lds": lambda: a[1], "ld": lambda: a[1], "ldcs": lambda: 1}[kind]()
+        values = [sum((byte & 0x1FF) << 8 * k for k, byte in enumerate(got[n : n + size])) for n in range(0, len(got), size)]
+        out.append(values if len(values) > 1 else values[0])
+    return out
+
+
+def pdi_judge(texts):
+    first = texts.index("BREAK") if "BREAK" in texts else None      # there the decoder stops, see the scope sheet
+    return [{"stack": [["avr_pdi", {"reset": 1, "data": 0}]], "show": "avr_pdi=cmd-data", "expect": texts if first is None else texts[:first] + ["..."]}]
+
+
+async def pdi_tool(dut, rng, hz, script, target, force=None, pulled=False):
+    """The chip is the programmer, the model the target. Gives box 0, the answers and the two wires. `pulled`: a wire that
+    goes to 1 when the chip lets go of it, and keeps its level when the target does. No data sheet has such a wire."""
+    image, clock, programs = avr_pdi.programmer(script, hz=hz, broken=WRONG)
+    chip = await fresh(dut)
+    dut.pull.value = 0xFE                                   # the wire is low until the chip drives it
+    for k, program in enumerate(programs):
+        await chip.load(k, program)
+    await chip.write(DATA, 0, image)
+    await chip.write(DATA, 960, clock)
+    fights, last = [], [None]
+
+    def move():
+        mine = chip_side(dut)
+        free = pulled and mine is None and last[0] == "chip"
+        yours = target.step(ps(), int(dut.bus.value) >> 1 & 1, 1 if free else mine)
+        if free and yours is not None:                      # the target drives against the pull-up only, and `fights` has the rest
+            target.errors = [error for error in target.errors if "both sides" not in error]
+        dut.ext_o.value, dut.ext_oe.value = yours or 0, int(yours is not None)
+        if mine is not None and yours is not None and mine != yours:
+            fights.append(ps())
+        last[0] = "chip" if mine is not None else "target" if yours is not None else last[0]
+        if pulled and last[0] == "chip" and mine is None:
+            dut.pull.value = 0xFF
+        else:
+            keep_level(dut)
+
+    await chip.run(3)
+    record, reel = shared(dut, 3), await keep.start(dut)
+    partner = Partner((dut.bus, dut.uio_oe, dut.uio_out), move, lambda: target.due)
+    await Timer((150 if hz < 25_000 else 50) * US, "ps")
+    if force:
+        cocotb.start_soon(force())
+    await chip.send(0, 1)
+    try:
+        result = await answer(chip, 0, 30 + 40_000 * len(script) / hz, 50 * US)
+    except AssertionError:
+        result = "empty, the chip still waits"
+    memory = await chip.read(DATA, 256, len(script))
+    partner.over = True
+    trace = record.stop()
+    clk = tdm.squeeze([(t, level >> 1) for t, (level, _) in trace])
+    data = tdm.squeeze([(t, level & 1) for t, (level, _) in trace])
+    return result, memory, clk, data, fights, reel
+
+
+@cocotb.test()
+@cocotb.parametrize(case=range(8))
+async def avr_pdi_programmer(dut, case):
+    """Case 7 is case 5 with the wire that no data sheet has, only told: is there more than one reason for its no?"""
+    if SHORT and case != 6 or WRONG and case == 7:
+        return
+    point, rng = Points(dut), draw(f"pdi programmer {case}")
+    hz, guard, idle, options = [
+        (125_000, 7, 0, {}), (1_999_900, 6, 3, {}), (rng.randrange(30_000, 1_900_000), 4, 40, {}),
+        (10_100, 7, 0, {"combos": [(4, 2)], "repeats": [(2, 1)]}),
+        (500_000, 0, 200, {"combos": [(2, 1), (3, 4)], "repeats": [(4, 2)]}),
+        (rng.choice((125_000, 1_000_000)), rng.randrange(8), 5, {"combos": [(1, 1), (4, 4)], "breaks": True}),
+        (1_000_000, 7, 0, {"combos": [(4, 1)], "repeats": [(1, 1)]}),
+        (rng.choice((125_000, 1_000_000)), rng.randrange(8), 5, {"combos": [(1, 1), (4, 4)], "breaks": True})][case]  # fmt: skip
+    ops, want = pdi_ops(rng, guard, **options)
+    script, places = pdi_script(ops)
+    target = pdi.Target({}, lag=rng.randrange(1, 60) * NS, idle=idle, rng=rng)
+    result, memory, clk, data, fights, reel = await pdi_tool(dut, rng, hz, script, target, pulled=case == 7)
+    name = f"{'programmer' if case != 7 else 'with a pull-up after BREAK, programmer'} at {hz / 1000:.1f} kHz, guard {pdi.GUARD[guard]}, {len(ops)} instructions, {len(script)} words"
+    number, texts = "told" if case == 7 else "2" if options.get("breaks") or guard == 0 else "1", pdi_texts(ops, want)
+    with point(f"{number} {name}: the target obeys"):
+        assert not target.errors and not target.faults, f"{(target.errors + target.faults)[0]}"
+        assert target.wakes == 1, f"woken {target.wakes} times"
+        assert target.breaks == texts.count("BREAK"), f"{target.breaks} BREAK"
+        assert len(target.heard) == len(texts), f"the target heard {len(target.heard)} instructions of {len(texts)}"
+    with point(f"{number} {name}: both wires, read by the model"):
+        said = pdi.read(clk, data)
+        assert said == texts, f"{next((pair for pair in zip(said, texts) if pair[0] != pair[1]), (len(said), len(texts)))}"
+    with point(f"{number} {name}: the host gets the answers"):
+        got = pdi_answers(ops, script, places, memory)
+        assert result == 0 and got == want, f"box {result}, {next(((o, a, b) for o, a, b in zip(ops, got, want) if a != b), '')}"
+    with point(f"{4 if case != 7 else number} {name}: nobody drives against the other, and the clock is above 10 kHz"):
+        assert not fights, f"{len(fights)} times, first at {fights[0]}"
+        rises = [t for t, up in clk[1:] if up]
+        gap = max(b - a for a, b in zip(rises, rises[1:]))
+        assert gap <= pdi.SLOWEST, f"no clock for {gap / US:.1f} us"
+        dut._log.info(f"  a period of the clock: {min(b - a for a, b in zip(rises, rises[1:])) / US:.3f} to {gap / US:.3f} us")
+    await stop(dut, reel, f"pdi {case}", pdi_judge(texts) if case != 7 else [], every=4 if hz > 300_000 else 20)
+    if case != 7:
+        point.end()
+
+
+@cocotb.test(skip=SHORT)
+@cocotb.parametrize(fault=["parity", "stop", "stop 2"])
+async def avr_pdi_programmer_faults(dut, fault):
+    """One answer of the target has a fault. The host has to see it, and at the right byte."""
+    if WRONG:
+        return
+    point, rng = Points(dut), draw(f"pdi faults {fault}")
+    ops, want = pdi_ops(rng, 7, combos=[(4, 4), (2, 3)], repeats=[])
+    script, _ = pdi_script(ops)
+    asked = [k for k, word in enumerate(script) if word == avr_pdi.RX]
+    at = rng.randrange(2, len(asked) - 1)
+    result, memory, *_ = await pdi_tool(dut, rng, 250_000, script, pdi.Target({}, spoil=[None] * at + [fault], rng=rng))
+    with point(f"2 programmer, wrong {fault} in answer {at}: the host sees it, and only there"):
+        marked = [k for k in asked if memory[k] >> 8 & 1]
+        assert marked == [asked[at]], f"marked are {marked}, wrong is {asked[at]}, box {result}"
+    ops += [("break", 12), ("break", 12), ("ldcs", 2)]
+    want += [None, None, 7]
+    script, places = pdi_script(ops)
+    for number in ("2", "told"):
+        target = pdi.Target({}, spoil=[None] * at + [fault], rng=rng)
+        result, memory, *_ = await pdi_tool(dut, rng, 250_000, script, target, pulled=number != "2")
+        got = pdi_answers(ops, script, places, memory)
+        good = result == 0 and got[-1] == 7 and target.breaks == 2 and not target.errors
+        why = f"box {result}, answer {got[-1]}, {target.breaks} BREAK, {target.errors[:1]}"
+        name = f"{number} {'' if number == '2' else 'with a pull-up after BREAK, '}programmer, wrong {fault} in answer {at}: two BREAK, and the target answers again"
+        if number == "2":
+            with point(name):
+                assert good, why
+        else:
+            point.limit(name, good, why)
+    point.end()
+
+
+@cocotb.test()
+async def avr_pdi_programmer_damage(dut):
+    if WRONG:
+        return
+    point, rng = Points(dut), draw("pdi damage")
+    ops, want = pdi_ops(rng, 7, combos=[(4, 1)], repeats=[])
+    script, places = pdi_script(ops)
+    texts = pdi_texts(ops, want)
+    result, memory, clk, data, _, _ = await pdi_tool(dut, rng, 500_000, script, pdi.Target({}))
+
+    def same(clk, data):
+        said = pdi.read(clk, data)
+        assert said == texts, "another text"
+
+    same(clk, data)
+    k = rng.randrange(8, len(data) - 8)
+    zeros = [n for n, (t, up) in enumerate(clk) if up and [level for at, level in data if at < t][-1:] == [0]]
+    edge = rng.choice(zeros[20:-20])                        # a clock with a 0 is inside a frame. One less between frames is allowed
+    point.refused("damage programmer, a level of the data lost", same, clk, data[:k] + data[k + 2 :])
+    point.refused("damage programmer, a clock lost", same, clk[:edge] + clk[edge + 2 :], data)
+    point.refused("damage programmer, a data edge half a clock late", same, clk, data[:k] + [(data[k][0] + 1.05 * US, data[k][1])] + data[k + 1 :])
+
+    async def pull_down():
+        await Timer(rng.randrange(150, 400), "us")
+        while chip_side(dut) != 1:
+            await Timer(1, "us")
+        dut.ext_oe.value, dut.ext_o.value = 1, 0
+
+    class Mute(pdi.Target):                                 # it says nothing, so that only the damage is on the wire
+        def step(self, *args):
+            super().step(*args)
+            return 0 if int(dut.ext_oe.value) & 1 else None
+
+    result, *_ = await pdi_tool(dut, rng, 500_000, script, Mute({}), pull_down)
+    with point("damage programmer, the wire held low while it sends: box 0 says so"):
+        assert result == 1, f"box 0 is {result}"
+    point.end()
+
+
+class Small(dict):
+    """256 bytes that come again and again, as the host note of the target says."""
+
+    def get(self, key, other=None):
+        return super().get(key & 255, other)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key & 255, value)
+
+
+@cocotb.test()
+@cocotb.parametrize(case=range(9))
+async def avr_pdi_target(dut, case):
+    if WRONG or SHORT and case != 8:                        # the host note has no mistake for the target
+        return
+    point, rng = Points(dut), draw(f"pdi target {case}")
+    faults = {"breaks": True, "plain": False, "repeats": [(1, 0), (2, 2), (4, 1)]}
+    khz, guard, idle, pauses, options = [
+        (125, 7, 0, 0, {}), (375, 6, 0, 0, {}), (375, 7, 3, 0, {"repeats": [(1, 60), (2, 40), (4, 20)]}),
+        (10.05, 7, 0, 0, {"combos": [(4, 2)], "repeats": [(2, 1)]}), (rng.randrange(20, 370), 0, 0, 0, {"combos": [(2, 1)], "repeats": [(4, 2)]}),
+        (rng.randrange(100, 370), rng.randrange(1, 6), 2, 30, {}), (125, 7, 1, 0, {"combos": [(4, 4)], **faults}),
+        (375, 7, 0, 0, {"combos": [(4, 4)], **faults}), (250, 7, 0, 0, {"combos": [(4, 1)], "repeats": [(1, 1)]})][case]  # fmt: skip
+    ops, want = pdi_ops(rng, guard, **options)
+    memory = [rng.randrange(256) for _ in range(256)]
+    period = 1e9 / khz
+    tool = pdi.Programmer(ops, period, start=0, idle=idle, rng=rng, lag=rng.uniform(0.02, 0.2) * period)
+    after = Small()                                         # what the memory has to be at the end, from our own target
+    for k, byte in enumerate(memory):
+        after[k] = byte
+    pdi.wave([op for op in ops if op[0] not in ("bad", "break")], US, target=pdi.Target(after))
+    image, source = avr_pdi.target(memory, hz=int(khz * 1000))
+    chip = await fresh(dut)
+    dut.ext_oe.value, dut.ext_o.value = 3, 1                # clock low, data high
+    await chip.load(0, source)
+    await chip.write(DATA, 0, image)
+    await chip.run(1)
+    await Timer(50 * US + rng.randrange(CLOCK), "ps")
+    state = {"late": ps(), "stops": pauses, "fights": [], "last": 0, "edges": 0}
+
+    def move():
+        now, mine = ps(), chip_side(dut)
+        clk, yours = tool.step(now - state["late"], mine)
+        dut.ext_o.value, dut.ext_oe.value = clk << 1 | (yours or 0), 2 | (yours is not None)
+        if mine is not None and yours is not None and mine != yours:
+            state["fights"].append(now)
+        state["edges"] += clk != state["last"]
+        if clk != state["last"] and state["stops"] and state["edges"] > 3 and rng.random() < 0.02:
+            state["stops"] -= 1                             # the clock stands still, high or low, but never twice in one period
+            state["late"] += 50 * US
+            state["edges"] = 0
+        state["last"] = clk
+        keep_level(dut)
+
+    record, reel = shared(dut, 3), await keep.start(dut)
+    partner = Partner((dut.uio_oe, dut.uio_out), move, lambda: None if tool.due is None else tool.due + state["late"])
+    while tool.due is not None:
+        await Timer(100, "us")
+        assert ps() - state["late"] < 10_000 * MS, "the programmer does not come to its end"
+    partner.over = True
+    trace = record.stop()
+    name = f"target at {khz} kHz, guard {pdi.GUARD[guard]}, {len(ops)} instructions" + (f", {pauses - state['stops']} pauses of 50 us" if pauses else "")
+    name += ", with faults and BREAK" if "breaks" in options else ""
+    with point(f"3 {name}: every answer is right and in its time"):
+        assert not tool.errors, tool.errors[0]
+        assert tool.results == want, f"{next((o, a, b) for o, a, b in zip(ops, tool.results, want) if a != b)}"
+    with point(f"3 {name}: the memory is right"):
+        got = await chip.read(DATA, 512, 256)
+        assert [after.get(k) for k in range(256)] == got, f"{sum(after.get(k) != b for k, b in enumerate(got))} bytes are wrong"
+    with point(f"4 {name}: nobody drives against the other"):
+        assert not state["fights"], f"{len(state['fights'])} times"
+    texts = pdi_texts(ops, want)
+    if not any(op[0] == "bad" for op in ops):
+        clk = tdm.squeeze([(t, level >> 1) for t, (level, _) in trace])
+        data = tdm.squeeze([(t, level & 1) for t, (level, _) in trace])
+        with point(f"3 {name}: both wires, read by the model"):
+            said = pdi.read(clk[1:] if not clk[0][1] else clk, data)
+            assert said == texts, f"{next((pair for pair in zip(said, texts) if pair[0] != pair[1]), (len(said), len(texts)))}"
+        await stop(dut, reel, f"pdi target {case}", pdi_judge(texts), every=20)
+    else:
+        await stop(dut, reel, "", [])
     point.end()
