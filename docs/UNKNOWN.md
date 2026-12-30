@@ -2,7 +2,7 @@
 
 In the [sealed round](SEALED.md) the chip got a drawing of each code and had to speak it. Here nobody gives it a drawing. The chip listens to a wire that nobody described, the host works out the letters from what the chip recorded, and then the chip speaks the code: new frames with new data and a right check sum, which the far end accepts.
 
-A public random number that does not exist yet draws 256 wires. Every result is published, also the bad ones.
+A public random number that did not exist yet drew 256 wires. Every result is published, also the bad ones.
 
 ## What happens on one wire
 
@@ -59,7 +59,48 @@ This file, `tools/learn.py`, `test/unknown.py`, `test/unknown_chip.py` and `test
 
 ## The result
 
-Not run yet.
+Run once, on 2026-12-30 from 18:02 to 18:13 UTC, on a clean clone of commit `e9ca93e`. The seed is `drand 6774087 16056880572c9c76fea1f32a6208958939c85aad55ef0b76f629263563ce051b`, the same value from three addresses of drand.
+
+| Result | Wires |
+|---|---|
+| **Learned and right** | **255** of 256 |
+| **No answer, and nobody can know** | 1 |
+| **No answer, but it can be known** | 0 |
+| **WRONG ANSWER** | 0 |
+| A guess | 0 |
+| The chip failed | 0 |
+
+There was no crash and no broken rule of the ear. On the 255 learned wires:
+
+| Frames of the chip that the far end took | Good frames that the chip heard | Damaged frames that the chip refused |
+|---|---|---|
+| 765 of 765 | 765 of 765 | 255 of 255 |
+
+The ear asked for 659 recordings on the 256 wires, and at most 7 on one wire.
+
+**Wire 245 has no answer.** It has 3 cells of 5 ticks, 333 kb/s, rest 1, zero `101`, one `100`, start `001`, end `111`. Each bit is its letter, with 48 data bits and a check sum of 12 bits with the polynomial `0x71d`. The check sum of 48 ones is twelve ones, so the frame of ones is a good frame. Then every good frame with all its bits turned over is a good frame too, and nobody who only listens can know which letter is the zero. The judge found the same from the true drawing. The ear gave this reason: "zero and one cannot be told apart on this wire because every frame is also valid with them exchanged".
+
+**The four wires that must give no answer gave none:**
+
+| Wire | Recordings | The reason of the ear |
+|---|---|---|
+| Noise | 2 | no inter-frame rests found (looks like a steady wave or unframed signal) |
+| A wire that never moves | 5 | the wire never moved |
+| A square wave | 2 | no inter-frame rests found (looks like a steady wave or unframed signal) |
+| Outside the family: a check sum that starts from ones | 6 | the wire does not fit any protocol in the family |
+
+The round ran in two slices, wires 1 to 128 and 129 to 256, and the four silent wires apart, all three at the same time. No slice was repeated. The slices were added with `--add`. The [report](unknown/drand-6774087-16056880572c9c76fea1f32a62.json) has every wire with its drawing, the answer and the numbers, and the SHA-256 of the 12 files that took part.
+
+To repeat it, check out `e9ca93e`, or any later version where these 12 files are the same:
+
+```sh
+FROM=0 TO=128 tools/unknown.sh drand:6774087 256
+FROM=128 TO=256 tools/unknown.sh drand:6774087 256
+tools/unknown.sh --silent drand:6774087
+python3 test/unknown.py --add build/unknown/drand-6774087-*.json
+```
+
+This shows that the ear and the chip learn invented codes of a family that the ear knows, with the RTL in simulation and without noise on the wire. It does not show more than that. The limits are [below](#what-this-does-not-show).
 
 ## Before the round
 
