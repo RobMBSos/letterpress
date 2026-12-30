@@ -4,7 +4,8 @@
 
 tools/box.sh "cd test && export DRAW_SEED=draw-1 && make -j1 SIM=verilator COCOTB_TEST_MODULES=drawn_round.own_astra"
 Split with COCOTB_TEST_FILTER=graycode, dcf, tdm_audio, pdi_programmer,
-pdi_target or lpc_bus (one filter at a time). For TDM export AUDIO=mt,
+pdi_target or lpc_bus (one filter at a time). PDI selects Hz for either
+role. For TDM export AUDIO=mt,
 mr, st or sr for master/slave and transmit/receive. BCK selects Hz.
 PHASES=1 checks both sides of each slave phase in a four-clock slot.
 HALVES=4 exercises the SPI ring. FORMATS=1 selects delayed alone.
@@ -22,7 +23,7 @@ from pathlib import Path
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import First, ReadOnly, Timer
+from cocotb.triggers import First, ReadOnly, Timer, with_timeout
 from cocotb.utils import get_sim_time
 
 from chip import DATA
@@ -406,29 +407,54 @@ def transactions(rng):
             else:
                 yield "LD", dict(mode=1, repeat=count + 1), [0x24], raw, 8
 
+    for mode in (0, 2):
+        yield "ST", dict(mode=2, value=5), [0x68, 5], [], 0
+        first, last = rng.randrange(256), rng.randrange(256)
+        yield "REPEAT", dict(value=1), [0xa0, 1], [], 0
+        yield "ST", dict(mode=mode, repeat=2, value=last * 256 + first), [0x60 + 4 * mode, first, last], [], 0
+        yield "REPEAT", dict(value=1), [0xa0, 1], [], 0
+        yield "LD", dict(mode=mode, repeat=2), [0x20 + 4 * mode], [last, last], 8
+
+
+async def stable_high(dut):
+    last = None
+    while True:
+        await ReadOnly()
+        pin = int(dut.bus.value) & 1
+        oe = int(dut.uio_oe.value) & 1
+        if last is not None and int(dut.bus.value) & 2:
+            assert last == (pin, oe), (now(), last, pin, oe)
+        last = pin, oe
+        await First(dut.bus.value_change, dut.uio_oe.value_change)
+
 
 @cocotb.test()
 async def pdi_target(dut):
+    hz = int(os.getenv("PDI", 125_000))
+    half = round(500_000 * US / hz)
     rng = random.Random(SEED)
     chip = await start(dut, drive=3, outputs=1)
-    image, source = pdi.target(rng.randbytes(256))
+    image, source = pdi.target(rng.randbytes(256), hz=hz)
     await chip.write(DATA, 0, image)
     await chip.load(0, source)
     await chip.run(1)
-    await delay(4 * US)
+    await delay(50 * US)
+
+    monitoring = cocotb.start_soon(stable_high(dut))
 
     async def pulse(sent, expect=None, pause=False):
         dut.ext_oe.value = 2 if sent is None else 3
         dut.ext_o.value = sent or 0
-        await delay((50 if pause else 4) * US)
+        await delay(50 * US if pause else half)
         pin = int(dut.bus.value) & 1
         oe = int(dut.uio_oe.value) & 1
         assert oe == int(expect is not None), (ctx, now(), pin, oe, sent, expect)
         if expect is not None:
             assert pin == expect, (ctx, now(), pin, expect)
         dut.ext_o.value = 2 | (sent or 0)
-        await delay(4 * US)
+        await delay(half)
         assert int(dut.bus.value) & 1 == pin
+        assert int(dut.uio_oe.value) & 1 == oe
 
     ctx = "enable"
     for _ in range(16):
@@ -441,12 +467,15 @@ async def pdi_target(dut):
                 await pulse(bit)
         if reply:
             for i in range(guard):
-                await pulse(None, pause=i == 1)
-            for byte in reply:
-                for bit in pdi_frame(byte):
+                await pulse(None, pause=i == 1 and guard > 2)
+            request_ctx = ctx
+            for index, byte in enumerate(reply):
+                for position, bit in enumerate(pdi_frame(byte)):
+                    ctx = request_ctx, index, position
                     await pulse(None, bit)
             await pulse(None)
     for fault in (9, 10, 11):
+        ctx = "bad bit", fault
         bad = pdi_frame(0x82)
         bad[fault] ^= 1
         for bit in bad + pdi_frame(0x82) + [1] * 10 + [0] * 12 + [1] + pdi_frame(0x82):
@@ -456,12 +485,39 @@ async def pdi_target(dut):
         for bit in pdi_frame(4):
             await pulse(None, bit)
         await pulse(None)
+    # Force one high data bit low. The target must release, ignore a
+    # fresh LDCS, then answer again after the two BREAKs.
+    ctx = "collision"
+    for bit in pdi_frame(0x82):
+        await pulse(bit)
+    for _ in range(8):
+        await pulse(None)
+    for bit in pdi_frame(4)[:3]:
+        await pulse(None, bit)
+    dut.ext_o.value = 0
+    dut.ext_oe.value = 3
+    await delay(half)
+    assert int(dut.uio_oe.value) & int(dut.uio_out.value) & 1
+    assert not int(dut.bus.value) & 1
+    dut.ext_o.value = 2
+    await delay(half)
+    for bit in [1] * 8 + pdi_frame(0x82) + [1] * 10 + ([0] * 12 + [1]) * 2 + pdi_frame(0x82):
+        await pulse(bit)
+    for _ in range(8):
+        await pulse(None)
+    for bit in pdi_frame(4):
+        await pulse(None, bit)
+    await pulse(None)
+    monitoring.cancel()
     assert await chip.read(DATA, 269) == [1]
-    dut._log.info(f"PDI target {chip.top} words, {len(cases)} instructions, 3 faults and recovery")
+    dut._log.info(f"PDI target {hz} Hz, {chip.top} words, {len(cases)} instructions, "
+                  "3 faults, collision and recovery")
 
 
 @cocotb.test()
 async def pdi_programmer(dut):
+    hz = int(os.getenv("PDI", 125_000))
+    period = 2 * CLK * 65536 / round(hz * 65536 / 30e6)
     rng = random.Random(SEED)
     cases = list(transactions(rng))
     script, replies, wire = [], {}, []
@@ -471,7 +527,7 @@ async def pdi_programmer(dut):
         script.extend(encoded)
         wire.extend((b, None) for b in request)
         if reply:
-            wire.append((None, guard + rng.randrange(3)))
+            wire.append((None, guard if guard == 2 else guard + rng.randrange(3)))
             for i, b in enumerate(reply, len(script) - len(reply)):
                 replies[i] = b
                 wire.append((None, pdi_frame(b)))
@@ -494,30 +550,43 @@ async def pdi_programmer(dut):
     script.extend([0xc2, 5])
     wire += [(0xc2, None), (5, None)]
     chip = await start(dut)
-    image, clock, programs = pdi.programmer(script)
+    image, clock, programs = pdi.programmer(script, hz=hz)
     await chip.write(DATA, 0, image)
     await chip.write(DATA, 960, clock)
     for i, source in enumerate(programs):
         await chip.load(i, source)
     await chip.run(3)
     await delay(50 * US)
+    monitoring = cocotb.start_soon(stable_high(dut))
+    armed = []
+    monitor = cocotb.start_soon(observe(dut.uio_oe, 1, armed))
     await chip.send(0, 0)
     last = []
 
-    async def bit(sent, received=None):
+    async def bit(sent, received=None, start=False):
         # Enter in the low half. Change our drive only while low.
         dut.ext_oe.value = int(received is not None)
         dut.ext_o.value = received or 0
-        while not int(dut.bus.value) & 2:
-            await dut.bus.value_change
-        if last:
-            assert 7 * US < now() - last[-1] < 9 * US
-        last.append(now())
-        assert (int(dut.uio_oe.value) & 1) == int(sent is not None), (ctx, len(last))
-        assert int(dut.bus.value) & 1 == (sent if sent is not None else
-                                        received if received is not None else 1), (ctx, len(last))
-        while int(dut.bus.value) & 2:
-            await dut.bus.value_change
+        for _ in range(16):
+            while not int(dut.bus.value) & 2:
+                await with_timeout(dut.bus.value_change, 200 * US, "ps")
+            if not last:
+                monitor.cancel()
+                assert armed[-1][1] == 1 and US < now() - armed[-1][0] <= 100 * US, armed
+            if last:
+                assert abs(now() - last[-1] - period) < CLK, (ctx, now() - last[-1], period)
+            last.append(now())
+            pin = int(dut.bus.value) & 1
+            oe = int(dut.uio_oe.value) & 1
+            if not (start and pin):
+                assert oe == int(sent is not None), (ctx, len(last), pin, oe, sent, received)
+                assert pin == (sent if sent is not None else
+                               received if received is not None else 1), (ctx, len(last), pin, sent)
+            while int(dut.bus.value) & 2:
+                await with_timeout(dut.bus.value_change, 200 * US, "ps")
+            if not (start and pin):
+                return
+        raise AssertionError((ctx, "missing start"))
 
     ctx = "enable"
     for _ in range(16):
@@ -525,8 +594,10 @@ async def pdi_programmer(dut):
     for ctx in wire:
         value, response = ctx
         if value is not None:
-            for b in ([0] * 12 + [1] if value == pdi.BREAK else pdi_frame(value)):
-                await bit(b)
+            for i, b in enumerate([0] * 12 if value == pdi.BREAK else pdi_frame(value)):
+                await bit(b, start=i == 0)
+            if value == pdi.BREAK:
+                await bit(None)
         elif isinstance(response, int):
             for _ in range(response):
                 await bit(None)
@@ -534,10 +605,44 @@ async def pdi_programmer(dut):
             for b in response:
                 await bit(None, b)
     assert await chip.receive(0, 10) == 0
+    monitoring.cancel()
     got = await chip.read(DATA, 256, len(script))
     assert all(got[i] == b for i, b in replies.items()), [(i, got[i], b) for i, b in replies.items() if got[i] != b]
-    dut._log.info(f"PDI programmer {chip.top} words, {len(cases)} instructions, {len(replies)} reply bytes, "
+    dut._log.info(f"PDI programmer {hz} Hz, {chip.top} words, {len(cases)} instructions, {len(replies)} reply bytes, "
                   f"{len(last)} clocks, parity and both stops, single/double BREAK")
+
+
+@cocotb.test()
+async def pdi_faults(dut):
+    # Check the deliberate parity fault separately from a real collision.
+    hz = int(os.getenv("PDI", 125_000))
+    for broken in (False, True):
+        chip = await start(dut)
+        image, clock, programs = pdi.programmer([0xc2, 6], broken=broken, hz=hz)
+        await chip.write(DATA, 0, image)
+        await chip.write(DATA, 960, clock)
+        for i, program in enumerate(programs):
+            await chip.load(i, program)
+        await chip.run(3)
+        await delay(50 * US)
+        await chip.send(0, 0)
+        shown = []
+        while len(shown) < 12:
+            while not int(dut.bus.value) & 2:
+                await with_timeout(dut.bus.value_change, 200 * US, "ps")
+            level = int(dut.uio_out.value) & 1
+            if shown or int(dut.uio_oe.value) & 1 and not level:
+                shown.append(level)
+            while int(dut.bus.value) & 2:
+                await with_timeout(dut.bus.value_change, 200 * US, "ps")
+            # Force data bit 1 low for the whole cell.
+            if not broken:
+                dut.ext_oe.value = int(len(shown) == 2)
+        expected = pdi_frame(0xc2)
+        expected[9] ^= broken
+        assert shown == expected, shown
+        assert await chip.receive(0, 200) == int(not broken)
+    dut._log.info(f"PDI {hz} Hz, collision reported and deliberate parity error visible")
 
 
 async def lpc_edges(dut, host, trace):

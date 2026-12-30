@@ -8,6 +8,7 @@ RAM window. No actual flash, fuses, processor reset or JTAG.
 
 from alphabet import PLAIN, rate, voice
 from programs import BEGIN
+from programs import BEGIN
 
 RX, BREAK, END = 256, 257, 258
 KEY = 0x1289AB45CDD888FF
@@ -44,16 +45,21 @@ def frames(broken):
     return [0xC00 | ((bin(b).count("1") & 1) ^ broken) << 9 | b << 1 for b in range(256)]
 
 
-def programmer(script, broken=False):
+def programmer(script, broken=False, hz=125_000):
     assert 0 < len(script) <= 703 and all(0 <= b <= BREAK for b in script)
-    clock = voice(2, [("01", "x"), ("00", "x")], PLAIN, rate=rate(250_000), track=False, say=(1, 15))
-    return frames(broken) + list(script) + [END], clock, [PROGRAMMER + WIRE, CLOCK]
+    assert 10_000 <= hz <= 10_000_000
+    # The clock says 01. DATA says 00 or 11, and listens only
+    # at the rising edge, even if a contender releases at the fall.
+    letters = [("00", "x"), ("01", "x"), ("xx", "x"), ("11", "x")]
+    clock = voice(2, letters, [(0, 0, 3, 0, 1)], rate=rate(2 * hz), track=False,
+                  say=(1, 15), tick_pin=1, mask=2, mute=(1, 2))
+    return frames(broken) + list(script) + [END], clock, [PROGRAMMER, CLOCK]
 
 
 CLOCK = "BASE = 960\n" + BEGIN + """
-        say 1
+        say 0
         wait flag 1
-tick:   say 0
+tick:   say 1
         br flag2 stop
         jmp tick
 stop:   wait voice
@@ -65,7 +71,10 @@ stop:   wait voice
 # high. Return during the last high. r3 survives every call.
 WIRE = """
 send:   ld r1 r0
-emit:    ldi r2 12
+        ldi r2 12
+        wait pin 1 0
+        pin 0 low       ; the start is always low
+        jmp sample
 bit:    wait pin 1 0
         mov r0 r1
         shl r0 15
@@ -82,21 +91,11 @@ sample: wait pin 1 1
         dbnz r2 bit
         ret
 
-recv:   wait pin 1 0
-        wait pin 1 1
-        pins r0
-        shl r0 15
-        br nonzero recv
-        ldi r2 11
-        ldi r1 0
-take:   wait pin 1 0
-        wait pin 1 1
-        pins r0
-        shl r0 15
-        shr r1 1
-        or r1 r0
-        dbnz r2 take
-        shr r1 4
+recv:   read 11
+        hunt 1 0
+        geth r1 pop
+        shr r1 5
+        shl r1 1
         br zero sync
         mov r0 r1
         shr r0 1
@@ -113,72 +112,115 @@ idle:   wait pin 1 0
 """
 
 
-PROGRAMMER = """
+# Both directions use the same voice. Spell two half-bits and compare
+# the whole echo. Switch to rising edges to find and read a reply. The
+# next HUNT starts while the processor checks parity and the two stops.
+PROGRAMMER = "BASE = 960\n" + BEGIN + """
+        ldi r0 240
+        ldih r0 240
+        cfg r0 50
+        call falling
         in r0
-        pin 0 high
+        say 3
+        ldi r2 24
+enable: dbnz r2 enable
         signal 1
         ldi r2 16
-        call idle
+idle:   wait pin 1 0
+        wait pin 1 1
+        dbnz r2 idle
         ldi r3 0
         ldih r3 1
 next:   ld r0 r3
         mov r1 r0
         shr r1 8
         br nonzero token
-        call send
-        jmp advance
+        ld r1 r0
+emit:   putl r1
+        wait pin 1 1
+        wait pin 1 0
+        spell 12 x
+        say 2
+        addi r3 1
+        ld r2 r3
+        addi r2 -128
+        addi r2 -128
+        geth r0 pop
+        shr r0 4
+        cmp r0 r1
+        br nonzero clash
+        addi r2 0
+        br zero answer
+        jmp next
+
 token:  ldih r0 0
         addi r0 0
         br zero answer
         addi r0 -1
         br nonzero finish
         ldi r1 0
-        call emit
-        wait pin 1 0
-        pin 0 high
-        wait pin 1 1
-        jmp advance
-answer: wait pin 1 0
-        pin 0 release
-        call recv
-        jmp store
-sync:
-invalid:ldih r0 1
-store:  st r0 r3
-        ld r1 r3 1
-        ldi r2 0
-        ldih r2 1
-        cmp r1 r2
-        br zero advance
-        ldi r2 1
-        call idle
-advance:addi r3 1
-        jmp next
-finish: wait pin 1 0
-        pin 0 release
-        ldi r0 0
-        jmp report
-clash:  wait pin 1 0
-        pin 0 release
+        jmp emit
+
+answer: wait voice
         ldi r0 1
+        cfg r0 56
+        ldi r0 0
+        ldih r0 8
+        cfg r0 49
+        hunt 1 0
+        read 11
+listen: hunt 1 0
+        geth r1 pop
+        read 11         ; may be back to back, cancel on a change of direction
+        shr r1 5
+        mov r0 r1
+        ldih r0 0
+        ld r2 r0
+        shl r1 1
+        cmp r1 r2
+        br zero save
+        ldih r0 1
+save:   st r0 r3 +
+        ld r1 r3
+        addi r1 -128
+        addi r1 -128
+        br zero listen
+        abort
+        call falling
+        wait pin 1 0
+        wait pin 1 1
+        jmp next
+falling:ldi r0 2
+        cfg r0 56
+        ldi r0 1
+        ldih r0 24
+        cfg r0 49
+        ret
+
+finish: ldi r0 0
+        jmp report
+clash:  ldi r0 1
 report: signal 2
         out r0
         halt
 """
 
 
-def target(memory, broken=False):
+def target(memory, broken=False, hz=125_000):
     """Data image for address zero and the target program on thread 0."""
-    assert len(memory) == 256
+    assert len(memory) == 256 and 10_000 <= hz <= 10_000_000
     state = [0] * 64
     state[16:24] = [128, 64, 32, 16, 8, 4, 2, 2]
     state[24:32] = KEY.to_bytes(8, "little")
-    return frames(broken) + state + [0] * 192 + list(memory), TARGET + WIRE
+    receiver = voice(1, [("0", "x"), ("1", "x")], PLAIN, ticks="rise",
+                     tick_pin=1, track=False, most=0, hear=(0, 15))
+    image = frames(broken) + state + receiver
+    return image + [0] * (512 - len(image)) + list(memory), "BASE = 320\n" + BEGIN + TARGET + WIRE
 
 
 # r3 points to DATA 256. Offsets 0..3 pointer, 4..6 control registers,
 # 7 extra transfers, 8 bytes left, 9 opcode, 10 cursor, 11 remaining
-# address bytes, 13 faults, 14 key comparison.
+# address bytes, 13 faults, 14 key comparison, 32..34 saved transfer parameters.
 TARGET = """
         ldi r3 0
         ldih r3 1
@@ -189,6 +231,7 @@ enable: wait pin 1 0
         shl r0 15
         br zero reset
         dbnz r2 enable
+        hunt 1 0
         jmp fetch
 reset:  ldi r2 16
         jmp enable
@@ -197,20 +240,18 @@ fetch:  call recv
         st r0 r3 9
         mov r1 r0
         shr r1 5
-        br zero direct
-        addi r1 -1
-        br zero indirect
-        addi r1 -1
-        br zero direct
-        addi r1 -1
-        br zero indirect
-        addi r1 -1
+        addi r1 -4
         br zero control
+        shl r1 0
+        br negative memory
         addi r1 -1
         br zero repeat
         addi r1 -1
         br zero control
         jmp key
+memory: shl r1 15
+        br zero direct
+        jmp indirect
 
 control:ldi r1 15
         and r1 r0
@@ -305,6 +346,7 @@ indirect:
         and r0 r1
         br nonzero transfer
 response:
+        abort
         ld r2 r3 6
         add r2 r3
         ld r2 r2 16
@@ -324,20 +366,23 @@ transfer:
         and r1 r0
         addi r1 1
         st r1 r3 8
+        st r1 r3 32     ; restore the size without decoding the opcode again
         ldi r1 44
         and r0 r1
-        addi r0 -40
+        addi r0 -36
+        st r0 r3 33     ; zero for *(ptr++)
+        addi r0 -4
         br zero ptr
         ld r0 r3
         ldih r0 2
         jmp cursor
 ptr:    mov r0 r3
 cursor: st r0 r3 10
+        st r0 r3 34     ; restart address for *(ptr) and ptr
 
 byte:   ld r0 r3 9
-        ldi r1 64
-        and r0 r1
-        br nonzero write
+        shl r0 9
+        br negative write
         ld r1 r3 10
         ld r0 r1
         call send
@@ -352,30 +397,35 @@ move:   ld r1 r3 10
         addi r2 -1
         st r2 r3 8
         br nonzero byte
-        ld r0 r3 9
-        ldi r2 44
-        and r0 r2
-        addi r0 -36
-        br nonzero more
+        ld r0 r3 33
+        ld r2 r3 7
+        addi r2 0
+        br zero done
+        addi r2 -1
+        st r2 r3 7
+        ld r2 r3 32
+        st r2 r3 8
+        addi r0 0
+        br zero byte
+        ld r1 r3 34
+        st r1 r3 10
+        jmp byte
+done:   addi r0 0
+        br nonzero keep
         ldih r1 0
         st r1 r3
-more:   ld r1 r3 7
-        addi r1 0
-        br zero done
-        addi r1 -1
-        st r1 r3 7
-        jmp transfer
-done:   ld r0 r3 9
-        ldi r1 64
-        and r0 r1
-        br nonzero fetch2
+keep:   ld r0 r3 9
+        shl r0 9
+        br negative fetch2
 release:wait pin 1 0
         pin 0 release
+        hunt 1 0
 fetch2: jmp fetch
 
 clash:  wait pin 1 0
         pin 0 release
-invalid:ldi r0 1
+invalid:abort
+        ldi r0 1
         st r0 r3 13
 restart:ldi r2 12
 zeros:  wait pin 1 0
@@ -384,7 +434,8 @@ zeros:  wait pin 1 0
         shl r0 15
         br nonzero restart
         dbnz r2 zeros
-sync:   ldi r0 0
+sync:   abort
+        ldi r0 0
         st r0 r3 7
         st r0 r3 15
 space:  wait pin 1 0
@@ -392,5 +443,6 @@ space:  wait pin 1 0
         pins r0
         shl r0 15
         br zero space
+        hunt 1 0
         jmp fetch
 """
