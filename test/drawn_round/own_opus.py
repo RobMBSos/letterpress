@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from chip import DATA  # noqa: E402
 from test import power_up  # noqa: E402
 import tape as keep  # noqa: E402
+import aud  # noqa: E402
 import em4100  # noqa: E402
 import stepper_motor  # noqa: E402
 
@@ -251,3 +252,129 @@ async def em4100_tag(dut, case):
         off = (t - begin) / (period * cycles / 2)
         assert abs(off - round(off)) * cycles / 2 < 0.02, "an edge is not at a half of a bit"
     dut._log.info(f"field {hertz / 1e3:.1f} kHz, {cycles} cycles: {len(levels) // 2} bits")
+
+
+# ---- AUD ------------------------------------------------------------------------------------------------
+
+class Trace:
+    """All outputs P8 to P13 at every change: [(ps, levels of P8 up), ...]."""
+
+    def __init__(self, dut):
+        self.dut, self.log = dut, [(ps(), int(dut.uo_out.value) >> 2)]
+        self.task = cocotb.start_soon(self.record())
+
+    async def record(self):
+        while True:
+            await self.dut.uo_out.value_change
+            await ReadOnly()
+            now = int(self.dut.uo_out.value) >> 2
+            if now != self.log[-1][1]:
+                self.log.append((ps(), now))
+
+
+def probe(log):
+    """What a probe takes at every rise of AUDCK (P8): (/AUDSYNC, nibble), with the limits of the manual (section 27)."""
+    seen, rise, fall, before = [], None, None, log[0][1]
+    for t, now in log[1:]:
+        if before & 62 != now & 62 and rise is not None:
+            assert not (now & 1 and not before & 1), "a wire moves together with the rise of AUDCK"
+            assert 0 <= t - rise <= 40_000, f"a wire moves {(t - rise) / 1e3:.1f} ns after the rise of AUDCK"
+        if now & 1 and not before & 1:
+            if rise is not None and fall is not None:
+                period = t - rise
+                assert 50_000 <= period <= 100_100, f"a clock of {period / 1e3:.1f} ns"
+                assert 0.4 <= (fall - rise) / period <= 0.6, "AUDCK is not 40 to 60 percent high"
+            seen.append((before >> 1 & 1, before >> 2 & 15))
+            rise, fall = t, None
+        elif before & 1 and not now & 1:
+            fall = t
+        before = now
+    return seen
+
+
+def destinations(seen, base):
+    """The branches of a trace, [(address, nibbles)], and how many were interrupted. Every code has to be a legal one."""
+    done, cut, width, got = [], 0, 0, []
+    for sync, nibble in seen:
+        if not sync:
+            assert width and len(got) < width, "a nibble that no command asked for"
+            got.append(nibble)
+            continue
+        if width and len(got) == width:
+            value = base
+            for k, part in enumerate(got):
+                value = value & ~(15 << 4 * k) | part << 4 * k
+            shortest = next(n for n in (1, 2, 4, 8) if value >> 4 * n == base >> 4 * n)
+            assert width == shortest, f"{base:08X} to {value:08X} with {width} nibbles"
+            base = value
+            done.append((value, width))
+        elif width:
+            assert nibble != 3, "the trace rests in the middle of an address"
+            cut += 1
+        assert nibble in (3, 8, 9, 10, 11), f"the code {nibble}"
+        width, got = {3: 0, 8: 1, 9: 2, 10: 4, 11: 8}[nibble], []
+    return done, cut
+
+
+def program_flow(rng, count, base):
+    """Random branches near and far: what the host asks for, and the destinations that have to arrive."""
+    asked, want = [], []
+    for k in range(count):
+        bits = rng.choice((4, 8, 16, 32))
+        address = base & ~((1 << bits) - 1) | rng.getrandbits(bits)
+        pause, cut = rng.choice((0, 0, 1, 7, 60)), rng.choice((0, 0, 0, 1, 2, 3, 7))
+        width = next(n for n in (1, 2, 4, 8) if address >> 4 * n == base >> 4 * n)
+        asked.append((address, pause, cut))
+        if not 0 < cut < width or k == count - 1:
+            want.append((address, width))
+            base = address
+    return asked, want, base
+
+
+@cocotb.test()
+@cocotb.parametrize(mhz=[10, 15])
+async def aud_trace(dut, mhz):
+    """Lists of random branches. The base goes on from one list to the next."""
+    rng, base = draw(f"aud {mhz}"), 0
+    chip = await fresh(dut, aud.parts(clock=8, sync=9, data=(10, 11, 12, 13), mhz=mhz, wrong=WRONG))
+    await chip.run(15)
+    await Timer(60, "us")
+    trace, reel, wanted, cuts, start = Trace(dut), await keep.start(dut), [], 0, 0
+    for turn in range(6):
+        asked, want, after = program_flow(rng, 30, base)
+        await chip.write(DATA, 600, [w for a in asked for w in aud.branch(*a)])
+        await chip.send(3, aud.start(600, len(asked)))
+        assert await answer(chip, 3) == 0
+        got, cut = destinations(probe(trace.log[start:]), base)
+        assert got == want, f"turn {turn}: {len(got)} destinations, {len(want)} were asked for"
+        start, base, wanted, cuts = len(trace.log) - 1, after, wanted + want, cuts + cut
+    await Timer(10, "us")
+    widths = {n: sum(w == n for _, w in wanted) for n in (1, 2, 4, 8)}
+    assert min(widths.values()) and cuts, "the contents do not cover every width"
+    dut._log.info(f"aud at {mhz} MHz: {len(wanted)} destinations, {widths} by nibbles, {cuts} interrupted")
+    wires = {"audck": 10, "naudsync": 11, "audata0": 12, "audata1": 13, "audata2": 14, "audata3": 15}
+    await stop(dut, reel, f"aud_trace {mhz}", [{"stack": [["aud", wires]], "show": "aud", "expect": [f"0x{a:08X}" for a, _ in wanted]}])
+    # a list that does not fit into the streams is refused, and the base stays
+    await chip.write(DATA, 600, [w for _ in range(9) for w in aud.branch(rng.getrandbits(32), 127)])
+    await chip.send(3, aud.start(600, 9))
+    assert await answer(chip, 3) == 1
+    await chip.write(DATA, 600, aud.branch(base ^ 5))
+    await chip.send(3, aud.start(600, 1))
+    assert await answer(chip, 3) == 0
+    await Timer(5, "us")
+    assert destinations(probe(trace.log[start:]), base)[0] == [(base ^ 5, 1)]
+
+
+@cocotb.test()
+async def aud_rest(dut):
+    """The players count blocks with 16 bits. A trace that rests for longer than one round of the count stays at rest."""
+    chip = await fresh(dut, aud.parts(clock=8, sync=9, data=(10, 11, 12, 13), mhz=15))
+    await chip.run(15)
+    await chip.write(DATA, 600, aud.branch(0x12345678))
+    await chip.send(3, aud.start(600, 1))
+    await Timer(100, "us")                      # the status waits, so the program has two places to rest in
+    sync = wire(dut, 9)
+    await Timer(75, "ms")
+    assert await answer(chip, 3) == 0
+    await Timer(75, "ms")
+    assert len(sync.trace) == 1, "something came out"
