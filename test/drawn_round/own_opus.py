@@ -24,6 +24,7 @@ from test import power_up  # noqa: E402
 import tape as keep  # noqa: E402
 import aud  # noqa: E402
 import em4100  # noqa: E402
+import sda2506  # noqa: E402
 import stepper_motor  # noqa: E402
 
 SEED = os.environ.get("SEED", "letterpress")
@@ -378,3 +379,142 @@ async def aud_rest(dut):
     assert await answer(chip, 3) == 0
     await Timer(75, "ms")
     assert len(sync.trace) == 1, "something came out"
+
+
+# ---- SDA 2506 ----------------------------------------------------------------------------------------------
+
+class Memory:
+    """The EEPROM, from pp. 16 to 24 of the data sheet: clock on P8, /CE on P9, D on P2. It checks every time in us."""
+
+    def __init__(self, dut, content):
+        self.dut, self.cells, self.log = dut, list(content), []
+        self.register, self.count = 0, 0
+        self.clock, self.enable, self.d = 0, 1, 1
+        self.moved = {"clock": 0, "enable": 0, "d": 0}
+        self.fell, self.rose, self.reading, self.burning, self.out = 0, 0, None, None, None
+        self.task = cocotb.start_soon(self.run())
+
+    def drive(self, level):
+        self.freed = ps() / 1e6
+        self.out = level                        # D is an open drain on both sides
+        self.dut.ext_oe.value = 0b100 if level == 0 else 0
+
+    async def run(self):
+        self.drive(1)
+        while True:
+            waits = [self.dut.uo_out.value_change, self.dut.bus.value_change]
+            await First(*waits)
+            await ReadOnly()
+            out, d = int(self.dut.uo_out.value), int(self.dut.bus.value) >> 2 & 1
+            clock, enable, now = out >> 2 & 1, out >> 3 & 1, ps() / 1e6
+            ours = int(self.dut.uio_oe.value) >> 2 & 1
+            if d != self.d:
+                self.d, self.moved["d"] = d, now
+                own = self.out == 1 and now - self.freed > 0.001 or ours   # else the memory moved it
+                assert not clock, "D moves while the clock is high"
+                assert self.reading is not None or now - self.fell >= 2.5, "D moves less than 2.5 us after the clock fell"
+                assert not own or now - self.moved["enable"] >= 2.5, "D moves less than 2.5 us after /CE"
+                assert self.burning is None, "D moves during an erase or a write"
+            assert not (ours and self.reading is not None and not enable), "both sides have D"
+            if enable != self.enable:
+                self.enable, self.moved["enable"] = enable, now
+                assert not clock and now - self.fell >= 5, "/CE moves near a clock"
+                if enable and self.burning is not None:
+                    level, begin = self.burning
+                    assert 10_000 <= now - begin <= 20_000, f"an erase or a write of {now - begin:.0f} us"
+                    where, value = self.register >> 8 & 127, self.register & 255
+                    self.cells[where] = 0xFF if level else self.cells[where] & value
+                    self.log.append(("erase", where) if level else ("write", where, value))
+                self.burning = self.reading = None
+                if not enable:
+                    self.selected = d
+                    if not self.register >> 15:
+                        self.reading = 0
+                elif self.out == 0:
+                    await Timer(1, "us")
+                    self.drive(1)
+            if clock != self.clock:
+                self.clock = clock
+                if clock:
+                    assert now - self.fell >= 5, "the clock is low for less than 5 us"
+                    assert now - self.moved["enable"] >= 5, "a clock less than 5 us after /CE"
+                    assert now - self.moved["d"] >= 2.5, "D is not there 2.5 us before the clock"
+                    self.rose = now
+                    if enable:
+                        self.register = self.register >> 1 | d << 15
+                else:
+                    assert 2.5 <= now - self.rose <= 60, "the clock is high for a wrong time"
+                    self.fell = now
+                    if not enable and self.reading is None:
+                        assert d == self.selected and self.burning is None, "a wrong start pulse"
+                        self.burning = (d, now)
+                    elif not enable:
+                        assert self.reading < 8, "more than eight clocks"
+                        bit = self.cells[self.register >> 8 & 127] >> self.reading & 1
+                        self.reading += 1
+                        await Timer(2_500, "ns")
+                        self.drive(bit)
+                        if self.reading == 8:
+                            self.log.append(("read", self.register >> 8 & 127))
+
+
+def eeprom_tape(rate, steps):
+    """What the decoder prints: (operation, address, byte)."""
+    expect = []
+    for what, address, byte in steps:
+        head = [f"addr: {address:02X}", f"CB: 0{int(what != 'read')}"]
+        if what == "read":
+            expect += head + [f"read: {address:02X}", "read", f"{byte:02X}"]
+        elif what == "erase":
+            expect += head + [f"Erase: {address:02X}"]
+        else:
+            expect += head + [f"data: {byte:02X}", f"Write to {address:02X}: {byte:02X}"]
+    wires = {"clk": keep.sent(8), "ce": keep.sent(9), "d": 2}
+    return {"stack": [["sda2506", wires]], "show": "sda2506=cmd:data:warnings", "expect": expect}
+
+
+@cocotb.test()
+@cocotb.parametrize(case=[0, 1])
+async def sda2506_memory(dut, case):
+    """Reads what was there, programs in both ways, erases and writes alone, and reads everything back that was touched."""
+    rng = draw(f"sda2506 {case}")
+    chip = await fresh(dut, sda2506.parts(clock=8, data=2, enable=9, wrong=WRONG))
+    await chip.run(1)
+    await Timer(60, "us")
+    assert int(dut.uo_out.value) >> 2 & 3 == 0b10, "at rest the clock is low and /CE is high"
+    content = [rng.randrange(256) for _ in range(128)]
+    memory, steps = Memory(dut, content), []
+    reel = await keep.start(dut)
+
+    async def read(address):
+        await chip.send(0, sda2506.request(sda2506.READ, address))
+        got = await answer(chip, 0)
+        assert got == content[address], f"address {address:02X}: {got:04X}, the memory has {content[address]:02X}"
+        steps.append(("read", address, got))
+
+    places = rng.sample(range(128), 4) + [0, 127]
+    for address in places:
+        await read(address)
+    kinds = [(sda2506.PROGRAM, 1, 1), (sda2506.PROGRAM_TWICE, 1, 1)] if case else [(sda2506.ERASE, 1, 0), (sda2506.WRITE, 0, 1), (sda2506.PROGRAM, 1, 1)]
+    for (kind, erase, write), address in zip(kinds, places):
+        byte = rng.randrange(256)
+        await chip.send(0, sda2506.request(kind, address))
+        await chip.send(0, byte)
+        assert await answer(chip, 0) == sda2506.DONE
+        if erase:
+            content[address] = 0xFF
+            steps.append(("erase", address, None))
+        if write:
+            content[address] &= byte
+            steps.append(("write", address, byte))
+        await read(address)
+        await read((address + 1) % 128)
+    await chip.send(0, sda2506.request(5, 0))
+    assert await answer(chip, 0) == sda2506.REFUSED
+    await Timer(20, "us")
+    if memory.task.done():
+        memory.task.result()
+    assert memory.cells == content, "the memory has something else than the host thinks"
+    assert [step[0] for step in steps] == [entry[0] for entry in memory.log]
+    dut._log.info(f"sda2506: {len(steps)} operations")
+    await stop(dut, reel, f"sda2506 {case}", [eeprom_tape(800_000, steps)], every=75)
