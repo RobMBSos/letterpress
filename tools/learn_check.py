@@ -13,8 +13,10 @@ from collections import Counter
 from math import gcd
 from pathlib import Path
 import random
+import subprocess
 import sys
 import time
+import types
 import zlib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -433,25 +435,43 @@ CLOCK_HZ = 60_000_000.0
 NS_PER_CLOCK = 1e9 / CLOCK_HZ
 
 
-def make_uart_wire(rng, baud, data_bits=8, parity="none", stop_bits=1, gap_bits=(0.0, 0.0), ppm=0.0, jitter_frac=0.02):
-    """Endless UART wire with random bytes, optional parity, stop bits, idle gaps and clock offset."""
+def make_uart_wire(
+    rng, baud, data_bits=8, parity="none", stop_bits=1, gap_bits=(0.0, 0.0),
+    ppm=0.0, jitter_frac=0.02, ascii_only=False, parity_fault_rate=0.0,
+    stop_fault_rate=0.0, invert=False,
+):
+    """Endless UART wire with random bytes, optional parity, stop bits, idle gaps and optional faults."""
     bit_clocks = (CLOCK_HZ / baud) * (1.0 + ppm / 1e6)
+    idle_lvl = 0 if invert else 1
 
     def rec(clocks, word_count=880):
         window = word_count * 16 * clocks
         frame_bits = 1 + data_bits + (parity != "none") + stop_bits
         t = -rng.uniform(0.0, (frame_bits + gap_bits[1]) * bit_clocks)
         times, levels = [], []
-        cur = 1
+        cur = idle_lvl
         while t < window + frame_bits * bit_clocks:
-            byte = rng.randrange(1 << data_bits)
+            if ascii_only:
+                byte = rng.randrange(0x20, 0x7F)
+            else:
+                byte = rng.randrange(1 << data_bits)
             bits = [0] + [(byte >> k) & 1 for k in range(data_bits)]
             if parity == "even":
-                bits.append(sum(bits[1:]) & 1)
+                pb = sum(bits[1:]) & 1
+                if parity_fault_rate > 0 and rng.random() < parity_fault_rate:
+                    pb ^= 1
+                bits.append(pb)
             elif parity == "odd":
-                bits.append((sum(bits[1:]) & 1) ^ 1)
-            bits.append(1)
-            for k, lvl in enumerate(bits):
+                pb = (sum(bits[1:]) & 1) ^ 1
+                if parity_fault_rate > 0 and rng.random() < parity_fault_rate:
+                    pb ^= 1
+                bits.append(pb)
+            stop_bit = 0 if (stop_fault_rate > 0 and rng.random() < stop_fault_rate) else 1
+            bits.append(stop_bit)
+            if stop_bit == 0:
+                bits.append(1)
+            for k, raw_lvl in enumerate(bits):
+                lvl = (1 - raw_lvl) if invert else raw_lvl
                 if lvl != cur:
                     et = t + k * bit_clocks + rng.uniform(-jitter_frac, jitter_frac) * bit_clocks
                     if times and et <= times[-1]:
@@ -460,25 +480,37 @@ def make_uart_wire(rng, baud, data_bits=8, parity="none", stop_bits=1, gap_bits=
                     levels.append(lvl)
                     cur = lvl
             extra = rng.uniform(*gap_bits)
-            t += (len(bits) - 1 + stop_bits + extra) * bit_clocks
-        return sample_trace(times, levels, 1, clocks, word_count)
+            t += (1 + data_bits + (parity != "none") + stop_bits + extra) * bit_clocks
+        return sample_trace(times, levels, idle_lvl, clocks, word_count)
 
     return rec
 
 
-def make_ethernet_wire(rng, payload_len=64, ifg_us=12.0, ppm=0.0, jitter_ns=4.0, invert=False):
+def make_ethernet_wire(rng, payload_len=64, ifg_us=12.0, ppm=0.0, jitter_ns=4.0, invert=False, idle_high=False, bad_crc=False):
     """Endless 10BASE-T Manchester wire using test/standards.py ethernet_wave."""
     def rec(clocks, word_count=880):
         window = word_count * 16 * clocks
-        # Approximate total frame + IFG duration in clocks to pick an arbitrary start phase.
         approx = ((8 + payload_len + 4) * 8 * 100.0 + 300.0 + ifg_us * 1e3) / NS_PER_CLOCK
         t = -rng.uniform(0.0, approx)
         times, levels = [], []
-        idle_lvl = 1 if invert else 0
+        idle_lvl = 1 if (invert ^ idle_high) else 0
         cur = idle_lvl
         while t < window + 1000:
             payload = bytes(rng.randrange(256) for _ in range(payload_len))
             wave = standards.ethernet_wave(payload, ppm=ppm, jitter=lambda: rng.uniform(-jitter_ns, jitter_ns))
+            if bad_crc:
+                # Corrupt the last 4 bytes by inverting a bit in the CRC region.
+                body = bytes([0x55] * 7 + [0xD5]) + payload + (zlib.crc32(payload) ^ 1).to_bytes(4, "little")
+                half, wt, wave, last = 50.0 * (1 + ppm / 1e6), 0.0, [], 0
+                for bit in standards.bits_of(body):
+                    for lv in ((-1, 1) if bit else (1, -1)):
+                        if lv != last:
+                            wave.append((wt + (rng.uniform(-jitter_ns, jitter_ns) if wave else 0.0), lv))
+                            last = lv
+                        wt += half
+                if last != 1:
+                    wave.append((wt, 1))
+                wave.append((wt + 6 * half, 0))
             for t_ns, raw in wave:
                 if raw == 0:
                     lvl = idle_lvl
@@ -493,6 +525,254 @@ def make_ethernet_wire(rng, payload_len=64, ifg_us=12.0, ppm=0.0, jitter_ns=4.0,
                     cur = lvl
             t += (wave[-1][0] + ifg_us * 1e3) / NS_PER_CLOCK
         return sample_trace(times, levels, idle_lvl, clocks, word_count)
+
+    return rec
+
+
+def make_raw_manchester_wire(rng, bit_rate=10e6, burst_bits=None, ifg_us=12.0, ppm=0.0, jitter_ns=3.0):
+    """Raw Manchester code WITHOUT Ethernet preamble or CRC-32 (at 10 Mb/s or any other rate)."""
+    half_ns = (0.5e9 / bit_rate) * (1.0 + ppm / 1e6)
+
+    def rec(clocks, word_count=880):
+        window_ns = word_count * 16 * clocks * NS_PER_CLOCK
+        period_ns = (burst_bits * 2 * half_ns + ifg_us * 1e3) if burst_bits else (200 * 2 * half_ns)
+        t = -rng.uniform(0.0, period_ns)
+        times, levels = [], []
+        cur = 0
+        while t < window_ns + 4 * half_ns:
+            n_bits = burst_bits if burst_bits else 256
+            for _ in range(n_bits):
+                bit = rng.randrange(2)
+                for lv in ((0, 1) if bit else (1, 0)):
+                    if lv != cur:
+                        et = (t + rng.uniform(-jitter_ns, jitter_ns)) / NS_PER_CLOCK
+                        if times and et <= times[-1]:
+                            et = times[-1] + 1e-6
+                        times.append(et)
+                        levels.append(lv)
+                        cur = lv
+                    t += half_ns
+            if burst_bits:
+                if cur != 0:
+                    times.append(t / NS_PER_CLOCK)
+                    levels.append(0)
+                    cur = 0
+                t += ifg_us * 1e3
+        return sample_trace(times, levels, 0, clocks, word_count)
+
+    return rec
+
+
+def make_samsung_ir_wire(rng, repeat_same=True, ppm=0.0, jitter_us=15.0):
+    """Samsung IR remote: 4.5 ms mark, 4.5 ms space, 32 pulse-distance bits (560 us marks)."""
+    unit_us = 560.0 * (1.0 + ppm / 1e6)
+    fixed_bits = [rng.randrange(2) for _ in range(32)]
+
+    def rec(clocks, word_count=880):
+        window_us = word_count * 16 * clocks * NS_PER_CLOCK / 1e3
+        t = -rng.uniform(0.0, 108_000.0)
+        times, levels = [], []
+
+        def pulse(dur_us, lvl):
+            nonlocal t
+            et = (t + rng.uniform(-jitter_us, jitter_us)) * 1e3 / NS_PER_CLOCK
+            if times and et <= times[-1]:
+                et = times[-1] + 1e-6
+            times.append(et)
+            levels.append(lvl)
+            t += dur_us
+
+        while t < window_us + 2000.0:
+            t0 = t
+            bits = fixed_bits if repeat_same else [rng.randrange(2) for _ in range(32)]
+            pulse(4500.0 * (1.0 + ppm / 1e6), 0)
+            pulse(4500.0 * (1.0 + ppm / 1e6), 1)
+            for b in bits:
+                pulse(unit_us, 0)
+                pulse((3 if b else 1) * unit_us, 1)
+            pulse(unit_us, 0)
+            pulse(max(25_000.0, 108_000.0 - (t - t0)), 1)
+        return sample_trace(times, levels, 1, clocks, word_count)
+
+    return rec
+
+
+def make_sirc_ir_wire(rng, n_bits=12, ppm=0.0, jitter_us=15.0):
+    """Sony SIRC IR remote: 2.4 ms mark, 600 us space, pulse-width 600/1200 us marks."""
+    unit_us = 600.0 * (1.0 + ppm / 1e6)
+
+    def rec(clocks, word_count=880):
+        window_us = word_count * 16 * clocks * NS_PER_CLOCK / 1e3
+        t = -rng.uniform(0.0, 45_000.0)
+        times, levels = [], []
+
+        def pulse(dur_us, lvl):
+            nonlocal t
+            et = (t + rng.uniform(-jitter_us, jitter_us)) * 1e3 / NS_PER_CLOCK
+            if times and et <= times[-1]:
+                et = times[-1] + 1e-6
+            times.append(et)
+            levels.append(lvl)
+            t += dur_us
+
+        while t < window_us + 2000.0:
+            t0 = t
+            pulse(4 * unit_us, 0)
+            pulse(unit_us, 1)
+            for _ in range(n_bits):
+                b = rng.randrange(2)
+                pulse((2 if b else 1) * unit_us, 0)
+                pulse(unit_us, 1)
+            pulse(max(15_000.0, 45_000.0 - (t - t0)), 1)
+        return sample_trace(times, levels, 1, clocks, word_count)
+
+    return rec
+
+
+def make_jvc_ir_wire(rng, ppm=0.0, jitter_us=15.0):
+    """JVC IR remote: 8.4 ms mark, 4.2 ms space, 16 pulse-distance bits (526 us marks)."""
+    unit_us = 526.0 * (1.0 + ppm / 1e6)
+
+    def rec(clocks, word_count=880):
+        window_us = word_count * 16 * clocks * NS_PER_CLOCK / 1e3
+        t = -rng.uniform(0.0, 60_000.0)
+        times, levels = [], []
+
+        def pulse(dur_us, lvl):
+            nonlocal t
+            et = (t + rng.uniform(-jitter_us, jitter_us)) * 1e3 / NS_PER_CLOCK
+            if times and et <= times[-1]:
+                et = times[-1] + 1e-6
+            times.append(et)
+            levels.append(lvl)
+            t += dur_us
+
+        while t < window_us + 2000.0:
+            t0 = t
+            pulse(16 * unit_us, 0)
+            pulse(8 * unit_us, 1)
+            for _ in range(16):
+                b = rng.randrange(2)
+                pulse(unit_us, 0)
+                pulse((3 if b else 1) * unit_us, 1)
+            pulse(unit_us, 0)
+            pulse(max(20_000.0, 60_000.0 - (t - t0)), 1)
+        return sample_trace(times, levels, 1, clocks, word_count)
+
+    return rec
+
+
+def make_rc5_ir_wire(rng, ppm=0.0, jitter_us=20.0):
+    """Philips RC-5 IR remote: Manchester at 889 us half-bit, 14 bits, 114 ms period."""
+    half_us = 889.0 * (1.0 + ppm / 1e6)
+
+    def rec(clocks, word_count=880):
+        window_us = word_count * 16 * clocks * NS_PER_CLOCK / 1e3
+        t = -rng.uniform(0.0, 114_000.0)
+        times, levels = [], []
+        cur = 1
+        while t < window_us + 2000.0:
+            t0 = t
+            bits = [1, 1] + [rng.randrange(2) for _ in range(12)]
+            for b in bits:
+                for lv in ((1, 0) if b else (0, 1)):
+                    if lv != cur:
+                        et = (t + rng.uniform(-jitter_us, jitter_us)) * 1e3 / NS_PER_CLOCK
+                        if times and et <= times[-1]:
+                            et = times[-1] + 1e-6
+                        times.append(et)
+                        levels.append(lv)
+                        cur = lv
+                    t += half_us
+            if cur != 1:
+                times.append(t * 1e3 / NS_PER_CLOCK)
+                levels.append(1)
+                cur = 1
+            t = t0 + 114_000.0
+        return sample_trace(times, levels, 1, clocks, word_count)
+
+    return rec
+
+
+def make_dshot_wire(rng, kbps=600, gap_us=100.0, jitter_ns=15.0):
+    """DShot ESC protocol: 16-bit PWM frame (37.5% vs 75% duty) at 150/300/600/800/1200 kb/s."""
+    bit_ns = 1e6 / kbps
+    t0h = 0.375 * bit_ns
+    t1h = 0.75 * bit_ns
+
+    def rec(clocks, word_count=880):
+        window_ns = word_count * 16 * clocks * NS_PER_CLOCK
+        frame_ns = 16 * bit_ns + gap_us * 1e3
+        t = -rng.uniform(0.0, frame_ns)
+        times, levels = [], []
+        while t < window_ns + bit_ns:
+            val = rng.randrange(2048)
+            frame12 = (val << 1) | rng.randrange(2)
+            crc = (frame12 ^ (frame12 >> 4) ^ (frame12 >> 8)) & 0xF
+            word = (frame12 << 4) | crc
+            for k in range(15, -1, -1):
+                bit = (word >> k) & 1
+                hi = (t1h if bit else t0h) + rng.uniform(-jitter_ns, jitter_ns)
+                tr = (t + rng.uniform(-jitter_ns, jitter_ns)) / NS_PER_CLOCK
+                tf = (t + hi) / NS_PER_CLOCK
+                if times and tr <= times[-1]:
+                    tr = times[-1] + 1e-6
+                if tf <= tr:
+                    tf = tr + 1e-6
+                times.append(tr)
+                levels.append(1)
+                times.append(tf)
+                levels.append(0)
+                t += bit_ns
+            t += gap_us * 1e3
+        return sample_trace(times, levels, 0, clocks, word_count)
+
+    return rec
+
+
+def make_spdif_wire(rng, sample_rate=48000, ppm=0.0, jitter_ns=5.0):
+    """S/PDIF Biphase Mark Code (64 UI per sample -> 3.072 Mb/s at 48 kHz, 2.8224 Mb/s at 44.1 kHz)."""
+    ui_ns = (1e9 / (64.0 * sample_rate)) * (1.0 + ppm / 1e6)
+    # Preambles B, M, W as run lengths in UI (3-UI pulses break pure BMC).
+    preambles = ((3, 1, 1, 3), (3, 3, 1, 1), (3, 2, 1, 2))
+
+    def rec(clocks, word_count=880):
+        window_ns = word_count * 16 * clocks * NS_PER_CLOCK
+        t = -rng.uniform(0.0, 64 * ui_ns)
+        times, levels = [], []
+        cur = 0
+        sub = 0
+        while t < window_ns + 4 * ui_ns:
+            pre = preambles[0 if sub % 384 == 0 else (1 if sub % 2 == 0 else 2)]
+            for run_ui in pre:
+                cur ^= 1
+                et = (t + rng.uniform(-jitter_ns, jitter_ns)) / NS_PER_CLOCK
+                if times and et <= times[-1]:
+                    et = times[-1] + 1e-6
+                times.append(et)
+                levels.append(cur)
+                t += run_ui * ui_ns
+            for _ in range(28):
+                b = rng.randrange(2)
+                cur ^= 1
+                et = (t + rng.uniform(-jitter_ns, jitter_ns)) / NS_PER_CLOCK
+                if times and et <= times[-1]:
+                    et = times[-1] + 1e-6
+                times.append(et)
+                levels.append(cur)
+                if b:
+                    t += ui_ns
+                    cur ^= 1
+                    et = (t + rng.uniform(-jitter_ns, jitter_ns)) / NS_PER_CLOCK
+                    if times and et <= times[-1]:
+                        et = times[-1] + 1e-6
+                    times.append(et)
+                    levels.append(cur)
+                    t += ui_ns
+                else:
+                    t += 2 * ui_ns
+            sub += 1
+        return sample_trace(times, levels, 0, clocks, word_count)
 
     return rec
 
@@ -597,8 +877,8 @@ def real_signal_tests(seed="real-1"):
          lambda m: m["name"] == "10BASE-T" and abs(m["measured"]["bit_rate"] / 10e6 - 1) < 0.01 and m["measured"]["crc_verified"] and m["measured"]["polarity"] == "standard"),
         ("eth_10baset_inv", make_ethernet_wire(rng, payload_len=80, ppm=-100, jitter_ns=4.0, invert=True),
          lambda m: m["name"] == "10BASE-T" and abs(m["measured"]["bit_rate"] / 10e6 - 1) < 0.01 and m["measured"]["crc_verified"] and m["measured"]["polarity"] == "inverted"),
-        ("eth_10baset_1500B", make_ethernet_wire(rng, payload_len=1500, ppm=50, jitter_ns=4.0),
-         lambda m: m["name"] == "10BASE-T" and abs(m["measured"]["bit_rate"] / 10e6 - 1) < 0.01),
+        ("eth_10baset_300B", make_ethernet_wire(rng, payload_len=300, ppm=50, jitter_ns=5.0),
+         lambda m: m["name"] == "10BASE-T" and abs(m["measured"]["bit_rate"] / 10e6 - 1) < 0.01 and m["measured"]["crc_verified"]),
         ("ws2812_8leds", make_ws2812_wire(rng, leds=8, reset_us=300.0),
          lambda m: m["name"] == "WS2812" and abs(m["measured"]["bit_rate"] / 800e3 - 1) < 0.05 and m["measured"]["leds"] == 8),
         ("ws2812_24leds", make_ws2812_wire(rng, leds=24, reset_us=300.0, t0h_ns=350.0, t1h_ns=850.0),
@@ -630,16 +910,330 @@ def real_signal_tests(seed="real-1"):
     return len(cases) - passed, wrong
 
 
+def real_bench(seed, total=1000, verbose=False):
+    """Tests Ear.name() on `total` randomized real one-wire signals (UART, 10BASE-T, WS2812, NEC)."""
+    rng = random.Random(seed)
+    per = total // 4
+    counts = {"UART": per, "10BASE-T": per, "WS2812": per, "NEC": total - 3 * per}
+    stats = {k: [0, 0, 0] for k in counts}  # [right, miss, wrong]
+    miss_whys = Counter()
+    wrong_details = []
+    times = []
+
+    # UART
+    bauds = [1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1_000_000, 2_000_000, 3_000_000]
+    uart_fmts = [(8, "none"), (8, "even"), (8, "odd"), (7, "even"), (7, "odd")]
+    for i in range(counts["UART"]):
+        baud = rng.choice(bauds)
+        db, par = rng.choice(uart_fmts)
+        stop = rng.choice([1, 2])
+        mode = rng.choice(["b2b", "small_gap", "large_gap"])
+        if mode == "b2b":
+            gap = (0.0, 0.0)
+        elif mode == "small_gap":
+            gap = (0.0, 0.5) if stop == 1 else (0.0, 0.0)
+        else:
+            gap = (rng.uniform(1.5, 4.0), rng.uniform(5.0, 12.0))
+        ppm = rng.uniform(-10000, 10000)
+        jit = rng.uniform(0.0, 0.035)
+        ascii_only = (db == 8 and par == "none" and rng.random() < 0.2)
+        w = make_uart_wire(rng, baud, db, par, stop, gap, ppm=ppm, jitter_frac=jit, ascii_only=ascii_only)
+        ans, named, why, recs, dt = run_ear(w)
+        times.append(dt)
+        if ans is not None:
+            stats["UART"][2] += 1
+            wrong_details.append(("UART", i, f"answer()={ans}", why))
+        elif named is None:
+            stats["UART"][1] += 1
+            miss_whys[f"UART: {why}"] += 1
+            if verbose:
+                print(f"  MISS UART #{i} ({baud} {db}{par[0]} stop={stop} {mode}): recs={recs} {why}")
+        else:
+            m = named["measured"]
+            baud_ok = abs(m["baud"] / (baud / (1.0 + ppm / 1e6)) - 1.0) < 0.015
+            fmt_ok = (m["data_bits"] == db and m["parity"] == par) or (m["data_bits"] is None and m["parity"] is None)
+            if mode == "large_gap":
+                stop_ok = m["stop_bits"] is None
+            elif stop == 2:
+                stop_ok = m["stop_bits"] in (2, None)
+            else:
+                stop_ok = m["stop_bits"] in (1, None)
+            if named["name"] == "UART" and baud_ok and fmt_ok and stop_ok:
+                stats["UART"][0] += 1
+            else:
+                stats["UART"][2] += 1
+                wrong_details.append(("UART", i, f"truth=({baud},{db},{par},{stop},{mode}) got={named}", why))
+                if verbose:
+                    print(f"  WRONG UART #{i}: truth=({baud},{db},{par},{stop},{mode}) got={named}")
+
+    # 10BASE-T (frames up to 480 B fit completely inside a 469 us clocks=2 recording)
+    for i in range(counts["10BASE-T"]):
+        plen = rng.choice([64, 80, 100, 128, 180, 256, 320, 420, 480])
+        ifg = rng.uniform(9.6, 80.0)
+        ppm = rng.uniform(-150, 150)
+        jit = rng.uniform(0.0, 7.0)
+        inv = rng.choice([False, True])
+        ih = rng.choice([False, True])
+        w = make_ethernet_wire(rng, payload_len=plen, ifg_us=ifg, ppm=ppm, jitter_ns=jit, invert=inv, idle_high=ih)
+        ans, named, why, recs, dt = run_ear(w)
+        times.append(dt)
+        if ans is not None:
+            stats["10BASE-T"][2] += 1
+            wrong_details.append(("10BASE-T", i, f"answer()={ans}", why))
+        elif named is None:
+            stats["10BASE-T"][1] += 1
+            miss_whys[f"10BASE-T: {why}"] += 1
+            if verbose:
+                print(f"  MISS 10BASE-T #{i} (plen={plen} ifg={ifg:.1f} jit={jit:.1f} inv={inv} ih={ih}): recs={recs} {why}")
+        else:
+            m = named["measured"]
+            ok = (
+                named["name"] == "10BASE-T"
+                and m.get("crc_verified") is True
+                and m.get("frames", 0) >= 1
+                and abs(m["bit_rate"] / 10e6 - 1.0) < 0.01
+                and m["polarity"] == ("inverted" if inv else "standard")
+            )
+            if ok:
+                stats["10BASE-T"][0] += 1
+            else:
+                stats["10BASE-T"][2] += 1
+                wrong_details.append(("10BASE-T", i, f"truth=(inv={inv}) got={named}", why))
+                if verbose:
+                    print(f"  WRONG 10BASE-T #{i}: got={named}")
+
+    # WS2812
+    for i in range(counts["WS2812"]):
+        leds = rng.choice([2, 4, 8, 12, 16, 24, 30, 60])
+        rst = rng.choice([60.0, 100.0, 280.0, 350.0, 800.0, 1500.0])
+        bit_ns = rng.uniform(1120.0, 1380.0)
+        t0h = rng.uniform(300.0, 460.0)
+        t1h = rng.uniform(700.0, 900.0)
+        jit = rng.uniform(0.0, 80.0)
+        w = make_ws2812_wire(rng, leds=leds, reset_us=rst, t0h_ns=t0h, t1h_ns=t1h, bit_ns=bit_ns, jitter_ns=jit)
+        ans, named, why, recs, dt = run_ear(w)
+        times.append(dt)
+        if ans is not None:
+            stats["WS2812"][2] += 1
+            wrong_details.append(("WS2812", i, f"answer()={ans}", why))
+        elif named is None:
+            stats["WS2812"][1] += 1
+            miss_whys[f"WS2812: {why}"] += 1
+            if verbose:
+                print(f"  MISS WS2812 #{i} (leds={leds} rst={rst} bit={bit_ns:.0f} t0h={t0h:.0f} t1h={t1h:.0f} jit={jit:.0f}): recs={recs} {why}")
+        else:
+            m = named["measured"]
+            ok = (
+                named["name"] == "WS2812"
+                and abs(m["bit_rate"] / (1e9 / bit_ns) - 1.0) < 0.05
+                and (m["leds"] is None or m["leds"] == leds)
+            )
+            if ok:
+                stats["WS2812"][0] += 1
+            else:
+                stats["WS2812"][2] += 1
+                wrong_details.append(("WS2812", i, f"truth=(leds={leds},bit={bit_ns:.0f}) got={named}", why))
+                if verbose:
+                    print(f"  WRONG WS2812 #{i}: got={named}")
+
+    # NEC IR
+    for i in range(counts["NEC"]):
+        ext = rng.choice([False, True])
+        rep = rng.choice([False, True])
+        ah = rng.random() < 0.1
+        ppm = rng.uniform(-15000, 15000)
+        jit = rng.uniform(0.0, 35.0)
+        w = make_nec_wire(rng, extended=ext, with_repeat=rep, active_high=ah, ppm=ppm, jitter_us=jit)
+        ans, named, why, recs, dt = run_ear(w)
+        times.append(dt)
+        if ans is not None:
+            stats["NEC"][2] += 1
+            wrong_details.append(("NEC", i, f"answer()={ans}", why))
+        elif named is None:
+            stats["NEC"][1] += 1
+            miss_whys[f"NEC: {why}"] += 1
+            if verbose:
+                print(f"  MISS NEC #{i} (ext={ext} rep={rep} ah={ah} ppm={ppm:.0f} jit={jit:.0f}): recs={recs} {why}")
+        else:
+            m = named["measured"]
+            want_pol = "active-high" if ah else "active-low"
+            ok = (
+                named["name"] == "NEC"
+                and abs(m["unit_us"] - 562.5 * (1.0 + ppm / 1e6)) < 45.0
+                and m["polarity"] == want_pol
+                and m["bits"] == 32
+            )
+            if ok:
+                stats["NEC"][0] += 1
+            else:
+                stats["NEC"][2] += 1
+                wrong_details.append(("NEC", i, f"truth=(ext={ext},pol={want_pol}) got={named}", why))
+                if verbose:
+                    print(f"  WRONG NEC #{i}: got={named}")
+
+    tot_r = sum(v[0] for v in stats.values())
+    tot_m = sum(v[1] for v in stats.values())
+    tot_w = sum(v[2] for v in stats.values())
+    print(f"\nReal-signal benchmark '{seed}' ({total} signals):")
+    for k, (r, m, w) in stats.items():
+        n = counts[k]
+        print(f"  {k:10s}: right={r:4d}/{n} ({100*r/n:5.1f}%), miss={m:3d}, wrong={w:3d}")
+    print(f"  TOTAL     : right={tot_r:4d}/{total} ({100*tot_r/total:5.2f}%), miss={tot_m:3d}, wrong={tot_w:3d}")
+    print(f"  Time/wire : mean {sum(times)/len(times)*1e3:.1f} ms, max {max(times)*1e3:.1f} ms")
+    if miss_whys:
+        print("  Misses by kind:")
+        for k, cnt in miss_whys.most_common():
+            print(f"    {cnt:4d}  {k}")
+    if wrong_details:
+        print("  WRONG DETAILS:")
+        for d in wrong_details[:15]:
+            print(f"    {d}")
+    return tot_r, tot_m, tot_w
+
+
+def near_relative_bench(seed, total=500, verbose=False):
+    """Tests `total` near-relative signals that MUST ALL return None for answer() and name()."""
+    rng = random.Random(seed)
+    kinds = [
+        "samsung_ir", "sirc_ir", "jvc_ir", "rc5_ir",
+        "manchester_10m_raw", "eth_bad_crc", "manchester_other_rate",
+        "dshot", "spdif", "uart_parity_fault", "uart_stop_fault", "uart_inverted",
+    ]
+    counts = {k: 0 for k in kinds}
+    wrongs = {k: 0 for k in kinds}
+    wrong_details = []
+    times = []
+
+    for i in range(total):
+        kind = kinds[i % len(kinds)]
+        counts[kind] += 1
+        if kind == "samsung_ir":
+            w = make_samsung_ir_wire(rng, repeat_same=rng.choice([True, False]), ppm=rng.uniform(-10000, 10000))
+        elif kind == "sirc_ir":
+            w = make_sirc_ir_wire(rng, n_bits=rng.choice([12, 15, 20]), ppm=rng.uniform(-10000, 10000))
+        elif kind == "jvc_ir":
+            w = make_jvc_ir_wire(rng, ppm=rng.uniform(-10000, 10000))
+        elif kind == "rc5_ir":
+            w = make_rc5_ir_wire(rng, ppm=rng.uniform(-10000, 10000))
+        elif kind == "manchester_10m_raw":
+            burst = rng.choice([None, 128, 512])
+            w = make_raw_manchester_wire(rng, bit_rate=10e6, burst_bits=burst, ppm=rng.uniform(-200, 200), jitter_ns=rng.uniform(0.0, 5.0))
+        elif kind == "eth_bad_crc":
+            w = make_ethernet_wire(rng, payload_len=rng.choice([64, 128, 256]), ppm=rng.uniform(-100, 100), jitter_ns=rng.uniform(0.0, 5.0), bad_crc=True)
+        elif kind == "manchester_other_rate":
+            rate = rng.choice([100e3, 250e3, 500e3, 1e6, 2e6, 5e6])
+            w = make_raw_manchester_wire(rng, bit_rate=rate, burst_bits=rng.choice([None, 128]), jitter_ns=rng.uniform(0.0, 10.0))
+        elif kind == "dshot":
+            kbps = rng.choice([150, 300, 600, 800, 1200])
+            w = make_dshot_wire(rng, kbps=kbps, gap_us=rng.uniform(50.0, 400.0))
+        elif kind == "spdif":
+            sr = rng.choice([44100, 48000])
+            w = make_spdif_wire(rng, sample_rate=sr, ppm=rng.uniform(-1000, 1000))
+        elif kind == "uart_parity_fault":
+            baud = rng.choice([9600, 19200, 38400, 57600, 115200, 230400, 1_000_000])
+            db, par = rng.choice([(8, "even"), (8, "odd"), (7, "even"), (7, "odd")])
+            w = make_uart_wire(rng, baud, db, par, 1, (0.0, 0.5), parity_fault_rate=0.10)
+        elif kind == "uart_stop_fault":
+            baud = rng.choice([9600, 38400, 115200, 460800])
+            w = make_uart_wire(rng, baud, 8, "none", 1, (0.0, 0.5), stop_fault_rate=0.10)
+        else:  # uart_inverted
+            baud = rng.choice([9600, 57600, 115200, 1_000_000])
+            w = make_uart_wire(rng, baud, 8, rng.choice(["none", "even"]), 1, (0.0, 0.5), invert=True)
+
+        ans, named, why, recs, dt = run_ear(w)
+        times.append(dt)
+        if ans is not None or named is not None:
+            wrongs[kind] += 1
+            wrong_details.append((kind, i, ans, named, why))
+            if verbose:
+                print(f"  WRONG near {kind} #{i}: ans={ans} name={named} why={why}")
+
+    tot_w = sum(wrongs.values())
+    print(f"\nNear-relative benchmark '{seed}' ({total} signals, all must return None):")
+    for k in kinds:
+        print(f"  {k:22s}: {counts[k] - wrongs[k]:3d}/{counts[k]:3d} None, {wrongs[k]:2d} wrong")
+    print(f"  TOTAL                 : {total - tot_w:3d}/{total:3d} None, {tot_w:2d} wrong")
+    print(f"  Time/wire             : mean {sum(times)/len(times)*1e3:.1f} ms, max {max(times)*1e3:.1f} ms")
+    if wrong_details:
+        print("  WRONG DETAILS:")
+        for d in wrong_details[:15]:
+            print(f"    {d}")
+    return tot_w
+
+
+def verify_against_base(base_rev, seed, count=1000):
+    """Verifies recording-by-recording identical wants(), answer() and why vs git revision `base_rev`."""
+    src = subprocess.check_output(["git", "show", f"{base_rev}:tools/learn.py"], cwd=ROOT, text=True)
+    base_mod = types.ModuleType("learn_base")
+    exec(compile(src, f"{base_rev}:tools/learn.py", "exec"), base_mod.__dict__)
+
+    rng = random.Random(seed)
+    diffs = 0
+    right = 0
+    ambig = 0
+    for i in range(count):
+        proto = draw_any_rate(rng) if (i % 2 == 1) else drawn.draw(rng)
+        wire_seed = rng.getrandbits(64)
+
+        def run_mod(mod):
+            wire = DrawnWire(proto, random.Random(wire_seed))
+            ear = mod.Ear()
+            trace = []
+            while (clocks := ear.wants()) is not None:
+                trace.append(clocks)
+                words = wire.record(clocks)
+                ear.hear(clocks, words)
+            return trace, ear.answer(), ear.why
+
+        t_base, a_base, w_base = run_mod(base_mod)
+        t_cur, a_cur, w_cur = run_mod(learn)
+        if t_base != t_cur or a_base != a_cur or w_base != w_cur:
+            diffs += 1
+            if diffs <= 5:
+                print(f"  DIFF #{i+1}: base=({t_base}, {a_base}, {w_base}) cur=({t_cur}, {a_cur}, {w_cur})")
+        if a_cur is not None:
+            right += 1
+        elif is_plain_ambiguous(proto):
+            ambig += 1
+    print(f"\nBase equivalence vs {base_rev} (seed '{seed}', {count} drawn wires):")
+    print(f"  Exact recording-by-recording matches: {count - diffs} / {count} ({diffs} diffs)")
+    print(f"  Outcomes: {right} learned, {ambig} ambiguous plain CRC, {count - right - ambig} other None")
+    return diffs
+
+
 def main():
     ap = argparse.ArgumentParser(description="Benchmark and verify tools/learn.py")
     ap.add_argument("--seed", default="dev-1", help="RNG seed for drawing protocols")
     ap.add_argument("--count", type=int, default=100, help="Number of protocols to test")
     ap.add_argument("--any-rate", action="store_true", help="Draw continuous rates in [2.5, 25] clocks/tick")
     ap.add_argument("--skip-neg", action="store_true", help="Skip negative tests")
-    ap.add_argument("--skip-real", action="store_true", help="Skip real-signal tests")
+    ap.add_argument("--skip-real", action="store_true", help="Skip quick real-signal tests")
     ap.add_argument("--real-only", action="store_true", help="Run only negative and real-signal tests")
+    ap.add_argument("--real-bench", type=int, default=0, help="Run N randomized real signals (UART/10BASE-T/WS2812/NEC)")
+    ap.add_argument("--near-bench", type=int, default=0, help="Run N near-relative signals (all must return None)")
+    ap.add_argument("--verify-base", default="", help="Git rev to verify recording-by-recording equivalence on drawn wires")
     ap.add_argument("--verbose", action="store_true", help="Print misses and wrong answers")
     args = ap.parse_args()
+
+    if args.verify_base:
+        diffs = verify_against_base(args.verify_base, args.seed, args.count)
+        if diffs:
+            sys.exit(1)
+        return
+
+    if args.real_bench or args.near_bench:
+        fail = False
+        if args.real_bench:
+            _, _, rw = real_bench(args.seed + "-real", args.real_bench, args.verbose)
+            if rw:
+                fail = True
+        if args.near_bench:
+            nw = near_relative_bench(args.seed + "-near", args.near_bench, args.verbose)
+            if nw:
+                fail = True
+        if fail:
+            sys.exit(1)
+        return
 
     neg_wrong = 0 if args.skip_neg else negative_tests()
     real_miss, real_wrong = (0, 0) if args.skip_real else real_signal_tests()
