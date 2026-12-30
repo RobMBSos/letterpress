@@ -8,7 +8,7 @@ pdi_target or lpc_bus (one filter at a time). For TDM export AUDIO=mt,
 mr, st or sr for master/slave and transmit/receive. BCK selects Hz.
 PHASES=1 checks both sides of each slave phase in a four-clock slot.
 HALVES=4 exercises the SPI ring. FORMATS=1 selects delayed alone.
-For LPC export
+For LPC export LCLK in Hz, DIRECT=1 for rising-edge output and
 LPC_ROLE=1 for host or 0 for peripheral. LPC_ROLE=reads LPC_TAPES=1
 also records both roles' no-wait reads at 1 GHz in tapes/lpc-610*.bin
 with 8 channels, LAD0..3 at 0..3, LCLK at 4 and LFRAME# at 5.
@@ -553,7 +553,9 @@ async def lpc_edges(dut, host, trace):
 
 
 async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=False,
-                   abort=False, size=1, fast=False):
+                   abort=False, size=1, fast=False, phase=None):
+    direct = bool(int(os.getenv("DIRECT", "0")))
+    rate = int(os.getenv("LCLK", lpc.RATE))
     digits = {"io": 4, "mem": 8, "fw": 7}[kind]
     address = rng.getrandbits(4 * digits) & -size
     payload = rng.randbytes(size)
@@ -569,16 +571,18 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
     response += ([] if write else nibbles) + [15]
     data, programs = lpc.setup(host, kind, write, address if host else 0,
                                payload if host == write else bytes(size), select if host else 0,
-                               waits, waits > 8, error, silent)
+                               waits, waits > 8, error, silent, direct=direct)
+    anchor = now()
     chip = await start(dut, inputs=6)
     for i, program in enumerate(programs):
         await chip.load(i, program)
     await chip.write(DATA, 0, data)
-    await chip.run(3)
+    await chip.run(15)
     await delay(50 * US + rng.randrange(CLK))
     lines = getattr(dut, "in")
     if host:
         await chip.send(0, 0)
+        await delay(US)
     record = (os.getenv("LPC_TAPES") and not (fast or write or waits or silent or abort)
               and kind != "fw")
     if record:
@@ -587,12 +591,14 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
         raw = []
         recording = cocotb.start_soon(lpc_edges(dut, host, raw))
         dut._log.info(f"LPC tape {number}, {kind} address {address:x} data {payload.hex()}")
-    half = 15_152 if fast else 5 * US
-    lines.value = 7
-    await delay(half)
+    half = 15_152 if fast else round(500_000 * US / rate)
     changes, enable, strobe = [], [], []
     monitors = [cocotb.start_soon(observe(signal, mask, trace)) for signal, mask, trace in [
         (dut.uio_out, 15, changes), (dut.uio_oe, 15, enable), (dut.uo_out, 8, strobe)]]
+    if phase is not None:
+        await delay((anchor + phase - now()) % (4 * CLK) + 4 * CLK)
+    lines.value = 7
+    await delay(half)
     origin = now()
     actual, peer_slots = [], set()
 
@@ -663,9 +669,15 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
 
     all_edges = offsets(changes) + offsets(enable) + offsets(strobe)
     release = [dt for dt, ((_, a), (_, b)) in zip(offsets(enable), zip(enable, enable[1:])) if a & ~b]
-    assert all(2000 <= dt <= 2 * half - 7000 for dt in all_edges)
+    assert all(2000 <= dt <= 2 * half - 7000 for dt in all_edges), (all_edges, half, phase)
     assert not int(dut.uio_oe.value) & 15
-    return chip.top, max(all_edges or [0]), max(release or [0])
+    lad = offsets(changes) + offsets(enable)
+    if not direct:
+        assert all(dt >= half for dt in lad), lad
+    if silent or abort:
+        dut._log.info(f"LPC abort host={host}, last output {max(all_edges or [0])} ps, "
+                      f"last release {max(release or [0])} ps")
+    return chip.top, max(all_edges or [0]), max(release or [0]), max(lad or [0])
 
 
 @cocotb.test()
@@ -680,16 +692,32 @@ async def lpc_bus(dut):
         if os.getenv("LPC_ROLE", str(int(host))) != str(int(host)):
             continue
         cases = []
+        subset = os.getenv("LPC_SET", "all")
+        if subset == "long":
+            cases.append(await lpc_case(dut, rng, host, "io", False, 63))
+        if subset == "short":
+            for kind, write, waits in [("mem", False, 0), ("io", True, 12), ("io", False, 8)]:
+                cases.append(await lpc_case(dut, rng, host, kind, write, waits, error=waits == 8))
         for kind in ("io", "mem"):
+            if subset in ("all", kind):
+                for write in (False, True):
+                    for waits in (*range(9), 12):
+                        cases.append(await lpc_case(dut, rng, host, kind, write, waits, error=waits == 1))
+        if subset in ("all", "fw"):
             for write in (False, True):
-                for waits in (*range(9), 12):
-                    cases.append(await lpc_case(dut, rng, host, kind, write, waits, error=waits == 1))
-        for write in (False, True):
-            for size in ([1, 2, 4] if write else [1, 2, 4, 16, 128]):
-                cases.append(await lpc_case(dut, rng, host, "fw", write, size=size))
-        cases.append(await lpc_case(dut, rng, host, "io", False, silent=True))
-        if not host:
-            cases.append(await lpc_case(dut, rng, host, "mem", False, 8, abort=True))
-        words, changed, released = map(max, zip(*cases))
-        dut._log.info(f"LPC host={host} {words} words, {len(cases)} cycles at {lpc.RATE} Hz, "
-                      f"last output {changed} ps, release {released} ps, setup {10*US-changed} ps")
+                for size in ([1, 2, 4] if write else [1, 2, 4, 16, 128]):
+                    cases.append(await lpc_case(dut, rng, host, "fw", write, size=size))
+        if cases:
+            ordinary = list(map(max, zip(*cases)))
+            dut._log.info(f"LPC regular host={host}, words, latest output/release/LAD in ps {ordinary}")
+        if subset in ("all", "short", "abort"):
+            for phase in ([i * CLK + 1 for i in range(4)] if subset == "abort" else [None]):
+                if host or subset != "abort":
+                    cases.append(await lpc_case(dut, rng, host, "io", False, silent=True, phase=phase))
+                if not host:
+                    cases.append(await lpc_case(dut, rng, host, "mem", False, 8, abort=True, phase=phase))
+        words, changed, released, lad = map(max, zip(*cases))
+        rate = int(os.getenv("LCLK", lpc.RATE))
+        dut._log.info(f"LPC host={host} {words} words, {len(cases)} cycles at {rate} Hz, "
+                      f"last output {changed} ps, LAD {lad} ps, release {released} ps, "
+                      f"setup {2*round(500_000*US/rate)-changed} ps")

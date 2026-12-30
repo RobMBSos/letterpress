@@ -5,21 +5,26 @@ peripheral per reset. No alphabet parameters to fill in. Use
 
     data, programs = lpc.setup(host, kind, write, address=0, payload=b"\0",
                                select=0, waits=0, long=False, error=False,
-                               silent=False, broken=False)
+                               silent=False, broken=False, direct=False)
     for i, program in enumerate(programs):
         await chip.load(i, program)
     await chip.write(DATA, 0, data)
-    await chip.run(3)
+    await chip.run(15)
 
-Both threads use their voices to sample LAD. P0..3 are LAD0..3, push-pull
+Threads 0 and 1 listen to LAD in pairs. Threads 2 and 3 drive the two
+pairs. All four use voices. P0..3 are LAD0..3, push-pull
 when owned with external pull-ups. P8 input is the board's LCLK, P9
 is LFRAME# (host output or peripheral input, idle high), P10 input is
-LRESET# (hold high during the session). LCLK 100 kHz, 5 us per half.
+LRESET# (hold high during the session). Use equal halves of LCLK.
 Allow 50 us after run with LFRAME# high. Start on an idle bus. No recovery
-from starting mid-cycle. Host starts on a falling edge following a high
-level after any mailbox 0 word. Peripheral waits for LFRAME# to go low.
+from starting mid-cycle. For host, hold LCLK low while sending any word
+to mailbox 0 and for 1 us afterwards. Start clocking with one idle rise.
+START is sampled on the next rise. Peripheral waits for LFRAME# to go low.
 Use one START clock. Change peer LAD on falling edges for sigrok, release
-at turnaround. Deassert peer LFRAME# during high after START.
+at turnaround. Deassert peer LFRAME# during high after START. Assert
+abort by the falling edge before the first abort sample. Use direct=False
+for the decoder. LAD then changes after falling edges. With direct=True
+LAD follows rising edges, which confuses that decoder.
 
 ## Arguments
 
@@ -51,7 +56,36 @@ DATA 512 holds START followed by type (or firmware IDSEL), the address
 nibbles high first, firmware size if applicable, write data low nibble
 first if applicable, then driven TAR 15. Reset before another cycle.
 
-This is a slow logic demonstration. At 33 MHz there are 1.818 chip clocks
-per nibble, below the two-clock letter minimum. Even at 100 kHz the chip
-misses the 11 ns output and 28 ns disable limits. It needs a peer that
-waits until the next rise to sample and respects the empty turnaround.
+## Timing limits
+
+The board chooses LCLK, with 100 kHz retained for slow tests. At 33 MHz
+there are 1.818 chip clocks per nibble, below the two-clock letter
+minimum. No PCI electrical timing claim. Both roles require a peer that
+samples at the next rise and leaves the empty turnaround alone.
+
+Direct mode gives the least delay. A queued LAD letter reaches the pins
+three to four chip clocks after the rise (50..67 ns). This includes
+release. Checking LFRAME# during waits can make the next letter later.
+The host also uses a PIN instruction for LFRAME#. None of this meets
+the 11 ns output and 28 ns disable limits. With direct=False add half
+an LCLK period to the normal LAD timing. An abort during waits takes
+a separate path in either mode, since the peripheral must recognise
+LFRAME# and cancel both voices.
+
+Measured at the pins, 0.1 MHz steps, equal high and low times. At each
+passing rate the peer sampled at the next rise, with at least 7 ns setup,
+no changes in the first 2 ns after a rise and no overlapping drivers.
+
+| Role | Pass | Next failure |
+| --- | ---: | --- |
+| Host | 1.5 MHz | 1.6 MHz, no completion during a firmware read |
+| Peripheral | 1.2 MHz | 1.3 MHz, one abort leaves 6.697 ns setup |
+
+In direct mode at those rates, the latest observed regular LAD change
+was 66.662 ns for the host and 80.657 ns for the peripheral. Regular
+release reached 66.503 and 66.416 ns respectively. Host LFRAME# took
+up to 166.670 ns normally and 367.289 ns on timeout. On a peripheral
+abort the last release was 784.385 ns after the preceding rise.
+The host takes ten instructions (40 chip clocks) to combine each pair
+of samples and store the nibble. A sustained firmware read at 1.6 MHz
+gives it only 37.5 clocks per nibble.
