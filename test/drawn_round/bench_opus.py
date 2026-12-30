@@ -73,6 +73,10 @@ class Points:
                 return
             raise AssertionError("the bench took a damaged signal")
 
+    def limit(self, name, good, why):
+        """A limit that the coordinator decided before the programs were written: it is told and does not stop the rest."""
+        self.log.info(f"POINT {name} {'yes' if good else f'no: {why}'}")
+
     def end(self):
         assert not self.bad, f"{len(self.bad)} points do not hold: {self.bad[0]}"
 
@@ -130,6 +134,10 @@ async def stop(dut, reel, test, judges, every=1, rate=60_000_000, begin=0):
     if reel is None:
         return
     await keep.stop(dut, reel, test, judges)
+    if not judges:
+        Path(f"tapes/{reel}.bin").unlink()
+        Path(f"tapes/{reel}.json").unlink()
+        return
     folder = Path(f"tapes/{rate // every}")
     folder.mkdir(exist_ok=True)
     old = Path(f"tapes/{reel}.bin")
@@ -381,4 +389,233 @@ async def graycode_jump(dut, n):
             got = await chip.read(DATA, 0, 2)
             assert got == [whole, 1], f"after the jump the host gets {got}"
             shaft.end()
+    point.end()
+
+
+# ---- dcf77 -------------------------------------------------------------------------------------------
+
+SLOW = 625 * US                                 # the clock of the chip is 1600 Hz here, as rule 3 allows
+
+
+async def slow_clock(dut, chip, ppm=0):
+    """Loaded at 60 MHz, then 1600 Hz with the port of the host at 200 Hz, as the host note says."""
+    basic.CLOCKS.pop().stop()
+    await Timer(1, "us")
+    basic.CLOCKS.append(Clock(dut.clk, 2 * round(SLOW * (1 + ppm / 1e6) / 2), "ps"))
+    basic.CLOCKS[-1].start()
+    chip.half = 2_500_000_000
+
+
+def dcf_record(one):
+    """What the host has to say for a minute of the model."""
+    told = one.when + timedelta(minutes=1)
+    zone = dcf.summer(told)
+    bits = dcf77.encode(told + timedelta(hours=1 + zone), weather=one.free, call=one.call, summer=zone, change=one.bits[16], announce=one.bits[19])
+    return bits, len(one.bits) == 60
+
+
+def dcf_judges(minutes):
+    stack = [["dcf77", {"data": keep.sent(8)}]]
+    fields = [line for one in minutes for line in dcf.lines(one.bits)]
+    bits = [f"Bit {k}: {bit}" for one in minutes for k, bit in enumerate(one.bits)]
+    return [{"stack": stack, "show": "dcf77=fields:warnings", "expect": fields}, {"stack": stack, "show": "dcf77=bits", "expect": bits}]
+
+
+def dcf_same(trace, minutes):
+    """The model sees the end of a minute only in the mark after it, so the last one is only for the decoder."""
+    got = dcf.read(trace)
+    assert [(one.when, one.bits) for one in got] == [(one.when, one.bits) for one in minutes[:-1]], f"{len(got)} minutes from {got[0].when} on, asked were {len(minutes) - 1} from {minutes[0].when} on"
+
+
+LEAP_DAY = date(2016, 12, 31)
+SCENES = {                                      # the first minute in UTC, how many
+    "the end of a year": (datetime(2027, 12, 31, 22, 57), 5),
+    "the end of a February with 29 days": (datetime(2028, 2, 29, 22, 57), 5),
+    "the end of an hour and a day in summer": (datetime(2027, 6, 30, 21, 57), 5),
+    "A1 begins, March": (datetime(2027, 3, 27, 23, 57), 5),
+    "from CET to CEST": (datetime(2027, 3, 28, 0, 57), 5),
+    "A1 begins, October": (datetime(2026, 10, 24, 23, 57), 5),
+    "from CEST to CET": (datetime(2026, 10, 25, 0, 57), 5),
+    "A2 begins": (datetime(2016, 12, 31, 22, 57), 5),
+    "the leap second": (datetime(2016, 12, 31, 23, 57), 6),
+    "any": (None, 5), "any other": (None, 12),
+}  # fmt: skip
+
+
+async def dcf_send(dut, minutes):
+    chip = await fresh(dut)
+    await chip.load(0, dcf77.sender(broken=WRONG))
+    data = dcf77.records([dcf_record(one) for one in minutes])
+    await chip.write(DATA, 0, data)
+    dut._log.info(f"{chip.top} words of program with the loader")
+    await slow_clock(dut, chip)
+    await chip.run(1)
+    await Timer(1, "ms")
+    record, reel, begin = Record((dut.uo_out,), lambda: int(dut.uo_out.value) >> 2 & 1), await keep.start(dut), ps()
+    await Timer(1500, "ms")
+    await chip.send(0, len(data))
+    assert await answer(chip, 0, 1_100_000, 100 * MS) == 0
+    await Timer(1500, "ms")
+    trace = record.stop()
+    first = next(t for t, level in trace if level)
+    return trace, reel, round((first - begin) / SLOW - 3200)  # the tape begins two seconds before the first mark
+
+
+@cocotb.test()
+@cocotb.parametrize(scene=range(len(SCENES)))
+async def dcf77_sender(dut, scene):
+    name, (when, count) = list(SCENES.items())[scene]
+    point, rng = Points(dut), draw(f"dcf77 {name}")
+    if SHORT:
+        when, count = LEAP_DAY and datetime(2016, 12, 31, 23, 59), 2
+        if scene:
+            return
+    if when is None:
+        when = datetime(2000, 1, 1) + timedelta(minutes=rng.randrange(99 * 365 * 1440))
+    minutes = dcf.minutes_of(when, count, rng, LEAP_DAY if when.date() == LEAP_DAY else None)
+    trace, reel, begin = await dcf_send(dut, minutes)
+    with point(f"{1 if 'any' in name else 2} sender, {name}, {count} minutes from {when} UTC on"):
+        dcf_same(trace, minutes)
+        off = max(abs(t - trace[1][0] - round((t - trace[1][0]) / (100 * MS)) * 100 * MS) for t, _ in trace[1:])
+        dut._log.info(f"all edges to {off / US:.3f} us on the grid of 0.1 s")
+    await stop(dut, reel, f"dcf77 {name}", dcf_judges(minutes), rate=1600, begin=begin)
+    point.end()
+
+
+def dcf_marks(minutes, late=0, shake=0, rng=None):
+    """The wave of the model as [begin, length] of every mark, so that a damage is easy."""
+    trace = dcf.wave(minutes, late=late, shake=shake, rng=rng)
+    return [[a, b - a] for (a, up), (b, _) in zip(trace, trace[1:]) if up]
+
+
+@cocotb.test()
+async def dcf77_damage(dut):
+    """Damages of the wire behind the chip. The model has to refuse each."""
+    if WRONG:
+        return
+    point, rng = Points(dut), draw("dcf77 damage")
+    minutes = dcf.minutes_of(datetime(2027, 5, 6, 7, 8) + timedelta(minutes=rng.randrange(100_000)), 2 if SHORT else 4, rng)
+    trace, reel, begin = await dcf_send(dut, minutes)
+    dcf_same(trace, minutes)
+    at = 2 * rng.randrange(25, 45) + 1                      # a rising edge
+    wide = 200 * MS if trace[at + 1][0] - trace[at][0] < 150 * MS else 100 * MS
+    damages = {
+        "a mark lost": trace[:at] + trace[at + 2 :],
+        "a mark 20 us longer": trace[: at + 1] + [(trace[at + 1][0] + 20 * US, 0)] + trace[at + 2 :],
+        "a mark 20 us late": trace[:at] + [(t + 20 * US, v) for t, v in trace[at : at + 2]] + trace[at + 2 :],
+        "a zero for a one or back": trace[: at + 1] + [(trace[at][0] + wide, 0)] + trace[at + 2 :],
+        "a pulse of 1 ms": trace[:at] + [(trace[at][0] - 500 * MS, 1), (trace[at][0] - 499 * MS, 0)] + trace[at:],
+        "the wire upside down": [(t, 1 - v) for t, v in trace],
+    }
+    for name, spoiled in damages.items():
+        point.refused(f"damage sender, {name}", dcf_same, spoiled, minutes)
+    point.end()
+
+
+async def dcf_listen(dut, marks, started, rng, ppm=0):
+    """Plays marks, starts the clock `started` ps after the first one, and gives the host the minutes."""
+    chip = await fresh(dut)
+    dut.__getattr__("in").value = 0x1E
+    await chip.load(0, dcf77.CLOCK)
+    dut._log.info(f"{chip.top} words of program with the loader")
+    await slow_clock(dut, chip, ppm)
+    await Timer(rng.randrange(2000 * US), "ps")             # any phase
+    zero = ps() + 3000 * MS - marks[0][0]
+
+    async def radio():
+        for begin, length in marks:
+            await Timer(zero + begin - ps(), "ps")
+            dut.__getattr__("in").value = 0x1F
+            await Timer(length, "ps")
+            dut.__getattr__("in").value = 0x1E
+
+    play = cocotb.start_soon(radio())
+    if started > 0:
+        await Timer(zero + marks[0][0] + started - ps(), "ps")
+    await chip.run(1)
+    await play
+    await Timer(50, "ms")
+    count = (await chip.read(DATA, 0))[0]
+    log = await chip.read(DATA, 1, count) if count else []
+    return [(list(bits), bool(leap)) for bits, leap in dcf77.minutes(log)]
+
+
+def dcf_want(minutes):
+    return [(one.bits[:59], len(one.bits) == 60) for one in minutes]
+
+
+def dcf_compare(got, want):
+    got = [(bits[:59] if leap else bits, leap) for bits, leap in got]
+    assert got == want, f"the host gets {len(got)} minutes, {sum(a == b for a, b in zip(got, want))} of the first ones right, {len(want)} were sent"
+
+
+@cocotb.test()
+@cocotb.parametrize(case=range(10))
+async def dcf77_clock(dut, case):
+    """From the wire alone: marks at the ends of the tolerance, a start in the middle, the leap second."""
+    if WRONG or SHORT and case:                             # the host note has no mistake for the clock
+        return
+    point, rng = Points(dut), draw(f"dcf77 clock {case}")
+    count = 2 if SHORT else rng.randrange(3, 6)
+    when, leap = datetime(2000, 1, 1) + timedelta(minutes=rng.randrange(99 * 365 * 1440)), None
+    if case == 3:
+        when, leap, count = datetime(2016, 12, 31, 23, 57), LEAP_DAY, 6
+    if case == 8:
+        count = 11
+    minutes = dcf.minutes_of(when, count, rng, leap)
+    late, shake = {1: (dcf.SLACK, 0), 2: (-dcf.SLACK, 0), 4: (0, dcf.SLACK // 2 - 1), 8: (0, dcf.SLACK // 2 - 1)}.get(case, (0, 0))
+    marks = dcf_marks(minutes, late, shake, rng)
+    # The first minute has no mark before it, which a transmitter always has. So it may be missing.
+    started, skip, name = 0, 1, f"marks {late / US:.1f} us longer, edges {shake / US:.1f} us off"
+    if case in (5, 6, 7):
+        second = rng.randrange(1, 55)
+        begin, length = marks[second]                       # in a mark, or in the rest of a second. `run` takes 0.17 s
+        started = begin - marks[0][0] + (length // 2 - 170 * MS if case == 6 else rng.randrange(300, 700) * MS)
+        name = f"started in second {second}{', inside a mark' if case == 6 else ''}"
+    if case == 9:                                           # it still sees 1.6 s without a mark, all of second 59
+        begin, length = marks[58]
+        started, name = begin + length - marks[0][0] + 50 * MS, "started just after second 58, so that it sees the whole silent second"
+    got = await dcf_listen(dut, marks, started, rng)
+    if skip and got[:1] == dcf_want(minutes[:1]) and not started:
+        got = got[1:]
+    with point(f"3 clock, {count} minutes from {when} on, {name}"):
+        dcf_compare(got, dcf_want(minutes[skip:]))
+    point.end()
+
+
+@cocotb.test(skip=SHORT)
+@cocotb.parametrize(kind=["minute parity", "hour parity", "date parity", "missing", "missing last", "mark 59", "extra", "short", "61", "150 ms"])
+async def dcf77_clock_damaged(dut, kind):
+    """One minute in the middle is spoiled. It must not come as a good one, and the others may not suffer: only the
+    next one may be lost too, when the silent second between them is."""
+    if WRONG:
+        return
+    point, rng = Points(dut), draw(f"dcf77 damaged {kind}")
+    when = datetime(2027, 5, 6, 7, 8) + timedelta(minutes=rng.randrange(300_000))
+    minutes = dcf.minutes_of(when, 5, rng)
+    bad, bits = 2, list(minutes[2].bits)
+    if "parity" in kind:
+        bits[rng.randrange(*{"minute": (21, 29), "hour": (29, 36), "date": (36, 59)}[kind.split()[0]])] ^= 1
+    if kind == "short":
+        del bits[rng.randrange(1, 58)]                      # a minute of 59 seconds
+    if kind == "61":
+        bits.append(0)                                      # a minute of 61 seconds, but nobody announced it
+    marks = dcf_marks([one if k != bad else bits for k, one in enumerate(minutes)])
+    first = 59 * bad
+    if kind.startswith("missing"):
+        del marks[first + (58 if "last" in kind else rng.randrange(1, 58))]
+    if kind == "mark 59":
+        marks.insert(first + 59, [marks[first + 58][0] + dcf.SECOND, 100 * MS])
+    if kind == "extra":
+        at = first + rng.randrange(1, 57)
+        marks.insert(at + 1, [marks[at][0] + 500 * MS, 100 * MS])
+    if kind == "150 ms":
+        marks[first + rng.randrange(1, 57)][1] = 150 * MS
+    got = await dcf_listen(dut, marks, 0, rng)
+    want = dcf_want(minutes)
+    with point(f"{'damage' if kind == '150 ms' else '4'} clock, {kind}: the minute is not given as a good one"):
+        assert all(one in want[:bad] + want[bad + 1 :] for one in got), "the host gets a minute that nobody sent"
+    with point(f"{'damage' if kind == '150 ms' else '4'} clock, {kind}: the others are given"):
+        assert [one for one in got if one not in (want[0], want[bad + 1])] == want[1:bad] + want[bad + 2 :], f"{len(got)} minutes"
+        dut._log.info(f"  the next minute is {'given' if want[bad + 1] in got else 'lost'}")
     point.end()

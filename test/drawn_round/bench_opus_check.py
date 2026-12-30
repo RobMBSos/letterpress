@@ -11,6 +11,7 @@ from collections import OrderedDict
 
 MISTAKES = {                    # tests that speak with the program of the host note that has a mistake
     "graycode_source": "path|wires|no step|state",
+    "dcf77_sender": "a mark of",
 }
 
 

@@ -2,6 +2,8 @@
 # The programs for graycode, dcf77, tdm_audio, avr_pdi and lpc against the models of another author (test/drawn_round/bench_opus.py).
 #
 #   tools/drawn_opus.sh [name]              SEED="any words" changes all contents. The name is the start of a test
+#                                           dcf77_sender, dcf77_clock and dcf77_damage need a run each: after 9000 s of
+#                                           time in the simulator the numbers of its clock are too long, and it stands still
 #   TAPES=yes tools/drawn_opus.sh [name]    then the sigrok decoders read the pins
 #   WRONG=yes tools/drawn_opus.sh [name]    the programs with a mistake. An error if one passes or fails for another reason
 #   SHORT=yes tools/drawn_opus.sh [name]    little content
