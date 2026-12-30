@@ -1,0 +1,185 @@
+# Copyright (c) 2026 The Letterpress authors
+# SPDX-License-Identifier: Apache-2.0
+"""Quick tests of five drawn programs (tools/drawn/) by their own author: stepper_motor, em4100, aud, sda2506 and
+flexray. They are not the judges of the round. Every number of a standard is written out here, not taken from the
+programs. Through the pins. test/drawn_round/own_opus.sh runs them.
+
+    SEED    any text. It changes all contents.
+    WRONG   yes: every program gets its mistake on purpose, and every test has to fail."""
+
+import os
+import random
+import sys
+from pathlib import Path
+
+import cocotb
+from cocotb.triggers import First, ReadOnly, Timer
+from cocotb.utils import get_sim_time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "tools/drawn"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from chip import DATA  # noqa: E402
+from test import power_up  # noqa: E402
+import tape as keep  # noqa: E402
+import stepper_motor  # noqa: E402
+
+SEED = os.environ.get("SEED", "letterpress")
+WRONG = os.environ.get("WRONG") == "yes"
+CLOCK = 16_668                                  # ps, what power_up gives the chip
+
+
+def ps():
+    return round(get_sim_time("ps"))
+
+
+def draw(name):
+    return random.Random(f"{SEED} {name}")
+
+
+class Edges:
+    """What one wire does, as [(ps, level), ...]. The first entry is its level at the start. `read` gives the level."""
+
+    def __init__(self, signals, read):
+        self.signals, self.read = signals, read
+        self.trace = [(ps(), read())]
+        self.task = cocotb.start_soon(self.record())
+
+    async def record(self):
+        while True:
+            await First(*(signal.value_change for signal in self.signals))
+            await ReadOnly()
+            if self.read() != self.trace[-1][1]:
+                self.trace.append((ps(), self.read()))
+
+    def times(self, level):
+        return [t for t, now in self.trace[1:] if now == level]
+
+
+def wire(dut, pin):
+    """A pin as the far end sees it: P0 to P7 with their pulls, P8 to P13 as outputs."""
+    signal, bit = (dut.bus, pin) if pin < 8 else (dut.uo_out, pin - 6)
+    return Edges((signal,), lambda: int(signal.value) >> bit & 1)
+
+
+async def fresh(dut, parts, pull=0xFE):
+    """A chip with the programs of parts(). They are loaded and do not run yet."""
+    dut.spi.value = 0b100                       # a test that failed can leave the port of the host in the middle of a word
+    chip, _ = await power_up(dut)
+    dut.peer_rst_n.value = 0
+    dut.ext_oe.value, dut.pull.value = 0, pull
+    dut.__getattr__("in").value = 0x1F
+    for thread, source, names, data in parts:
+        for address, words in data.items():
+            await chip.write(DATA, address, words)
+        await chip.load(thread, source, names)
+    dut._log.info(f"{chip.top} words of program with the loader")
+    return chip
+
+
+async def answer(chip, thread, most_ms=100):
+    """The next word from a thread."""
+    end = ps() + most_ms * 1_000_000_000
+    while not (await chip.status())["out"] >> thread & 1:
+        assert ps() < end, f"thread {thread}: nothing after {most_ms} ms"
+        await Timer(5, "us")
+    return (await chip.read(2, thread))[0]
+
+
+async def stop(dut, reel, test, judges, every=1):
+    """Like keep.stop, but every sample gets four bytes instead of three. sigrok-cli reads a file in pieces of 4 MiB, and
+    a piece that ends inside a sample moves all channels from there on. `every` keeps one sample of so many."""
+    if reel is None:
+        return
+    await keep.stop(dut, reel, test, judges)
+    folder = Path(f"tapes/{60_000_000 // every}")
+    folder.mkdir(exist_ok=True)
+    old = Path(f"tapes/{reel}.bin")
+    whole = old.read_bytes()
+    count = (len(whole) // 3 + every - 1) // every
+    wide = bytearray(4 * count)
+    for k in range(3):
+        wide[k::4] = whole[k :: 3 * every][:count]
+    (folder / old.name).write_bytes(wide)
+    Path(f"tapes/{reel}.json").rename(folder / f"{reel}.json")
+    old.unlink()
+
+
+# ---- STEP and DIR -------------------------------------------------------------------------------------
+
+def check_steps(step, direction, moves, position=0):
+    """The limits of the DRV8825 (7.6, p. 7), and every interval of the list to one clock."""
+    rises, falls = step.times(1), step.times(0)
+    assert len(rises) == len(falls) == sum(abs(n) for n, *_ in moves), f"{len(rises)} steps"
+    assert all(f - r >= 1_900_000 for r, f in zip(rises, falls)), "STEP is high for less than 1.9 us"
+    assert all(r - f >= 1_900_000 for r, f in zip(rises[1:], falls)), "STEP is low for less than 1.9 us"
+    turns = [t for t, _ in direction.trace[1:]]
+    for t in turns:
+        near = min(rises, key=lambda r: abs(r - t))
+        assert abs(near - t) >= 650_000, f"DIR changes {abs(near - t) / 1e6:.3f} us from a step"
+    level, want, seen, due, first = direction.trace[0][1], [], [], 0, None
+    for steps, interval, change in moves:
+        for _ in range(max(1, abs(steps))):
+            due += interval
+            if steps:
+                want.append((due, steps > 0))
+                interval = interval + change if interval + change >= 15 else interval
+    for r in rises:
+        level = [at for t, at in direction.trace if t <= r][-1]
+        seen.append((r, level == 1))
+    assert [way for _, way in seen] == [way for _, way in want], "a step goes the wrong way"
+    first = seen[0][0] - want[0][0] * 16 * CLOCK
+    assert all(t == first + units * 16 * CLOCK for (t, _), (units, _) in zip(seen, want)), "a step is not in time"
+    return position + sum(1 if way else -1 for _, way in seen), rises, [way for _, way in seen]
+
+
+def stepper_tape(step, direction, clocks, ways):
+    """What the decoder prints for each interval: the speed, and the position after its first step."""
+    expect, position = [], 0
+    for gap, way in zip(clocks, ways):
+        position += 1 if way else -1
+        expect += [f"{60e6 / gap:0.0f} steps/s", f"{position} steps"]
+    return {"stack": [["stepper_motor", {"step": keep.sent(step), "dir": keep.sent(direction)}]], "show": "stepper_motor", "expect": expect}
+
+
+@cocotb.test()
+async def stepper_moves(dut):
+    """Two motors at the same time, each with its own list: both ways, ramps, pauses, and the fastest steps."""
+    rng = draw("stepper")
+    pins = {0: (0, 1), 2: (10, 9)}
+    chip = await fresh(dut, [p for t, (s, d) in pins.items() for p in stepper_motor.parts(s, d, thread=t, wrong=WRONG)], pull=0)
+    await chip.run(0b0101)
+    await Timer(30, "us")
+    reel = await keep.start(dut)
+    total, seen = {0: 0, 2: 0}, {t: [] for t in pins}
+    for turn in range(3):
+        lists = {}
+        for thread, (step, direction) in pins.items():
+            moves = [(rng.choice((-1, 1)) * rng.randrange(1, 40), rng.randrange(15, 150), 0) for _ in range(6)]
+            moves += [(25, 15, 0), (-25, 15, 0), (0, rng.randrange(15, 3000), 0), (-30, 200, -7), (30, 16, 5), (1, 15, 0), (-1, 15, 0)]
+            if turn == 0:
+                moves.append((-3, 2 * 32768 + 77, 0) if thread else (2, 40000, 0))
+            rng.shuffle(moves)
+            lists[thread] = moves
+            at = 256 + 256 * (thread // 2)
+            await chip.write(DATA, at, [w for m in moves for w in stepper_motor.move(*m)])
+        traces = {t: (wire(dut, s), wire(dut, d)) for t, (s, d) in pins.items()}
+        for thread in pins:
+            await chip.send(thread, stepper_motor.start(256 + 256 * (thread // 2), len(lists[thread])))
+        for thread, moves in lists.items():
+            assert await answer(chip, thread) == 0
+            position = await answer(chip, thread)
+            total[thread], rises, ways = check_steps(*traces[thread], moves, total[thread])
+            assert position == total[thread] & 0xFFFF == (await chip.read(DATA, 64 * thread + 59))[0]
+            seen[thread] += zip(rises, ways)
+            dut._log.info(f"motor {thread}: {len(rises)} steps, position {total[thread]}")
+    judges = []
+    for thread, (step, direction) in pins.items():
+        rises, ways = zip(*seen[thread])
+        judges.append(stepper_tape(step, direction, [round((b - a) / CLOCK) for a, b in zip(rises, rises[1:])], ways))
+    await stop(dut, reel, "stepper_moves", judges)
+    # a move that is too fast is refused, and the moves before it are done
+    await chip.write(DATA, 256, [*stepper_motor.move(3, 20), 5 | 1 << 15, 14, 0, 0])
+    before = wire(dut, 0)
+    await chip.send(0, stepper_motor.start(256, 2))
+    assert await answer(chip, 0) == 1 and await answer(chip, 0) == total[0] + 3 & 0xFFFF
+    assert len(before.times(1)) == 3
