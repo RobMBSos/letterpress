@@ -1,21 +1,36 @@
 # Copyright (c) 2026 The Letterpress authors
 # SPDX-License-Identifier: Apache-2.0
-"""Independent pin checks for the programs. DRAW_SEED selects the data."""
+"""Independent pin checks for the programs. DRAW_SEED selects the data.
+
+tools/box.sh "cd test && export DRAW_SEED=draw-1 && make -j1 SIM=verilator COCOTB_TEST_MODULES=drawn_round.own_astra"
+Split with COCOTB_TEST_FILTER=graycode, dcf, tdm_audio, pdi_programmer,
+pdi_target or lpc_bus (one filter at a time). For TDM export AUDIO=mt,
+mr, st or sr for master/slave and transmit/receive. For LPC export
+LPC_ROLE=1 for host or 0 for peripheral. LPC_ROLE=reads LPC_TAPES=1
+also records both roles' no-wait reads at 1 GHz in tapes/lpc-610*.bin
+with 8 channels, LAD0..3 at 0..3, LCLK at 4 and LFRAME# at 5.
+"""
 
 import os
 import random
+import sys
+from datetime import datetime
+from pathlib import Path
 
 import cocotb
-from cocotb.triggers import ReadOnly, Timer
+from cocotb.clock import Clock
+from cocotb.triggers import First, ReadOnly, Timer
 from cocotb.utils import get_sim_time
 
 from chip import DATA
-from test import power_up
-import sys
-from pathlib import Path
+from test import CLOCKS, power_up
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "drawn"))
+import avr_pdi as pdi
+import dcf77 as dcf
 import graycode as gray
+import lpc
+import tdm_audio as tdm
 
 US = 1_000_000
 CLK = 16_668
@@ -96,12 +111,6 @@ async def graycode(dut):
         await delay(3 * US)
         assert await chip.read(DATA, 0, 2) == [count & 65535, 1]
         dut._log.info(f"Gray {n} bits, {len(path)} moves TX {tx} RX {chip.top} words, fault caught")
-
-
-from datetime import datetime
-from cocotb.clock import Clock
-from test import CLOCKS
-import dcf77 as dcf
 
 SECOND = 10**12
 
@@ -188,9 +197,6 @@ async def dcf_clock(dut):
     log = await chip.read(DATA, 1, count)
     assert list(dcf.minutes(log)) == [values[0], values[5]]
     dut._log.info(f"DCF RX {chip.top} words, {count} marks logged, normal and leap, parity/missing/extra rejected")
-
-
-import tdm_audio as tdm
 
 
 async def audio_case(dut, rng, master, tx, slots, width, delayed, frames):
@@ -294,9 +300,6 @@ async def tdm_audio(dut):
                     if role in os.getenv("AUDIO", "mt mr st sr").split():
                         await audio_case(dut, rng, master, tx, slots, width, delayed,
                                          int(os.getenv("FRAMES", 20)))
-
-
-import avr_pdi as pdi
 
 
 def pdi_frame(byte):
@@ -468,3 +471,158 @@ async def pdi_programmer(dut):
     assert all(got[i] == b for i, b in replies.items()), [(i, got[i], b) for i, b in replies.items() if got[i] != b]
     dut._log.info(f"PDI programmer {chip.top} words, {len(cases)} instructions, {len(replies)} reply bytes, "
                   f"{len(last)} clocks, parity and both stops, single/double BREAK")
+
+
+async def lpc_edges(dut, host, trace):
+    # A 60 MHz capture can merge LCLK with the end of START 6 ns later.
+    # Record the actual edges for an independent 1 GHz sigrok reading.
+    lines = getattr(dut, "in")
+    while True:
+        await ReadOnly()
+        frame = int(dut.uo_out.value) >> 3 if host else int(lines.value) >> 1
+        value = (frame & 1) << 5 | (int(lines.value) & 1) << 4 | (int(dut.bus.value) & 15)
+        trace.append((int(now()), value))
+        await First(lines.value_change, dut.uo_out.value_change, dut.bus.value_change)
+
+
+async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=False,
+                   abort=False, size=1, fast=False):
+    digits = {"io": 4, "mem": 8, "fw": 7}[kind]
+    address = rng.getrandbits(4 * digits) & -size
+    payload = rng.randbytes(size)
+    select = rng.randrange(16)
+    head = ([13 + int(write), select] if kind == "fw" else
+            [0, (4 if kind == "mem" else 0) | 2 * write])
+    head += [int(c, 16) for c in f"{address:0{digits}x}"]
+    if kind == "fw":
+        head += [{1: 0, 2: 1, 4: 2, 16: 4, 128: 7}[size]]
+    nibbles = [x for b in payload for x in (b % 16, b // 16)]
+    request = head + (nibbles if write else []) + [15]
+    response = [6 if waits > 8 else 5] * waits + [10 if error else 0]
+    response += ([] if write else nibbles) + [15]
+    data, programs = lpc.setup(host, kind, write, address if host else 0,
+                               payload if host == write else bytes(size), select if host else 0,
+                               waits, waits > 8, error, silent)
+    chip = await start(dut, inputs=6)
+    for i, program in enumerate(programs):
+        await chip.load(i, program)
+    await chip.write(DATA, 0, data)
+    await chip.run(3)
+    await delay(50 * US + rng.randrange(CLK))
+    lines = getattr(dut, "in")
+    if host:
+        await chip.send(0, 0)
+    record = (os.getenv("LPC_TAPES") and not (fast or write or waits or silent or abort)
+              and kind != "fw")
+    if record:
+        Path("tapes").mkdir(exist_ok=True)
+        number = 61000 + 2 * host + (kind == "mem")
+        raw = []
+        recording = cocotb.start_soon(lpc_edges(dut, host, raw))
+        dut._log.info(f"LPC tape {number}, {kind} address {address:x} data {payload.hex()}")
+    half = 15_152 if fast else 5 * US
+    lines.value = 7
+    await delay(half)
+    changes, enable, strobe = [], [], []
+    monitors = [cocotb.start_soon(observe(signal, mask, trace)) for signal, mask, trace in [
+        (dut.uio_out, 15, changes), (dut.uio_oe, 15, enable), (dut.uo_out, 8, strobe)]]
+    origin = now()
+    actual, peer_slots = [], set()
+
+    async def clock(owner, nibble=15, frame=1):
+        peer = owner is not None and owner != host
+        if peer:
+            peer_slots.add(len(actual))
+            if not fast:
+                assert not int(dut.uio_oe.value) & 15
+        lines.value = 4 | frame << 1
+        dut.ext_oe.value = 15 if peer else 0
+        dut.ext_o.value = nibble
+        await delay(half)
+        oe = int(dut.uio_oe.value) & 15
+        value = int(dut.bus.value) & 15
+        if host:
+            level = int(dut.uo_out.value) >> 3 & 1
+            if not fast:
+                assert level == frame, (len(actual), level, frame)
+        if not fast:
+            assert oe == (15 if owner == host else 0), (len(actual), oe, owner, host)
+            assert value == nibble, (len(actual), value, nibble, request, response)
+        actual.append(value)
+        lines.value = 5 | frame << 1
+        if not host and len(actual) == 1:
+            await delay(6000)
+            lines.value = 7
+            await delay(half - 6000)
+        else:
+            await delay(half)
+
+    for i, nibble in enumerate(request):
+        await clock(True, nibble, int(i != 0))
+    await clock(None)
+    if silent or abort:
+        for i in range(3):
+            await clock(None if silent else False, 15 if silent else response[i])
+        for i in range(4):
+            await clock(True if i == 3 else None, 15, 0)
+        await clock(None)
+    else:
+        for nibble in response:
+            await clock(False, nibble)
+        await clock(None)
+    if record:
+        recording.cancel()
+        raw.append((int(now()), 0))
+        with Path(f"tapes/lpc-{number}.bin").open("wb") as stream:
+            for (t, pins), (end, _) in zip(raw, raw[1:]):
+                stream.write(bytes([pins]) * ((end + 999) // 1000 - (t + 999) // 1000))
+    for task in monitors:
+        task.cancel()
+    if fast:
+        assert actual[:len(request)] != request
+        dut._log.info(f"LPC 33 MHz expected {request}, actual {actual[:len(request)]}, "
+                      f"{60/33:.3f} clocks/nibble, minimum letter 2")
+        return
+    for when, driven in enable:
+        if driven:
+            assert (when - origin) // (2 * half) not in peer_slots
+    assert await chip.receive(0, 5) == (15 if silent or abort else 10 if host and error else 0)
+    want = response[waits:] if host else request
+    if not (host and silent):
+        assert await chip.read(DATA, 512, len(want)) == want
+    # Relative to the preceding rising edge, including the first start.
+    def offsets(trace):
+        return [(t - origin + half) % (2 * half) for t, _ in trace[1:]]
+
+    all_edges = offsets(changes) + offsets(enable) + offsets(strobe)
+    release = [dt for dt, ((_, a), (_, b)) in zip(offsets(enable), zip(enable, enable[1:])) if a & ~b]
+    assert all(2000 <= dt <= 2 * half - 7000 for dt in all_edges)
+    assert not int(dut.uio_oe.value) & 15
+    return chip.top, max(all_edges or [0]), max(release or [0])
+
+
+@cocotb.test()
+async def lpc_bus(dut):
+    rng = random.Random(SEED)
+    await lpc_case(dut, rng, True, "mem", False, fast=True)
+    for host in (True, False):
+        if os.getenv("LPC_ROLE") == "reads":
+            for kind in ("io", "mem"):
+                await lpc_case(dut, rng, host, kind, False)
+            continue
+        if os.getenv("LPC_ROLE", str(int(host))) != str(int(host)):
+            continue
+        cases = []
+        for kind in ("io", "mem"):
+            for write in (False, True):
+                for waits in (*range(9), 12):
+                    cases.append(await lpc_case(dut, rng, host, kind, write, waits, error=waits == 1))
+        for write in (False, True):
+            for size in ([1, 2, 4] if write else [1, 2, 4, 16, 128]):
+                cases.append(await lpc_case(dut, rng, host, "fw", write, size=size))
+        cases.append(await lpc_case(dut, rng, host, "io", False, silent=True))
+        if not host:
+            cases.append(await lpc_case(dut, rng, host, "mem", False, 8, abort=True))
+        words, changed, released = map(max, zip(*cases))
+        dut._log.info(f"LPC host={host} {words} words, {len(cases)} cycles at {lpc.RATE} Hz, "
+                      f"last output {changed} ps, release {released} ps, setup {10*US-changed} ps")
