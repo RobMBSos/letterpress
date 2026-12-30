@@ -96,3 +96,95 @@ async def graycode(dut):
         await delay(3 * US)
         assert await chip.read(DATA, 0, 2) == [count & 65535, 1]
         dut._log.info(f"Gray {n} bits, {len(path)} moves TX {tx} RX {chip.top} words, fault caught")
+
+
+from datetime import datetime
+from cocotb.clock import Clock
+from test import CLOCKS
+import dcf77 as dcf
+
+SECOND = 10**12
+
+
+async def slow(dut, chip):
+    CLOCKS.pop().stop()
+    CLOCKS.append(Clock(dut.clk, SECOND // 1600, "ps"))
+    CLOCKS[-1].start()
+    chip.half = 4 * SECOND // 1600
+    await delay(SECOND // 100)
+
+
+def time_bits(rng, text, summer=False, change=False, announce=False, leap=False):
+    dt = datetime.fromisoformat(text)
+    weather, call = rng.randrange(16384), rng.randrange(2)
+    bits = dcf.encode(dt, weather, call, summer, change, announce)
+    # Check BCD via decimal digit strings, independently of the encoder.
+    def decimal(start, end):
+        return int(format(sum(b << i for i, b in enumerate(bits[start:end])), "x"))
+
+    assert [decimal(a, b) for a, b in [(21, 28), (29, 35), (36, 42), (42, 45), (45, 50), (50, 58)]] == [
+        dt.minute, dt.hour, dt.day, dt.isoweekday(), dt.month, dt.year % 100]
+    assert bits[15:21] == [call, change, summer, not summer, announce, 1]
+    assert sum(b << i for i, b in enumerate(bits[1:15])) == weather
+    assert all(sum(bits[a:b]) % 2 == 0 for a, b in [(21, 29), (29, 36), (36, 59)])
+    return bits, leap
+
+
+@cocotb.test()
+async def dcf77(dut):
+    rng = random.Random(SEED)
+    for date, times, states in [
+        ("2026-03-29", ("01:59", "03:00", "03:01"), [(0, 1), (1, 1), (1, 0)]),
+        ("2026-10-25", ("02:59", "02:00", "02:01"), [(1, 1), (0, 1), (0, 0)]),
+        ("2026-12-31", ("23:58", "23:59", "00:00"), [(0, 0), (0, 0), (0, 0)]),
+        ("2017-01-01", ("00:59", "01:00", "01:01"), [(0, 0, 1), (0, 0, 1, 1), (0, 0)])]:
+        minutes = [time_bits(rng, date + "T" + t, *s) for t, s in zip(times, states)]
+        if date == "2026-12-31":
+            minutes[-1] = time_bits(rng, "2027-01-01T00:00")
+        data = dcf.records(minutes)
+        chip = await start(dut)
+        await chip.load(0, dcf.sender())
+        await chip.write(DATA, 0, data)
+        await slow(dut, chip)
+        await chip.run(1)
+        trace = []
+        watcher = cocotb.start_soon(observe(dut.uo_out, 4, trace))
+        await chip.send(0, len(data))
+        await delay((len(data) + 2) * SECOND)
+        watcher.cancel()
+        assert await chip.receive(0, 5) == 0
+        origin = trace[1][0]
+        expected = [(i * SECOND + delta, level) for i, bit in enumerate(data) if bit != 2
+                    for delta, level in [(0, 4), ((bit + 1) * SECOND // 10, 0)]]
+        assert [(t - origin, level) for t, level in trace[1:]] == expected
+        dut._log.info(f"DCF {date} TX {chip.top} words, {len(minutes)} minutes, {len(data)} s at 1600 Hz")
+
+
+@cocotb.test()
+async def dcf_clock(dut):
+    rng = random.Random(SEED)
+    values = [time_bits(rng, f"2017-01-01T00:{i:02}", announce=True) for i in range(55, 60)]
+    values.append(time_bits(rng, "2017-01-01T01:00", announce=True, leap=True))
+    data = dcf.records(values)
+    data[60 + 28] ^= 1       # wrong parity
+    data[120 + 31] = 2      # missing mark
+    data[180 + 59] = 0      # extra mark in the silent second
+    data = [1, 0, 0, 2] + data + [0]
+    chip = await start(dut)
+    await chip.load(0, dcf.CLOCK)
+    await slow(dut, chip)
+    await chip.run(1)
+    origin = now() + SECOND
+    for i, bit in enumerate(data):
+        if bit == 2:
+            continue
+        jitter = 13 * US if i % 2 else -13 * US
+        await delay(origin + i * SECOND + (jitter if i else 0) - now())
+        getattr(dut, "in").value = 1
+        await delay((bit + 1) * SECOND // 10 + jitter)
+        getattr(dut, "in").value = 0
+    await delay(SECOND)
+    count, = await chip.read(DATA, 0)
+    log = await chip.read(DATA, 1, count)
+    assert list(dcf.minutes(log)) == [values[0], values[5]]
+    dut._log.info(f"DCF RX {chip.top} words, {count} marks logged, normal and leap, parity/missing/extra rejected")
