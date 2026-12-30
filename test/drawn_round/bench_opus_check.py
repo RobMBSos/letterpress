@@ -10,8 +10,10 @@ import xml.etree.ElementTree as ElementTree
 from collections import OrderedDict
 
 MISTAKES = {                    # tests that speak with the program of the host note that has a mistake
-    "graycode_source": "path|wires|no step|state",
-    "dcf77_sender": "a mark of",
+    "graycode_source.*": "path|wires|no step|state",
+    "dcf77_sender.*": "a mark of",
+    "tdm_audio_roles/role=0.*": "but the first: .* frames, asked were",      # a right master has a no in its first frame too
+    "tdm_audio_roles/role=1.*": "of them right",
 }
 
 
@@ -34,9 +36,9 @@ def main(path, log, wrong=""):
         text = "" if bad is None else (bad.get("message") or "") + (bad.text or "")
         if not wrong:
             if bad is not None:
-                faults.append(f"{name} failed")
+                faults.append(f"{name} failed" if "points do not hold" in text else f"{name} STOPPED OUTSIDE ITS POINTS, so some were not judged")
         else:
-            must = MISTAKES.get(re.split(r"[/\[]", name)[0])
+            must = next((text for test, text in MISTAKES.items() if re.fullmatch(test, name)), None)
             if must and bad is None:
                 faults.append(f"{name} passed, and has to fail with WRONG=yes")
             elif must and not (("AssertionError" in text or "Wrong" in text) and re.search(must, text)):

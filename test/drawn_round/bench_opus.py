@@ -32,6 +32,8 @@ import dcf77  # noqa: E402
 import dcf77_model as dcf  # noqa: E402
 import graycode  # noqa: E402
 import graycode_model as gray  # noqa: E402
+import tdm_audio  # noqa: E402
+import tdm_audio_model as tdm  # noqa: E402
 
 SEED = os.environ.get("SEED", "letterpress")
 WRONG = os.environ.get("WRONG") == "yes"
@@ -78,7 +80,7 @@ class Points:
         self.log.info(f"POINT {name} {'yes' if good else f'no: {why}'}")
 
     def end(self):
-        assert not self.bad, f"{len(self.bad)} points do not hold: {self.bad[0]}"
+        assert not self.bad, f"{len(self.bad)} points do not hold: " + " | ".join(self.bad)
 
 
 class Record:
@@ -618,4 +620,359 @@ async def dcf77_clock_damaged(dut, kind):
     with point(f"{'damage' if kind == '150 ms' else '4'} clock, {kind}: the others are given"):
         assert [one for one in got if one not in (want[0], want[bad + 1])] == want[1:bad] + want[bad + 2 :], f"{len(got)} minutes"
         dut._log.info(f"  the next minute is {'given' if want[bad + 1] in got else 'lost'}")
+    point.end()
+
+
+# ---- tdm_audio ---------------------------------------------------------------------------------------
+
+BCK, LRCK, SOUND = 1, 2, 4                      # P0, P1, P2
+TOP = {(1, 1): 15.0e6, (1, 0): 10.0e6, (0, 1): 5.4e6, (0, 0): 12.5e6}     # (master, sends): the fastest BCK of the host note
+OTHERS = [(4, 24, 24), (8, 24, 24), (4, 32, 24), (8, 16, 16), (4, 16, 16), (2, 32, 32), (16, 32, 32), (16, 24, 24)]
+
+
+def tdm_rates(master, tx, size):
+    """The slowest, the usual and the fastest BCK for a frame of so many bits, in Hz. All are inside the table of ADAU."""
+    top = min(TOP[master, tx], 191_000 * size)
+    usual = [rate * size for rate in (48_000, 44_100, 32_000, 16_000, 8_000) if 0.257e6 <= rate * size <= top]
+    return max(4_010 * size, 0.2572e6), usual[0], top
+
+
+def tdm_wires(trace):
+    """The levels of the three wires, each with its own edges."""
+    out = {}
+    for name, bit in (("bck", BCK), ("lrck", LRCK), ("data", SOUND)):
+        out[name] = tdm.squeeze([(t, int(bool(level & bit))) for t, (level, _) in trace])
+    return out
+
+
+class Codec:
+    """The other side of the wires: a sender that follows the clock of the chip."""
+
+    def __init__(self, dut, talker):
+        self.dut, self.talker, self.over = dut, talker, False
+        cocotb.start_soon(self.run())
+
+    async def run(self):
+        while not self.over:
+            await ReadWrite()
+            level = int(self.dut.bus.value)
+            bit = self.talker.step(ps(), level & 1, level >> 1 & 1)
+            self.dut.ext_o.value = bit << 2
+            waits = [self.dut.bus.value_change]
+            if self.talker.due is not None:
+                waits.append(Timer(max(1, round(self.talker.due - ps())), "ps"))
+            await First(*waits)
+
+
+async def tdm_play(dut, wires, mask):
+    """Plays the model's side. `wires`: traces of the wires in `mask`. The time runs from now on."""
+    names = [(name, bit) for name, bit in (("bck", BCK), ("lrck", LRCK), ("data", SOUND)) if bit & mask]
+    events = sorted((round(t), bit, level) for name, bit in names for t, level in wires[name][1:])
+    word = sum(bit for name, bit in names if wires[name][0][1])
+    dut.ext_o.value, dut.ext_oe.value = word, mask
+    begin = ps() - events[0][0] + 200 * NS
+    for k, (t, bit, level) in enumerate(events):
+        word = word & ~bit | (bit if level else 0)
+        if k + 1 == len(events) or events[k + 1][0] != t:
+            await Timer(max(1, begin + t - ps()), "ps")
+            dut.ext_o.value = word
+
+
+async def tdm_burst(dut, rng, master, tx, form, rate, frames, high=1, lag=0, into=0, late=None):
+    """One burst. Gives the wires, what a receiving chip told its host, and the number of the tape. `into`: the chip begins
+    to listen when so many BCK of the first frame are over. `late`: the delay of a sender behind BCK."""
+    slots, width, bits, delay = form
+    size, extra, count = slots * width, width - bits, len(frames)
+    sound = tdm_audio.setup(bool(master), bool(tx), slots, width, count, delayed=bool(delay), bck=rate, broken=WRONG)
+    data, programs = sound
+    chip = await fresh(dut)
+    dut.pull.value = 0xFF
+    for k, program in enumerate(programs):
+        await chip.load(k, program)
+    await chip.write(DATA, 0, data)
+    if tx:
+        await chip.write(DATA, 128, tdm_audio.pack([sample << extra for frame in frames for sample in frame], width))
+    period, late = 1e12 / rate, rng.randrange(tdm.LATE) if late is None else late
+    wires = None
+    if not master:
+        wires = tdm.wave(form, frames, period, high=high, lag=lag, rest=rng.randrange(2, 9))
+        if not tx and not lag:                              # LRCK comes with the edge of BCK, the data up to 30 ns later
+            wires["data"] = [wires["data"][0]] + [(t + late, level) for t, level in wires["data"][1:]]
+        start = BCK
+        if into:                                            # a whole frame in front, of which the chip sees only the end
+            more = tdm.wave(form, [[rng.getrandbits(bits) for _ in range(slots)], *frames], period, high=high, lag=lag, rest=2)
+            if not tx:
+                more["data"] = [more["data"][0]] + [(t + late, level) for t, level in more["data"][1:]]
+            cut = (2 + into + 0.25) * period
+            wires = {name: [(cut, tdm.level(trace, cut)), *(edge for edge in trace if edge[0] > cut)] for name, trace in more.items()}
+            start = wires["bck"][0][1] | wires["lrck"][0][1] << 1 | wires["data"][0][1] << 2
+        dut.ext_o.value, dut.ext_oe.value = start, BCK | LRCK | (0 if tx else SOUND)
+    await chip.run((1 << len(programs)) - 1)
+    await Timer(50 * US + rng.randrange(CLOCK), "ps")
+    mask, codec = 0 if master else BCK | LRCK | (0 if tx else SOUND), None
+    if master and not tx:
+        mask, codec = SOUND, Codec(dut, tdm.Talker(form, frames, late))
+        dut.ext_oe.value = SOUND
+    record, reel = shared(dut, 7), await keep.start(dut)
+    if master:
+        await chip.send(1, 1)
+    else:
+        await tdm_play(dut, wires, mask)
+    assert await answer(chip, 0, 200) == 0
+    assert not master or await answer(chip, 1, 10) == 0
+    await Timer(1, "us")
+    trace = record.stop()
+    if codec:
+        codec.over = True
+    # The first bit of a sample is taken at the first rise of BCK after LRCK, or one later. Its driver has to be on by then.
+    start = next(k for k, (_, (level, _)) in enumerate(trace) if level & LRCK)
+    rises = [t for (_, (old, _)), (t, (new, _)) in zip(trace[start:], trace[start + 1 :]) if new & BCK and not old & BCK]
+    begin = rises[delay] - tdm.SETUP
+    assert {now for (_, (_, now)), (t, _) in zip(trace, trace[1:] + [(ps(), 0)]) if t > begin} == {7 & ~mask}, "the chip does not drive its wires in the frames, or drives others"
+    assert not {now for _, (_, now) in trace if now & mask}, "the chip drives a wire of the other side"
+    got = None
+    if not tx:
+        words = await chip.read(DATA, 128, count * size // 16)
+        raw = tdm_audio.unpack(words, width)
+        got = [[sample >> extra for sample in raw[k : k + slots]] for k in range(0, len(raw), slots)]
+    return tdm_wires(trace), got, reel
+
+
+def tdm_same(wires, form, frames, got=None):
+    told = tdm.read(wires, form)
+    if got is None:
+        assert told == frames, f"the model gets {len(told)} frames, {sum(a == b for a, b in zip(told, frames))} of them right, {len(frames)} were asked"
+    else:
+        assert told == frames, f"on the wires are {len(told)} frames, {sum(a == b for a, b in zip(told, frames))} of them right, {len(frames)} were asked"
+        assert got == frames, f"{sum(a == b for a, b in zip(got, frames))} of {len(frames)} frames came to the host"
+
+
+def tdm_but_first(wires, form, frames):
+    """The model takes LRCK at the rising edges of BCK, as a codec does. A master that raises LRCK before its first BCK
+    hides the start of its first frame."""
+    told = tdm.read(wires, form)
+    assert told in (frames, frames[1:]), f"{len(told)} frames, asked were {len(frames)}"
+
+
+def tdm_judges(form, frames):
+    stack = [["tdm_audio", {"clock": 0, "frame": 1, "data": 2, "bps": form.width, "channels": form.slots}]]
+    return [{"stack": stack, "show": "tdm_audio", "expect": tdm.printed(frames, form)}]
+
+
+def tdm_frames(rng, form, count):
+    return [[rng.getrandbits(form.bits) for _ in range(form.slots)] for _ in range(count)]
+
+
+ROLES = {"master sends": (1, 1), "slave sends": (0, 1), "master receives": (1, 0), "slave receives": (0, 0)}
+
+
+@cocotb.test()
+@cocotb.parametrize(role=list(ROLES), delay=[1, 0], kind=[0, 1, 2])
+async def tdm_audio_roles(dut, role, delay, kind):
+    master, tx = ROLES[role]
+    if WRONG and not tx or SHORT and (kind != 1 or not delay and role != "slave sends"):
+        return
+    point, rng = Points(dut), draw(f"tdm {role} {delay} {kind}")
+    slots, width, bits = [(8, 32, 24), (16, 16, 16), rng.choice(OTHERS)][kind]
+    form = tdm.Format(slots, width, bits, delay)
+    size, number = slots * width, "4" if not delay else "1" if master and tx else "2" if tx else "3"
+    plan = [(rate, high) for rate, high in zip(tdm_rates(master, tx, size), (1, size // 2, size - 1))]
+    if SHORT:
+        plan = plan[1:2]
+    for rate, high in plan:
+        most = 14336 // size
+        frames = tdm_frames(rng, form, 2 if SHORT else 20 if rate < 5000 * size else min(most, rng.randrange(20, 57)))
+        name = f"{role}, {'delayed' if delay else 'left-justified'}, {slots} slots of {width}, BCK {rate / 1e6:.3f} MHz, {rate / size / 1000:.1f} kHz"
+        name += "" if master else f", LRCK high for {high}"
+        wires, got, reel = await tdm_burst(dut, rng, master, tx, form, rate, frames, high)
+        with point(f"{number} {name}, {len(frames)} frames"):
+            tdm_same(wires, form, frames, got)
+        if master:                                          # a receiver that takes LRCK with BCK, as the model, may miss the start
+            with point(f"{number} {name}, all frames but the first"):
+                if tx:
+                    tdm_but_first(wires, form, frames)
+                else:
+                    assert got == frames or got[1:] == frames[:-1], "other samples came to the host"
+            half = [b - a for (a, _), (b, _) in zip(wires["bck"][1:], wires["bck"][2:])]
+            dut._log.info(f"  BCK high or low for {min(half) / NS:.1f} to {max(half) / NS:.1f} ns")
+        await stop(dut, reel, f"tdm {role} {size}", tdm_judges(form, frames if tx else got) if delay and (tx or master) else [])
+    point.end()
+
+
+@cocotb.test(skip=SHORT)
+@cocotb.parametrize(role=["slave sends", "slave receives"], delay=[1, 0])
+async def tdm_audio_slave(dut, role, delay):
+    """The fastest BCK with many phases, LRCK and data a little after BCK, and a start in the middle of a frame."""
+    master, tx = ROLES[role]
+    if WRONG:
+        return
+    point, rng = Points(dut), draw(f"tdm slave {role} {delay}")
+    number, style = ("2" if tx else "3") if delay else "4", "delayed" if delay else "left-justified"
+    for k in range(12):
+        form = tdm.Format(*rng.choice([(8, 32, 24), (16, 16, 16), (4, 24, 24)]), delay)
+        size = form.slots * form.width
+        rate = min(TOP[master, tx], 191_000 * size)
+        frames = tdm_frames(rng, form, 6)
+        wires, got, _ = await tdm_burst(dut, rng, master, tx, form, rate, frames, rng.randrange(1, size), late=(0, tdm.LATE - 1)[k % 2])
+        with point(f"5 {role}, {style}, {form.slots} slots of {form.width}, BCK {rate / 1e6:.3f} MHz, phase {k}, data {(0, 30)[k % 2]} ns late"):
+            tdm_same(wires, form, frames, got)
+    form = tdm.Format(8, 32, 24, delay)
+    for k in range(6):
+        frames, into, high = tdm_frames(rng, form, 20), rng.randrange(1, 255), rng.choice((1, 128, 255))
+        rate = 256 * 16_000
+        wires, got, _ = await tdm_burst(dut, rng, master, tx, form, rate, frames, high, into=into)
+        with point(f"{number} {role}, {style}, starts {into} BCK inside a frame, LRCK high for {high}"):
+            tdm_same(wires, form, frames, got)
+    for lag in (2, 5, 10, 20):
+        frames = tdm_frames(rng, form, 20)
+        wires, got, _ = await tdm_burst(dut, rng, master, tx, form, 256 * 16_000, frames, 128, lag=lag * NS)
+        with point(f"{number} {role}, {style}, LRCK {lag} ns after the fall of BCK"):
+            tdm_same(wires, form, frames, got)
+    point.end()
+
+
+@cocotb.test(skip=SHORT)
+async def tdm_audio_192(dut):
+    """192 kHz itself. The clock of the chip is no multiple of it, so single frames are one tick shorter or longer."""
+    if WRONG:
+        return
+    point, rng = Points(dut), draw("tdm 192")
+    form = tdm.Format(4, 16, 16, 1)
+    for rate in (96_000, 191_000, 192_000):
+        frames = tdm_frames(rng, form, 40)
+        wires, got, _ = await tdm_burst(dut, rng, 1, 1, form, 64 * rate, frames)
+        name = f"5 master sends, 4 slots of 16, {rate / 1000:.0f} kHz, all frames but the first"
+        if rate < 192_000:
+            with point(name):
+                tdm_but_first(wires, form, frames)
+        else:                                               # the sheet lets us choose a rate, so this is only told
+            why = "?"
+            try:
+                tdm_but_first(wires, form, frames)
+            except (AssertionError, Wrong) as error:
+                why = str(error)
+            point.limit(name, why == "?", why)
+    point.end()
+
+
+@cocotb.test()
+async def tdm_audio_damage(dut):
+    if WRONG:
+        return
+    point, rng = Points(dut), draw("tdm damage")
+    form = tdm.Format(16, 16, 16, 1)
+    frames = tdm_frames(rng, form, 3 if SHORT else 20)
+    wires, _, _ = await tdm_burst(dut, rng, 1, 1, form, 4_096_000, frames)
+    tdm_but_first(wires, form, frames)
+    data, bck, lrck = wires["data"], wires["bck"], wires["lrck"]
+    k = rng.randrange(20, len(data) - 20)
+    edge = 2 * rng.randrange(100, len(bck) // 2 - 100)
+    for name, spoiled in {
+        "a bit lost": {"data": data[:k] + data[k + 2 :]},
+        "a data edge 115 ns late": {"data": data[:k] + [(data[k][0] + 115 * NS, data[k][1])] + data[k + 1 :]},
+        "a pulse of BCK lost": {"bck": bck[:edge] + bck[edge + 2 :]},
+        "LRCK one BCK late": {"lrck": [lrck[0]] + [(t + 1e12 / 4_096_000, v) for t, v in lrck[1:]]},
+        "a short pulse on BCK": {"bck": bck[: edge + 1] + [(bck[edge][0] + 30 * NS, bck[edge + 1][1]), (bck[edge][0] + 45 * NS, bck[edge][1])] + bck[edge + 1 :]},
+    }.items():
+        point.refused(f"damage master sends, {name}", tdm_but_first, wires | spoiled, form, frames)
+    point.end()
+
+
+@cocotb.test(skip=SHORT)
+@cocotb.parametrize(role=list(ROLES))
+async def tdm_audio_endless(dut, role):
+    """More than the scope sheet asks: sound without an end, in halves that the host fills or empties, at 48 kHz with 4 x 32."""
+    master, tx = ROLES[role]
+    if WRONG:
+        return
+    point, rng = Points(dut), draw(f"tdm endless {role}")
+    form = tdm.Format(4, 32, 24, 1)
+    halves, rate = 5, 0.999 * TOP[master, tx] if TOP[master, tx] < 6e6 else 48_000 * 128
+    frames = tdm_frames(rng, form, halves * tdm_audio.HALF * 16 // 128)
+    words = tdm_audio.pack([sample << 8 for frame in frames for sample in frame], 32)
+    data, programs = tdm_audio.setup(bool(master), bool(tx), 4, 32, None, delayed=True, bck=rate)
+    chip = await fresh(dut)
+    for k, program in enumerate(programs):
+        await chip.load(k, program)
+    await chip.write(DATA, 0, data)
+    if tx:
+        await chip.write(DATA, 128, words[: 2 * tdm_audio.HALF])
+    mask = SOUND if master else BCK | LRCK | (0 if tx else SOUND)
+    if master and tx:
+        mask = 0
+    dut.ext_o.value, dut.ext_oe.value = BCK if not master else 0, mask
+    await chip.run((1 << len(programs)) - 1)
+    await Timer(50 * US + rng.randrange(CLOCK), "ps")
+    if master and not tx:
+        Codec(dut, tdm.Talker(form, frames, 20 * NS))
+    record, reel = shared(dut, 7), await keep.start(dut)
+    if master:
+        await chip.send(1, 1)
+    else:
+        wires = tdm.wave(form, frames, 1e12 / rate, high=64)
+        cocotb.start_soon(tdm_play(dut, wires, mask))
+    got = []
+    with point(f"extra {role}, {len(frames)} frames without an end, BCK {rate / 1e6:.3f} MHz"):
+        for k in range(halves - (1 if tx else 0)):
+            n = await answer(chip, 1 if master and tx else 0, 5)
+            assert n == k % 2, f"notice {k} is {n}"
+            if tx and (k + 3) * tdm_audio.HALF <= len(words):
+                await chip.write(DATA, 128 + n * tdm_audio.HALF, words[(k + 2) * tdm_audio.HALF : (k + 3) * tdm_audio.HALF])
+            if not tx:
+                got += await chip.read(DATA, 128 + n * tdm_audio.HALF, tdm_audio.HALF)
+        trace = tdm_wires(record.stop())
+        if tx:
+            told = tdm.read(trace, form)
+            first = int(told[:1] != frames[:1])              # a master may hide its first frame, see tdm_but_first
+            assert len(told) >= len(frames) - 60 and told[: len(frames) - first] == frames[first : first + len(told)], f"{len(told)} frames, some wrong"
+        else:
+            tdm.read(trace, form)
+            assert got == words or master and got[8:] == words[:-8], f"{sum(a == b for a, b in zip(got, words))} of {len(words)} words are right"
+    await stop(dut, reel, f"tdm {role}", [])
+    point.end()
+
+
+@cocotb.test(skip=SHORT)
+@cocotb.parametrize(role=["slave sends", "slave receives"], delay=[1, 0])
+async def tdm_audio_joins(dut, role, delay):
+    """The clocks run already when the chip begins, at any moment of a frame."""
+    if WRONG:
+        return
+    tx = ROLES[role][1]
+    point, rng = Points(dut), draw(f"tdm joins {role} {delay}")
+    form, rate, count = tdm.Format(8, 32, 24, delay), 4_096_000, 12
+    for k in range(4):
+        sound = tdm_frames(rng, form, 20)
+        frames = sound[:count] if tx else sound
+        data, programs = tdm_audio.setup(False, bool(tx), 8, 32, count, delayed=bool(delay), bck=rate)
+        chip = await fresh(dut)
+        for n, program in enumerate(programs):
+            await chip.load(n, program)
+        await chip.write(DATA, 0, data)
+        if tx:
+            await chip.write(DATA, 128, tdm_audio.pack([sample << 8 for frame in frames for sample in frame], 32))
+        record = shared(dut, 7)
+        play = cocotb.start_soon(tdm_play(dut, tdm.wave(form, sound, 1e12 / rate, high=rng.choice((1, 100, 255))), BCK | LRCK | (0 if tx else SOUND)))
+        await Timer(rng.randrange(20 * US, 200 * US), "ps")
+        await chip.run((1 << len(programs)) - 1)
+        with point(f"{'4' if not delay else '2' if tx else '3'} {role}, {'delayed' if delay else 'left-justified'}, joins clocks that run, try {k}"):
+            assert await answer(chip, 0, 5) == 0
+            await play
+            if tx:
+                trace = record.stop()
+                on = next(t for t, (_, now) in trace if now & SOUND)     # until the driver is on, the wire is nobody's
+                wires = tdm_wires(trace)
+                early = [t for t, _ in wires["data"] if t <= on]
+                wires["data"] = [(wires["data"][0][0], tdm.level(wires["data"], on)), *(edge for edge in wires["data"] if edge[0] > on)]
+                dut._log.info(f"  the driver comes on {(on - trace[0][0]) / US:.3f} us after the start, {len(early)} levels of the wire before it are not judged")
+                told = tdm.read(wires, form)
+                assert any(told[n : n + count] == frames for n in range(len(told))), "the frames are not on the wire in one piece"
+            else:
+                raw = tdm_audio.unpack(await chip.read(DATA, 128, count * 16), 32)
+                got = [[sample >> 8 for sample in raw[n : n + 8]] for n in range(0, len(raw), 8)]
+                at = next((n for n in range(len(sound)) if sound[n : n + count] == got), None)
+                assert at is not None, "the host did not get frames in a row"
+                dut._log.info(f"  from frame {at} on")
+        record.over = True
+        dut.ext_oe.value = 0
     point.end()
