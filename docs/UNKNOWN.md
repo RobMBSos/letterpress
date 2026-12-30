@@ -102,6 +102,38 @@ python3 test/unknown.py --add build/unknown/drand-6774087-*.json
 
 This shows that the ear and the chip learn invented codes of a family that the ear knows, with the RTL in simulation and without noise on the wire. It does not show more than that. The limits are [below](#what-this-does-not-show).
 
+## Changed after the round: the names of real signals
+
+**`tools/learn.py` is not the file of the round any more.** The round ran with the file at commit `e9ca93e`, and its SHA-256 is in the report. To repeat the round, check out `e9ca93e`, or `faa3a14`, where all 12 files are the same. In this version `tools/learn.py` is another file, and `--add` does not mix reports of the two.
+
+The change is in the code behind `Ear.name()`. The code that finds a drawn code, up to `Ear.answer()`, is the same line for line. On 1,500 newly drawn wires without the chip both versions asked for the same recordings and gave the same answer. On 140 wires that must give no answer both gave none, but on some of them the new version asks for other recordings or gives another reason.
+
+`Ear.name()` is a second question to the ear, and the round did not ask it. If a wire is not of the drawn family, the ear says whether it is one of four real signals: UART, 10BASE-T, the WS2812 strip or an NEC infrared remote control. It gives the name, what it measured, such as the bit rate and the parity, and what it cannot know. Or it gives no name.
+
+`test/named.py` judges it, with signals made from the standards and with ten kinds of other wires that must get no name, some of them close relatives. A right name with one wrong number counts as wrong too. The first version gave wrong names. All of this is without the chip:
+
+| Signals | Version | Real signals named and measured right | Real signals without a name | Wrong, of all signals |
+|---|---|---|---|---|
+| 2,190, the ones that showed the faults | first | 1,044 of 1,200 | 150 | **86** |
+| the same | now | 1,195 of 1,200 | 5 | 0 |
+| 2,200 new ones | first | 1,026 of 1,200 | 166 | **106** |
+| the same | now | 1,198 of 1,200 | 2 | 0 |
+
+Most of the 86 were two mistakes: 65 times Manchester code at 10 Mb/s without an Ethernet frame was called 10BASE-T, and 13 times a Samsung remote control was called a UART. With the chip, the version of now named 8 of 8 real signals right and gave no name to 4 relatives.
+
+```sh
+python3 test/named.py "naming after the round" 300      # the 2,200 new ones, some minutes. The first version: at commit 928af16
+python3 test/named.py more-a 100                        # and more-b, more-c: the 2,190
+tools/named.sh "naming after the round"                 # the twelve with the chip, about 40 minutes
+```
+
+What this does not show:
+
+- The ear was repaired after its author knew these faults, and the new signals are of the same 14 kinds. Another relative that nobody thought of may still get a wrong name.
+- It knows four names. It does not name any other protocol.
+- Some numbers stay open. One stop bit with a pause and two stop bits can look the same, and then the ear says that it does not know. So it was for 82 of the 300 new UARTs. The length of the pause of a WS2812 strip was open for 84 of 300.
+- The signals come from a program, without spikes and noise, and the chip is the RTL in simulation.
+
 ## Before the round
 
 These seeds are ours. They are not the round.
