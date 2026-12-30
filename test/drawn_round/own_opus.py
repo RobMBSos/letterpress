@@ -5,7 +5,8 @@ flexray. They are not the judges of the round. Every number of a standard is wri
 programs. Through the pins. test/drawn_round/own_opus.sh runs them.
 
     SEED    any text. It changes all contents.
-    WRONG   yes: every program gets its mistake on purpose, and every test has to fail."""
+    WRONG   yes: every program gets its mistake on purpose, and every test has to fail. aud_rest is not
+            about the mistake."""
 
 import os
 import random
@@ -21,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from chip import DATA  # noqa: E402
 from test import power_up  # noqa: E402
 import tape as keep  # noqa: E402
+import em4100  # noqa: E402
 import stepper_motor  # noqa: E402
 
 SEED = os.environ.get("SEED", "letterpress")
@@ -183,3 +185,69 @@ async def stepper_moves(dut):
     await chip.send(0, stepper_motor.start(256, 2))
     assert await answer(chip, 0) == 1 and await answer(chip, 0) == total[0] + 3 & 0xFFFF
     assert len(before.times(1)) == 3
+
+
+# ---- EM4100 --------------------------------------------------------------------------------------------
+
+def frame_of(customer, data):
+    """The 64 bits of the data sheet (fig. 6), first bit first."""
+    rows = [(customer << 32 | data) >> 36 - 4 * k & 15 for k in range(10)]
+    bits = [1] * 9
+    for row in rows:
+        nibble = [row >> k & 1 for k in (3, 2, 1, 0)]
+        bits += nibble + [sum(nibble) % 2]
+    return bits + [sum(row >> k & 1 for row in rows) % 2 for k in (3, 2, 1, 0)] + [0]
+
+
+async def field(dut, pin, hertz, over):
+    """The field clock, half a period high, on an input P8 to P12."""
+    half, level = round(5e11 / hertz), 0
+    while not over:
+        dut.__getattr__("in").value = 0x1F & ~(1 << pin - 8) | level << pin - 8
+        level ^= 1
+        await Timer(half, "ps")
+
+
+@cocotb.test()
+@cocotb.parametrize(case=[0, 1, 2, 3])
+async def em4100_tag(dut, case):
+    """Random tags with both speeds of a bit and fields at both ends of the range, and a tag that changes."""
+    rng = draw(f"em4100 {case}")
+    hertz, cycles = ((125e3, 64), (100e3, 32), (150e3, 64), (rng.uniform(100e3, 150e3), 32))[case]
+    chip = await fresh(dut, em4100.parts(field=9, out=8, cycles=cycles, wrong=WRONG))
+    over = []
+    clock = cocotb.start_soon(field(dut, 9, hertz, over))
+    tags = [(rng.randrange(256), rng.getrandbits(32)) for _ in range(2)]
+    await chip.write(DATA, 300, [w for tag in tags for w in em4100.identifier(*tag)])
+    await chip.run(1)
+    await Timer(100, "us")
+    out = wire(dut, 8)
+    assert out.trace[0][1] == 1, "the switch is on before there is an identifier"
+    reel = await keep.start(dut)
+    await chip.send(0, 300)
+    period = 1e12 / hertz
+    await Timer(round(period * cycles * 64 * 1.4), "ps")
+    await chip.send(0, 303)
+    await Timer(round(period * cycles * 64 * 1.9), "ps")
+    await stop(dut, reel, "em4100_tag", [{
+        "stack": [["em4100", {"data": keep.sent(8), "polarity": "active-high", "datarate": cycles, "coilfreq": round(hertz)}]],
+        "show": "em4100=tag:rowparity-err:colparity-err",
+        "expect": [f"Tag: {c << 32 | d:010X}" for c, d in (tags[0], tags[0], tags[1])]}], every=60)  # fmt: skip
+    over.append(1)
+    await clock
+    # every half of every bit is a level of cycles / 2 cycles of the field
+    edges = out.trace[1:]
+    want = [half for bit in [0] + [b for tag in (tags[0], tags[0], tags[1]) for b in frame_of(*tag)] for half in (bit, 1 - bit)]
+    begin = edges[1][0] - period * cycles / 2     # the first half of the first bit may be one cycle short
+    assert 0 <= edges[0][0] - begin <= period + 1, "the stream does not begin with a zero"
+    levels, at, now = [], 0, 1
+    for k in range(len(want)):
+        middle = begin + (k + 0.5) * period * cycles / 2
+        while at < len(edges) and edges[at][0] <= middle:
+            now, at = edges[at][1], at + 1
+        levels.append(now)
+    assert levels == want, f"bit {next(k for k, (a, b) in enumerate(zip(levels, want)) if a != b) // 2} is wrong"
+    for t, _ in edges[1:]:
+        off = (t - begin) / (period * cycles / 2)
+        assert abs(off - round(off)) * cycles / 2 < 0.02, "an edge is not at a half of a bit"
+    dut._log.info(f"field {hertz / 1e3:.1f} kHz, {cycles} cycles: {len(levels) // 2} bits")

@@ -2,7 +2,7 @@
 # The author's own tests of stepper_motor, em4100, aud, sda2506 and flexray (own_opus.py).
 #   test/drawn_round/own_opus.sh [name]             SEED="any words" changes all contents
 #   TAPES=yes test/drawn_round/own_opus.sh [name]   then the sigrok decoders read what the wires did
-#   WRONG=yes test/drawn_round/own_opus.sh [name]   the mistakes on purpose. Every test has to fail
+#   WRONG=yes test/drawn_round/own_opus.sh [name]   the mistakes on purpose. Every test but aud_rest has to fail
 cd "$(dirname "$0")/../.." && mkdir -p build
 [ "$TAPES" = yes ] && rm -rf test/tapes
 tools/box.sh "cd test && export SEED='${SEED:-letterpress}' WRONG=$WRONG PYTHONPATH=/w/test/drawn_round; SIM=verilator timeout ${LIMIT:-900} make COCOTB_TEST_MODULES=own_opus \
