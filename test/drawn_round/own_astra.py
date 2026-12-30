@@ -188,3 +188,109 @@ async def dcf_clock(dut):
     log = await chip.read(DATA, 1, count)
     assert list(dcf.minutes(log)) == [values[0], values[5]]
     dut._log.info(f"DCF RX {chip.top} words, {count} marks logged, normal and leap, parity/missing/extra rejected")
+
+
+import tdm_audio as tdm
+
+
+async def audio_case(dut, rng, master, tx, slots, width, delayed, frames):
+    size = slots * width
+    data, programs = tdm.setup(master, tx, slots, width, frames, delayed)
+    values = [rng.getrandbits(width) & (~255 if width == 32 else -1) for _ in range(slots * frames)]
+    bits = [v >> j & 1 for v in values for j in reversed(range(width))]
+    if delayed:
+        bits.insert(0, 0)
+    chip = await start(dut, drive=(0 if master else 3) | (0 if tx else 4), outputs=1)
+    for i, program in enumerate(programs):
+        await chip.load(i, program)
+    await chip.write(DATA, 0, data)
+    if tx:
+        await chip.write(DATA, 128, tdm.pack(values, width))
+    await chip.run(3 if master else 1)
+    await delay(50 * US + rng.randrange(CLK))
+    trace = []
+    watcher = cocotb.start_soon(observe(dut.bus, 7, trace))
+    if master:
+        await chip.send(1, 0)
+    else:
+        # Attach in mid-frame. The first clock without LRCK is not data.
+        dut.ext_o.value = 0
+        await delay(400_000)
+        dut.ext_o.value = 1
+        await delay(400_000)
+    if master and tx:
+        await delay(len(bits) * 801_000 + 5 * US)
+    else:
+        for i, bit in enumerate(bits):
+            if master:
+                await wait_fall(dut)
+                await delay(1 if i % 2 else 30_000)
+                dut.ext_o.value = bit << 2
+            else:
+                index = i // size
+                high = [1, size // 2, size - 1][index % 3]
+                lr = int(i % size < high and index < frames)
+                pins = lr << 1 | (int(dut.ext_o.value) & 4)
+                dut.ext_o.value = pins
+                late = 30_000 if i % 2 else 0
+                if late:
+                    await delay(late)
+                dut.ext_o.value = lr << 1 | bit << 2
+                await delay(400_000 - late)
+                dut.ext_o.value = 1 | lr << 1 | bit << 2
+                await delay(400_000)
+        if not master:
+            dut.ext_o.value = int(dut.ext_o.value) & 4
+        await delay(3 * US)
+    watcher.cancel()
+    samples = []
+    last_change = last_rise = last_clock = 0
+    for (prev, a), (time, b) in zip(trace, trace[1:]):
+        if (a ^ b) & 6:
+            assert not b & 1 and time - last_rise >= 10_000
+            last_change = time
+        if (a ^ b) & 1:
+            assert time - last_clock >= 35_000
+            last_clock = time
+            if b & 1:
+                assert time - last_change >= 10_000
+                last_rise = time
+                samples.append(b >> 1)
+    if not master:
+        samples = samples[1:]
+    assert len(samples) == len(bits), (len(samples), len(bits), trace[:12], trace[-6:])
+    for i, b in enumerate(samples):
+        if master:
+            assert b & 1 == int(i % size == 0 and i < frames * size)
+        if i >= delayed:
+            assert b >> 1 == bits[i], (i, samples[:10], bits[:10], trace[:10])
+    assert await chip.receive(0, 5) == 0
+    if master:
+        assert await chip.receive(1, 5) == 0
+    if not tx:
+        got = tdm.unpack(await chip.read(DATA, 128, len(values) * width // 16), width)
+        assert values == got, (values[:8], got[:8])
+    dut._log.info(f"TDM master={master} tx={tx} delayed={delayed} {slots}x{width} {frames} frames "
+                  f"{chip.top} words {len(programs)} threads/voices BCK {tdm.BCK} Hz")
+
+
+async def wait_fall(dut):
+    while not int(dut.bus.value) & 1:
+        await dut.bus.value_change
+    while True:
+        await dut.bus.value_change
+        if not int(dut.bus.value) & 1:
+            return
+
+
+@cocotb.test()
+async def tdm_audio(dut):
+    rng = random.Random(SEED)
+    for slots, width in [(8, 32), (16, 16), (4, 24)]:
+        for master in (True, False):
+            for tx in (True, False):
+                for delayed in (True, False):
+                    role = ("m" if master else "s") + ("t" if tx else "r")
+                    if role in os.getenv("AUDIO", "mt mr st sr").split():
+                        await audio_case(dut, rng, master, tx, slots, width, delayed,
+                                         int(os.getenv("FRAMES", 20)))
