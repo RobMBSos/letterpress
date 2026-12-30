@@ -5,9 +5,10 @@ flexray. They are not the judges of the round. Every number of a standard is wri
 programs. Through the pins. test/drawn_round/own_opus.sh runs them.
 
     SEED    any text. It changes all contents.
-    WRONG   yes: every program gets its mistake on purpose, and every test has to fail. aud_rest is not
-            about the mistake."""
+    WRONG   yes: every program gets its mistake on purpose, and every test has to fail. aud_rest and
+            flexray_symbols do not show the mistake."""
 
+import bisect
 import os
 import random
 import sys
@@ -24,6 +25,7 @@ from test import power_up  # noqa: E402
 import tape as keep  # noqa: E402
 import aud  # noqa: E402
 import em4100  # noqa: E402
+import flexray  # noqa: E402
 import sda2506  # noqa: E402
 import stepper_motor  # noqa: E402
 
@@ -201,11 +203,13 @@ def frame_of(customer, data):
     return bits + [sum(row >> k & 1 for row in rows) % 2 for k in (3, 2, 1, 0)] + [0]
 
 
-async def field(dut, pin, hertz, over):
+async def field(dut, pin, hertz, over, rises):
     """The field clock, half a period high, on an input P8 to P12."""
     half, level = round(5e11 / hertz), 0
     while not over:
         dut.__getattr__("in").value = 0x1F & ~(1 << pin - 8) | level << pin - 8
+        if level:
+            rises.append(ps())
         level ^= 1
         await Timer(half, "ps")
 
@@ -217,8 +221,8 @@ async def em4100_tag(dut, case):
     rng = draw(f"em4100 {case}")
     hertz, cycles = ((125e3, 64), (100e3, 32), (150e3, 64), (rng.uniform(100e3, 150e3), 32))[case]
     chip = await fresh(dut, em4100.parts(field=9, out=8, cycles=cycles, wrong=WRONG))
-    over = []
-    clock = cocotb.start_soon(field(dut, 9, hertz, over))
+    over, rises = [], []
+    clock = cocotb.start_soon(field(dut, 9, hertz, over, rises))
     tags = [(rng.randrange(256), rng.getrandbits(32)) for _ in range(2)]
     await chip.write(DATA, 300, [w for tag in tags for w in em4100.identifier(*tag)])
     await chip.run(1)
@@ -252,6 +256,9 @@ async def em4100_tag(dut, case):
     for t, _ in edges[1:]:
         off = (t - begin) / (period * cycles / 2)
         assert abs(off - round(off)) * cycles / 2 < 0.02, "an edge is not at a half of a bit"
+    late = [t - rises[bisect.bisect(rises, t) - 1] for t, _ in edges[1:]]
+    assert max(late) < 100_000, "the output is late"
+    dut._log.info(f"the output moves {min(late) / 1e3:.0f} to {max(late) / 1e3:.0f} ns after the field")
     dut._log.info(f"field {hertz / 1e3:.1f} kHz, {cycles} cycles: {len(levels) // 2} bits")
 
 
@@ -518,3 +525,307 @@ async def sda2506_memory(dut, case):
     assert [step[0] for step in steps] == [entry[0] for entry in memory.log]
     dut._log.info(f"sda2506: {len(steps)} operations")
     await stop(dut, reel, f"sda2506 {case}", [eeprom_tape(800_000, steps)], every=75)
+
+
+# ---- FlexRay -------------------------------------------------------------------------------------------------
+
+def remainder(bits, poly, size, seed):
+    """4.5.1 of the specification: the register after these bits."""
+    register = seed
+    for bit in bits:
+        top = register >> size - 1
+        register = register << 1 & (1 << size) - 1
+        if top ^ bit:
+            register ^= poly
+    return register
+
+
+SEED_OF = {"A": 0xFEDCBA, "B": 0xABCDEF}
+TSS = {10e6: (6, 15), 5e6: (4, 8), 2.5e6: (3, 5)}
+
+
+def line(value, size):
+    return [value >> k & 1 for k in range(size - 1, -1, -1)]
+
+
+class Frame:
+    """One frame as the standard draws it (4.2, 4.3). `flags` are reserved, preamble, non-null, sync and startup."""
+
+    def __init__(self, channel, flags, ident, cycle, payload, trail=0):
+        self.channel, self.flags, self.ident, self.cycle, self.payload, self.trail = channel, flags, ident, cycle, bytes(payload), trail
+        head = line(flags, 5) + line(ident, 11) + line(len(payload) // 2, 7)
+        self.header_sum = remainder(head[3:], 0x385, 11, 0x01A)
+        self.content = head + line(self.header_sum, 11) + line(cycle, 6) + [bit for byte in self.payload for bit in line(byte, 8)]
+        self.sum = remainder(self.content, 0x5D6DCB, 24, SEED_OF[channel])
+
+    def bits(self, start):
+        """Everything on the wire: start sequences, bytes, the frame end, and the trailing sequence of a dynamic frame."""
+        whole, out = self.content + line(self.sum, 24), [0] * start + [1]
+        for k in range(0, len(whole), 8):
+            out += [1, 0] + whole[k : k + 8]
+        return out + [0, 1] + ([0] * self.trail + [1] if self.trail else [])
+
+    def words(self):
+        """What the program has to give the host."""
+        parts = [sum(bit << 15 - k for k, bit in enumerate(self.content[at : at + 16])) for at in (0, 16, 32)]
+        parts[2] &= 0xFF00
+        return parts + [self.payload[k] << 8 | self.payload[k + 1] for k in range(0, len(self.payload), 2)]
+
+    def order(self):
+        reserved, preamble, full, sync, startup = line(self.flags, 5)
+        return flexray.frame(self.ident, self.payload, self.cycle, preamble, 1 - full, sync, startup, self.trail // 3, reserved)
+
+    def lines(self):
+        """What the sigrok decoder prints."""
+        reserved, preamble, full, sync, startup = line(self.flags, 5)
+        return [f"Reserved bit: {reserved}", f"Payload preamble indicator: {preamble}", f"Null frame indicator: {'data' if full else 'null'} frame",
+                f"Sync frame indicator: {sync}", f"Startup frame indicator: {startup}", f"Frame ID: {self.ident}",
+                f"Payload length: {len(self.payload) // 2}", f"Header CRC: 0x{self.header_sum:X} (OK)", f"Cycle: {self.cycle}",
+                *(f"Data byte {k}: 0x{byte:02x}" for k, byte in enumerate(self.payload)), f"Frame CRC: 0x{self.sum:X} (OK)", "Frame end sequence"]  # fmt: skip
+
+
+def some_frame(rng, channel, words, dynamic=False):
+    full = rng.randrange(4) > 0
+    sync = 0 if dynamic else rng.randrange(2)
+    flags = (rng.randrange(2) & full) << 3 | full << 2 | sync << 1 | (sync & rng.randrange(2))
+    payload = [rng.randrange(256) if full else 0 for _ in range(2 * words)]
+    return Frame(channel, flags, rng.randrange(1, 2048 if dynamic else 1024), rng.randrange(64), payload, 3 * rng.randrange(1, 30) if dynamic else 0)
+
+
+class Bus:
+    """The far end of the RxD pins, P8 and P9."""
+
+    def __init__(self, dut):
+        self.dut, self.level = dut, 0x1F
+
+    async def play(self, bit, bits, period, shake=lambda: 0):
+        """Plays bits with every edge moved a little. Returns when the first one began."""
+        begin, now = ps(), 1
+        for k, level in enumerate(bits + [1]):
+            if level != now:
+                wait = round(begin + k * period + shake() - ps())
+                if wait > 0:
+                    await Timer(wait, "ps")
+                self.level = self.level & ~(1 << bit) | level << bit
+                self.dut.__getattr__("in").value = self.level
+                now = level
+        await Timer(max(1, round(begin + len(bits) * period - ps())), "ps")
+        return begin
+
+
+def said_frames(data, enable, frames, start, bit):
+    """Checks TxD and TxEN of one channel against whole frames, to 3 ns in every edge. Returns when each one began."""
+    ons, offs = enable.times(0), enable.times(1)
+    assert len(ons) == len(offs) == len(frames), f"TxEN was low {len(ons)} times for {len(frames)} frames"
+    begins = []
+    for on, off, frame in zip(ons, offs, frames):
+        bits = frame.bits(start)
+        assert abs(off - on - len(bits) * bit) < 3_000, f"TxEN is low for {(off - on) / bit:.2f} bits, {len(bits)} are right"
+        want = [(k, level) for k, (level, old) in enumerate(zip(bits, [1] + bits)) if level != old]
+        got = [(t, level) for t, level in data.trace[1:] if on <= t <= off]
+        assert [level for _, level in got] == [level for _, level in want], "TxD has the wrong edges"
+        assert all(abs(t - on - k * bit) < 3_000 for (t, _), (k, _) in zip(got, want)), "an edge of TxD at the wrong time"
+        begins.append(on)
+    assert all(any(on <= t <= off for on, off in zip(ons, offs)) for t, _ in data.trace[1:]), "TxD moves while TxEN is high"
+    return begins
+
+
+async def flexray_chip(dut, speed, start):
+    dut.__getattr__("in").value = 0x1F
+    chip = await fresh(dut, flexray.parts(speed, start=start, wrong=WRONG))
+    await chip.run(15)
+    await Timer(40, "us")
+    return chip
+
+
+def flexray_tape(channel, pin, speed, frames):
+    names = "reserved-bit:ppi:null-frame:sync-frame:startup-frame:id:length:header-crc:cycle:data-byte:frame-crc:cid-delimiter:cas"
+    return {"stack": [["flexray", {"channel": pin, "channel_type": channel, "bitrate": round(speed)}]],
+            "show": "flexray=" + names, "expect": [text for frame in frames for text in frame.lines()]}
+
+
+@cocotb.test()
+@cocotb.parametrize(mbit=[10, 5, 2.5])
+async def flexray_frames(dut, mbit):
+    """Both channels receive and send at the same time. Clocks 0.3 percent apart, edges up to an eighth of a bit away."""
+    speed = mbit * 1e6
+    rng, bit, start = draw(f"flexray {mbit}"), 1e12 / speed, {10: 9, 5: 6, 2.5: 3}[mbit]
+    ours = {10: 6, 5: 12, 2.5: 24}[mbit] * CLOCK
+    chip, bus = await flexray_chip(dut, speed, start), Bus(dut)
+    wires = {c: (wire(dut, 8 + 2 * k), wire(dut, 9 + 2 * k)) for k, c in enumerate("AB")}
+    reel, sent, heard, lock = await keep.start(dut), {"A": [], "B": []}, {"A": [], "B": []}, []
+    sizes = [0, 1, 2, 127 if mbit == 10 else 40, 5, 0, 13]
+
+    async def receive(k, channel):
+        """The chip listens on this channel, or speaks: a node never does both on one."""
+        for turn, words in enumerate(sizes):
+            if (turn + k) % 2:
+                frame = some_frame(rng, channel, words, dynamic=turn > 3)
+                at = 780 + 122 * k if words < 120 else 780
+                while lock:
+                    await Timer(1, "us")
+                lock.append(1)
+                await chip.write(DATA, at, frame.order())
+                await chip.send(k, at)
+                lock.clear()
+                expect = flexray.SENT
+                sent[channel].append(frame)
+            else:
+                frame = some_frame(rng, channel, words, dynamic=turn > 3)
+                period = bit * (1 + rng.choice((-0.0015, 0.0015)))
+                await Timer(round(45 * bit), "ps")      # idle after the own frame
+                await bus.play(k, frame.bits(rng.randrange(TSS[speed][0], TSS[speed][1] + 1)), period, lambda: rng.uniform(-bit / 8, bit / 8))
+                heard[channel].append(frame)
+                expect = None
+            for _ in range(400):
+                while lock:
+                    await Timer(1, "us")
+                lock.append(1)
+                word = (await chip.read(2, k))[0] if (await chip.status())["out"] >> k & 1 else None
+                got = await chip.read(DATA, (word & 1023) + 1, len(frame.words())) if word is not None and word >> 12 == 1 else None
+                lock.clear()
+                if word is not None:
+                    break
+                await Timer(2, "us")
+            if expect is not None:
+                assert word == expect, f"{channel}: {word} after a frame that was sent"
+            else:
+                assert word is not None and word >> 12 == 1, f"{channel}: {word} for a good frame of {words} words"
+                assert got == frame.words(), f"{channel}: the wrong contents"
+
+    tasks = [cocotb.start_soon(receive(k, c)) for k, c in enumerate("AB")]
+    for task in tasks:
+        await task
+    await Timer(20, "us")
+    for channel, (data, enable) in wires.items():
+        said_frames(data, enable, sent[channel], start, ours)
+    judges = [flexray_tape(c, keep.sent(8 + 2 * k), speed, sent[c]) for k, c in enumerate("AB")]
+    judges += [flexray_tape(c, keep.heard(8 + k), speed, heard[c]) for k, c in enumerate("AB")]
+    assert [(await chip.read(DATA, 192 + 32 * k + 4))[0] for k in (0, 1)] == [0, 0], "a report was lost"
+    dut._log.info(f"flexray at {mbit} Mbit/s: {sum(map(len, sent.values()))} frames sent, {sum(map(len, heard.values()))} heard")
+    await stop(dut, reel, f"flexray {mbit}", judges)
+
+
+@cocotb.test()
+@cocotb.parametrize(mbit=[10, 2.5])
+async def flexray_damage(dut, mbit):
+    """One damage in each frame, and a good frame after it. Then the shortest pause between two frames."""
+    speed = mbit * 1e6
+    rng, bit = draw(f"flexray damage {mbit}"), 1e12 / speed
+    chip, bus = await flexray_chip(dut, speed, None), Bus(dut)
+    start = {10: 9, 2.5: 3}[mbit]
+    for turn in range(8):
+        k = turn % 2
+        frame = some_frame(rng, "AB"[k], 3)
+        good = frame.bits(start)
+        bits, first = list(good), start + 1
+        kind = ("bss", "header", "payload", "sum", "end low", "end high", "bss high", "channel")[turn]
+        place = {"bss": first + 10 * 6 + 1, "header": 0, "payload": first + 10 * 7 + 4, "sum": first + 10 * 12 + 3,
+                 "end low": len(bits) - 2, "end high": len(bits) - 1, "bss high": first + 10 * 3, "channel": 0}[kind]  # fmt: skip
+        if kind == "channel":                   # a right frame of the other channel
+            other = Frame("BA"[k], frame.flags, frame.ident, frame.cycle, frame.payload)
+            bits = other.bits(start)
+        elif kind == "header":                  # only the sum of the header is wrong, the one of the frame covers it
+            other = Frame("AB"[k], frame.flags, frame.ident, frame.cycle, frame.payload)
+            other.content[30] ^= 1
+            other.sum = remainder(other.content, 0x5D6DCB, 24, SEED_OF["AB"[k]])
+            bits = other.bits(start)
+        else:
+            bits[place] ^= 1
+        if kind == "end high":
+            bits += [0, 0]
+        await bus.play(k, bits, bit)
+        words = [await answer(chip, k)]
+        if kind == "end low" and mbit == 10:    # the one damage that the program does not see at this speed
+            assert words[0] >> 12 == 1, f"{kind}: {words[0]:04X}"
+            continue
+        assert words[0] >> 12 == 2, f"{kind}: {words[0]:04X}"
+        if kind in ("header", "payload", "sum", "channel", "end high"):
+            assert words[0] & 15 == {"header": 2, "end high": 4}.get(kind, 3), f"{kind}: {words[0]:04X}"
+        await Timer(round(200 * bit), "ps")
+        while (await chip.status())["out"] >> k & 1:
+            words.append((await chip.read(2, k))[0])
+        dut._log.info(f"{kind}: {' '.join(f'{w:04X}' for w in words)}")
+        assert all(word >> 12 == 2 for word in words), f"{kind}: {words}"
+        await bus.play(k, good, bit)
+        word = await answer(chip, k)
+        assert word >> 12 == 1 and await chip.read(DATA, (word & 1023) + 1, 6) == frame.words(), f"after {kind}: {word:04X}"
+    # two frames with less and less between them
+    least = None
+    for pause in (60, 50, 45, 40, 36, 32, 30, 28, 26, 24, 22, 20, 18, 16, 14, 11):
+        pair = [some_frame(rng, "A", 2) for _ in range(2)]
+        await bus.play(0, pair[0].bits(start) + [1] * pause + pair[1].bits(start), bit)
+        await Timer(round(60 * bit) + 3_000_000, "ps")
+        # the first report waits in the box, so the second one is counted as lost if it came
+        first = await answer(chip, 0)
+        assert first >> 12 == 1
+        lost = (await chip.read(DATA, 196))[0]
+        await chip.write(DATA, 196, [0])
+        buffers = [await chip.read(DATA, 257 + 131 * n, 5) for n in (0, 1)]
+        if lost == 1 and pair[0].words() in buffers and pair[1].words() in buffers:
+            least = pause
+        else:
+            break
+        await Timer(20, "us")
+    dut._log.info(f"flexray at {mbit} Mbit/s: two frames with {least} idle bits between them are both read, {pause} are too few")
+    assert least is not None
+
+
+@cocotb.test()
+async def flexray_node(dut):
+    """The chip has a static slot on channel A and follows the frame of another node, which is 0.15 percent slow or fast."""
+    rng, bit = draw("flexray node"), 1e5
+    chip, bus = await flexray_chip(dut, 10e6, None), Bus(dut)
+    wires = wire(dut, 8), wire(dut, 9)
+    reel = await keep.start(dut)
+    unit, length = 16 * CLOCK, 1500                         # a cycle of 1500 units, 400 us
+    mine = some_frame(rng, "A", 4)
+    await chip.write(DATA, 780, mine.order())
+    await chip.write(DATA, 192 + 16, [7, 600, length, 0, 780, 3])
+    leader, begins, cycles = [], [], []
+    for cycle in (61, 62, 63, 0, 1, 2, 3, 4, 5):
+        begin = ps()
+        if cycle not in (1, 4, 5):                          # it is silent for one cycle, later for more
+            frame = Frame("A", 0b00111, 7, cycle, [rng.randrange(256) for _ in range(6)])
+            await bus.play(0, frame.bits(9), bit * 1.0015, lambda: rng.uniform(-12_000, 12_000))
+            word = await answer(chip, 0)
+            assert word >> 12 == 1 and await chip.read(DATA, (word & 1023) + 1, 6) == frame.words(), f"{word:04X}"
+        begins.append(begin)
+        cycles.append(cycle)
+        assert await answer(chip, 0) == flexray.SENT
+        await Timer(round(begin + length * unit * 1.0015 - ps()), "ps")
+    await Timer(1000, "us")
+    assert not (await chip.status())["out"] & 1, "it goes on without the other node"
+    frames = [Frame("A", mine.flags, mine.ident, cycle, mine.payload) for cycle in cycles]
+    ours = said_frames(*wires, frames, 9, 6 * CLOCK)
+    off = [(at - begin) / 1e6 for at, begin in zip(ours, begins)]
+    dut._log.info("start of the own frame after the other node, us: " + " ".join(f"{t:.2f}" for t in off))
+    near = [t for t, cycle in zip(off, cycles) if cycle not in (1, 4, 5)]
+    assert max(near) - min(near) < 0.5, "the slot moves"
+    await stop(dut, reel, "flexray_node", [flexray_tape("A", keep.sent(8), 10e6, frames)])
+
+
+@cocotb.test()
+@cocotb.parametrize(mbit=[10, 5, 2.5])
+async def flexray_symbols(dut, mbit):
+    """Collision avoidance symbol and wakeup pattern, sent and heard."""
+    bit, start = 1e12 / (mbit * 1e6), {10: 9, 5: 6, 2.5: 3}[mbit]
+    ours = {10: 6, 5: 12, 2.5: 24}[mbit] * CLOCK
+    chip, bus = await flexray_chip(dut, mbit * 1e6, None), Bus(dut)
+    data, enable = wire(dut, 10), wire(dut, 11)
+    await chip.send(1, flexray.symbol(start + 30))
+    assert await answer(chip, 1) == flexray.SENT
+    low = {10: 60, 5: 30, 2.5: 15}[mbit]                    # 6 us low and 18 us idle (table B-35 and B-36)
+    await chip.send(1, flexray.symbol(low, times=5, idle=True))
+    assert await answer(chip, 1) == flexray.SENT
+    await Timer(5, "us")
+    for name, trace in (("TxD", data), ("TxEN", enable)):
+        falls, rises = trace.times(0), trace.times(1)
+        long = [(b - a) / ours for a, b in zip(falls, rises)]
+        assert [round(n, 2) for n in long] == [start + 30] + [low] * 5, f"{name}: low for {long} bits"
+        assert all(round((b - a) / ours, 2) == 4 * low for a, b in zip(falls[1:], falls[2:])), f"{name}: the wakeup symbols"
+    for bits in (start + 30, 29):
+        await Timer(round(60 * bit), "ps")
+        await bus.play(1, [0] * bits, bit)
+        word = await answer(chip, 1)
+        assert word >> 12 == 3 and abs((word & 0xFFF) * 16 * CLOCK - bits * bit) < 1e6, f"{word:04X} for {bits} low bits"

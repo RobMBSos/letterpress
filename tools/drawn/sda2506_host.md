@@ -1,6 +1,6 @@
 # SDA 2506: host interface
 
-Program: `tools/drawn/sda2506.py`. It is the controller. One thread, one voice and three pins. 95 words of program with the loader. Other programs can run on the other threads.
+Program: `tools/drawn/sda2506.py`. It is the controller. One thread, one voice and three pins. 93 words of program with the loader. Other programs can run on the other threads.
 
 ## Load
 

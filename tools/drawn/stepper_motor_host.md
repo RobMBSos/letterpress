@@ -55,7 +55,7 @@ Two words for each list, in this order. The next list waits until both are read.
 1. Status. 0: all moves done. 1: a move with an interval below 15 or above 32767 was found. The moves before it are done, it and the ones after it are not.
 2. Position: 16 bits, signed, up is positive. It is 0 after `run`.
 
-The position is also in the data memory at `base + 59` and can be read at any time. It moves less than 2 us after STEP rises.
+The position is also in the data memory at `base + 59` and can be read at any time. It counts a step when its letter begins, just before STEP rises.
 
 ## Limits
 
