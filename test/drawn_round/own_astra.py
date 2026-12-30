@@ -294,3 +294,177 @@ async def tdm_audio(dut):
                     if role in os.getenv("AUDIO", "mt mr st sr").split():
                         await audio_case(dut, rng, master, tx, slots, width, delayed,
                                          int(os.getenv("FRAMES", 20)))
+
+
+import avr_pdi as pdi
+
+
+def pdi_frame(byte):
+    data = [(byte >> i) & 1 for i in range(8)]
+    return [0] + data + [sum(data) % 2, 1, 1]
+
+
+def transactions(rng):
+    # Explicit peer bytes from XMEGA AU figure 32-14.
+    yield "LDCS", dict(address=2), [0x82], [0], 128
+    yield "STCS", dict(address=2, value=6), [0xc2, 6], [], 0
+    yield "KEY", dict(value=pdi.KEY), [0xe0, 0xff, 0x88, 0xd8, 0xcd, 0x45, 0xab, 0x89, 0x12], [], 0
+    yield "LDCS", dict(address=0), [0x80], [2], 2
+    yield "STCS", dict(address=1, value=0x59), [0xc1, 0x59], [], 0
+    yield "LDCS", dict(address=1), [0x81], [1], 2
+    for size in range(1, 5):
+        addr = rng.randrange(8, 230)
+        args = dict(address=addr, size=size, length=size)
+        raw = list(rng.randbytes(size))
+        field = [addr] + [0] * (size - 1)
+        value = int.from_bytes(bytes(raw), "little")
+        yield "STS", dict(args, value=value), [0x40 + 5 * (size - 1)] + field + raw, [], 0
+        yield "LDS", args, [5 * (size - 1)] + field, raw, 2
+        yield "ST", dict(mode=2, value=addr, size=size), [0x68 + size - 1] + field, [], 0
+        yield "LD", dict(mode=2, size=size), [0x28 + size - 1], field, 2
+        yield "ST", dict(size=size, value=value), [0x60 + size - 1] + raw, [], 0
+        yield "LD", dict(size=size), [0x20 + size - 1], raw, 2
+    yield "STCS", dict(address=2, value=4), [0xc2, 4], [], 0
+    for count, size in [(1, 2), (3, 4), (0, 1), (2, 3)]:
+        raw = list(rng.randbytes(count + 1))
+        for store in (True, False):
+            yield "ST", dict(mode=2, value=5), [0x68, 5], [], 0
+            yield "REPEAT", dict(value=count, size=size), [0xa0 + size - 1, count] + [0] * (size - 1), [], 0
+            if store:
+                value = int.from_bytes(bytes(raw), "little")
+                yield "ST", dict(mode=1, repeat=count + 1, value=value), [0x64] + raw, [], 0
+            else:
+                yield "LD", dict(mode=1, repeat=count + 1), [0x24], raw, 8
+
+
+@cocotb.test()
+async def pdi_target(dut):
+    rng = random.Random(SEED)
+    chip = await start(dut, drive=3, outputs=1)
+    image, source = pdi.target(rng.randbytes(256))
+    await chip.write(DATA, 0, image)
+    await chip.load(0, source)
+    await chip.run(1)
+    await delay(4 * US)
+
+    async def pulse(sent, expect=None, pause=False):
+        dut.ext_oe.value = 2 if sent is None else 3
+        dut.ext_o.value = sent or 0
+        await delay((50 if pause else 4) * US)
+        pin = int(dut.bus.value) & 1
+        oe = int(dut.uio_oe.value) & 1
+        assert oe == int(expect is not None), (ctx, now(), pin, oe, sent, expect)
+        if expect is not None:
+            assert pin == expect, (ctx, now(), pin, expect)
+        dut.ext_o.value = 2 | (sent or 0)
+        await delay(4 * US)
+        assert int(dut.bus.value) & 1 == pin
+
+    ctx = "enable"
+    for _ in range(16):
+        await pulse(1)
+    cases = list(transactions(rng))
+    for ctx in cases:
+        _, _, request, reply, guard = ctx
+        for byte in request:
+            for bit in pdi_frame(byte):
+                await pulse(bit)
+        if reply:
+            for i in range(guard):
+                await pulse(None, pause=i == 1)
+            for byte in reply:
+                for bit in pdi_frame(byte):
+                    await pulse(None, bit)
+            await pulse(None)
+    for fault in (9, 10, 11):
+        bad = pdi_frame(0x82)
+        bad[fault] ^= 1
+        for bit in bad + pdi_frame(0x82) + [1] * 10 + [0] * 12 + [1] + pdi_frame(0x82):
+            await pulse(bit)
+        for _ in range(8):
+            await pulse(None)
+        for bit in pdi_frame(4):
+            await pulse(None, bit)
+        await pulse(None)
+    assert await chip.read(DATA, 269) == [1]
+    dut._log.info(f"PDI target {chip.top} words, {len(cases)} instructions, 3 faults and recovery")
+
+
+@cocotb.test()
+async def pdi_programmer(dut):
+    rng = random.Random(SEED)
+    cases = list(transactions(rng))
+    script, replies, wire = [], {}, []
+    for name, args, request, reply, guard in cases:
+        encoded = pdi.instruction(name, **args)
+        assert encoded == request + [pdi.RX] * len(reply)
+        script.extend(encoded)
+        wire.extend((b, None) for b in request)
+        if reply:
+            wire.append((None, guard + rng.randrange(3)))
+            for i, b in enumerate(reply, len(script) - len(reply)):
+                replies[i] = b
+                wire.append((None, pdi_frame(b)))
+            wire.append((None, 1))
+    for length in (2, 3, 4):
+        address = rng.randrange(1 << (8 * length))
+        script.extend(pdi.instruction("LDS", length=length, address=address))
+        replies[len(script) - 1] = rng.randrange(256)
+        wire.extend((b, None) for b in [4 * (length - 1), *address.to_bytes(length, "little")])
+        wire += [(None, 12), (None, pdi_frame(replies[len(script) - 1])), (None, 1)]
+    for fault in (9, 10, 11):
+        script.extend([0x82, pdi.RX, pdi.BREAK, pdi.BREAK])
+        answer = pdi_frame(4)
+        answer[fault] ^= 1
+        replies[len(script) - 3] = 260
+        wire += [(0x82, None), (None, 8), (None, answer), (None, 1),
+                 (pdi.BREAK, None), (pdi.BREAK, None)]
+    script.append(pdi.BREAK)
+    wire.append((pdi.BREAK, None))
+    script.extend([0xc2, 5])
+    wire += [(0xc2, None), (5, None)]
+    chip = await start(dut)
+    image, clock, programs = pdi.programmer(script)
+    await chip.write(DATA, 0, image)
+    await chip.write(DATA, 960, clock)
+    for i, source in enumerate(programs):
+        await chip.load(i, source)
+    await chip.run(3)
+    await delay(50 * US)
+    await chip.send(0, 0)
+    last = []
+
+    async def bit(sent, received=None):
+        # Enter in the low half. Change our drive only while low.
+        dut.ext_oe.value = int(received is not None)
+        dut.ext_o.value = received or 0
+        while not int(dut.bus.value) & 2:
+            await dut.bus.value_change
+        if last:
+            assert 7 * US < now() - last[-1] < 9 * US
+        last.append(now())
+        assert (int(dut.uio_oe.value) & 1) == int(sent is not None), (ctx, len(last))
+        assert int(dut.bus.value) & 1 == (sent if sent is not None else
+                                        received if received is not None else 1), (ctx, len(last))
+        while int(dut.bus.value) & 2:
+            await dut.bus.value_change
+
+    ctx = "enable"
+    for _ in range(16):
+        await bit(1)
+    for ctx in wire:
+        value, response = ctx
+        if value is not None:
+            for b in ([0] * 12 + [1] if value == pdi.BREAK else pdi_frame(value)):
+                await bit(b)
+        elif isinstance(response, int):
+            for _ in range(response):
+                await bit(None)
+        else:
+            for b in response:
+                await bit(None, b)
+    assert await chip.receive(0, 10) == 0
+    got = await chip.read(DATA, 256, len(script))
+    assert all(got[i] == b for i, b in replies.items()), [(i, got[i], b) for i, b in replies.items() if got[i] != b]
+    dut._log.info(f"PDI programmer {chip.top} words, {len(cases)} instructions, {len(replies)} reply bytes, "
+                  f"{len(last)} clocks, parity and both stops, single/double BREAK")
