@@ -5,7 +5,10 @@
 tools/box.sh "cd test && export DRAW_SEED=draw-1 && make -j1 SIM=verilator COCOTB_TEST_MODULES=drawn_round.own_astra"
 Split with COCOTB_TEST_FILTER=graycode, dcf, tdm_audio, pdi_programmer,
 pdi_target or lpc_bus (one filter at a time). For TDM export AUDIO=mt,
-mr, st or sr for master/slave and transmit/receive. For LPC export
+mr, st or sr for master/slave and transmit/receive. BCK selects Hz.
+PHASES=1 checks both sides of each slave phase in a four-clock slot.
+HALVES=4 exercises the SPI ring. FORMATS=1 selects delayed alone.
+For LPC export
 LPC_ROLE=1 for host or 0 for peripheral. LPC_ROLE=reads LPC_TAPES=1
 also records both roles' no-wait reads at 1 GHz in tapes/lpc-610*.bin
 with 8 channels, LAD0..3 at 0..3, LCLK at 4 and LFRAME# at 5.
@@ -199,33 +202,73 @@ async def dcf_clock(dut):
     dut._log.info(f"DCF RX {chip.top} words, {count} marks logged, normal and leap, parity/missing/extra rejected")
 
 
-async def audio_case(dut, rng, master, tx, slots, width, delayed, frames):
+async def service(chip, tx, box, words, halves, deadline, sending):
+    if sending:
+        await sending
+    received = []
+    times = []
+    for i in range(halves - 2 if tx else halves):
+        assert await chip.receive(box) == i % 2
+        t = now()
+        addr = 128 + (i % 2) * tdm.HALF
+        if tx:
+            await chip.write(DATA, addr, words[(i+2)*tdm.HALF:(i+3)*tdm.HALF])
+        else:
+            received.extend(await chip.read(DATA, addr, tdm.HALF))
+        times.append(now() - t)
+    # A status poll can just miss an event. Allow two polls and the
+    # mailbox read before the transfer, using the same SPI timing.
+    worst = max(times) + 3 * 4_950_000
+    assert worst < deadline, (worst, deadline)
+    return received, worst
+
+
+async def audio_case(dut, rng, master, tx, slots, width, delayed, frames, bck,
+                     phase=None, halves=0):
     size = slots * width
-    data, programs = tdm.setup(master, tx, slots, width, frames, delayed)
+    if halves:
+        frames = halves * tdm.HALF * 16 // size
+    half = round(500_000 * US / bck)
+    data, programs = tdm.setup(master, tx, slots, width, None if halves else frames,
+                               delayed, bck=bck)
     values = [rng.getrandbits(width) & (~255 if width == 32 else -1) for _ in range(slots * frames)]
     bits = [v >> j & 1 for v in values for j in reversed(range(width))]
     if delayed:
         bits.insert(0, 0)
-    chip = await start(dut, drive=(0 if master else 3) | (0 if tx else 4), outputs=1)
+    prefix = 1 if tx else rng.randrange(32, 99)
+    anchor = now()
+    chip = await start(dut, drive=(0 if master else 3) | (0 if tx else 4),
+                       outputs=1 if master or tx else 3)
     for i, program in enumerate(programs):
         await chip.load(i, program)
     await chip.write(DATA, 0, data)
+    words = tdm.pack(values, width)
     if tx:
-        await chip.write(DATA, 128, tdm.pack(values, width))
-    await chip.run(3 if master else 1)
+        await chip.write(DATA, 128, words[:2 * tdm.HALF])
+    await chip.run((1 << len(programs)) - 1)
     await delay(50 * US + rng.randrange(CLK))
     trace = []
     watcher = cocotb.start_soon(observe(dut.bus, 7, trace))
+    sender = None
     if master:
-        await chip.send(1, 0)
+        if tx:
+            await chip.send(1, 0)
+        else:
+            sender = cocotb.start_soon(chip.send(1, 0))
     else:
-        # Attach in mid-frame. The first clock without LRCK is not data.
-        dut.ext_o.value = 0
-        await delay(400_000)
-        dut.ext_o.value = 1
-        await delay(400_000)
+        if phase is not None:
+            await delay((anchor + phase - now() - prefix * 2 * half) % (4 * CLK) + 4 * CLK)
+        for _ in range(prefix):
+            dut.ext_o.value = 0
+            await delay(half)
+            dut.ext_o.value = 1
+            await delay(half)
+    if halves:
+        service_task = cocotb.start_soon(service(chip, tx, int(master and tx), words, halves,
+                                                 tdm.HALF * 16 * 2 * half, sender))
     if master and tx:
-        await delay(len(bits) * 801_000 + 5 * US)
+        period = CLK * 65536 * 2 / round(bck * 65536 / 30e6)
+        await delay(round(len(bits) * period) + 5 * US)
     else:
         for i, bit in enumerate(bits):
             if master:
@@ -238,46 +281,62 @@ async def audio_case(dut, rng, master, tx, slots, width, delayed, frames):
                 lr = int(i % size < high and index < frames)
                 pins = lr << 1 | (int(dut.ext_o.value) & 4)
                 dut.ext_o.value = pins
-                late = 30_000 if i % 2 else 0
+                late = 30_000 if i % 2 and not tx else 0
                 if late:
                     await delay(late)
                 dut.ext_o.value = lr << 1 | bit << 2
-                await delay(400_000 - late)
+                await delay(half - late)
                 dut.ext_o.value = 1 | lr << 1 | bit << 2
-                await delay(400_000)
+                await delay(half)
         if not master:
             dut.ext_o.value = int(dut.ext_o.value) & 4
         await delay(3 * US)
     watcher.cancel()
     samples = []
-    last_change = last_rise = last_clock = 0
-    for (prev, a), (time, b) in zip(trace, trace[1:]):
+    edges = [t for (_, a), (t, b) in zip(trace, trace[1:]) if (a ^ b) & 1]
+    shortest = min(b - a for a, b in zip(edges, edges[1:]))
+    assert shortest >= (18_000 if tx else 35_000), shortest
+    if master:
+        tick = CLK * 65536 / round(bck * 65536 / 30e6)
+        assert abs(edges[-1] - edges[0] - (len(edges) - 1) * tick) <= CLK
+    last_change = last_rise = 0
+    setup = hold = US
+    for (_, a), (time, b) in zip(trace, trace[1:]):
         if (a ^ b) & 6:
-            assert not b & 1 and time - last_rise >= 10_000
+            assert not b & 1, (time, a, b, trace[:10])
+            hold = min(hold, time - last_rise)
             last_change = time
         if (a ^ b) & 1:
-            assert time - last_clock >= 35_000
-            last_clock = time
             if b & 1:
-                assert time - last_change >= 10_000
+                setup = min(setup, time - last_change)
                 last_rise = time
                 samples.append(b >> 1)
+                if halves and len(samples) == len(bits) + (0 if master else prefix):
+                    break
+    assert min(hold, setup) >= 10_000, (setup, hold)
     if not master:
-        samples = samples[1:]
+        samples = samples[prefix:]
     assert len(samples) == len(bits), (len(samples), len(bits), trace[:12], trace[-6:])
     for i, b in enumerate(samples):
         if master:
-            assert b & 1 == int(i % size == 0 and i < frames * size)
+            assert b & 1 == int(i % size == 0 and (halves > 0 or i < frames * size))
         if i >= delayed:
             assert b >> 1 == bits[i], (i, samples[:10], bits[:10], trace[:10])
-    assert await chip.receive(0, 5) == 0
-    if master:
-        assert await chip.receive(1, 5) == 0
+    if halves:
+        received, worst = await service_task
+        dut._log.info(f"ring {halves} halves, worst service {worst} ps, budget {tdm.HALF*32*half} ps")
+    else:
+        assert await chip.receive(0, 5) == 0
+        if master:
+            assert await chip.receive(1, 5) == 0
+        if not tx:
+            received = await chip.read(DATA, 128, len(words))
     if not tx:
-        got = tdm.unpack(await chip.read(DATA, 128, len(values) * width // 16), width)
+        got = tdm.unpack(received, width)
         assert values == got, (values[:8], got[:8])
     dut._log.info(f"TDM master={master} tx={tx} delayed={delayed} {slots}x{width} {frames} frames "
-                  f"{chip.top} words {len(programs)} threads/voices BCK {tdm.BCK} Hz")
+                  f"{chip.top} words {len(programs)} threads/voices BCK {bck} Hz "
+                  f"phase {phase} half/setup/hold {shortest}/{setup}/{hold} ps")
 
 
 async def wait_fall(dut):
@@ -292,14 +351,22 @@ async def wait_fall(dut):
 @cocotb.test()
 async def tdm_audio(dut):
     rng = random.Random(SEED)
-    for slots, width in [(8, 32), (16, 16), (4, 24)]:
+    phases = [None]
+    if os.getenv("PHASES"):
+        phases = [i * CLK + offset for i in range(4) for offset in (1, CLK - 1)]
+    halves = int(os.getenv("HALVES", 0))
+    layouts = [(8, 32), (16, 16), (4, 24)]
+    for slots, width in layouts[:1] if halves or phases != [None] else layouts:
         for master in (True, False):
             for tx in (True, False):
                 for delayed in (True, False):
                     role = ("m" if master else "s") + ("t" if tx else "r")
-                    if role in os.getenv("AUDIO", "mt mr st sr").split():
-                        await audio_case(dut, rng, master, tx, slots, width, delayed,
-                                         int(os.getenv("FRAMES", 20)))
+                    if (role in os.getenv("AUDIO", "mt mr st sr").split()
+                            and str(int(delayed)) in os.getenv("FORMATS", "01")):
+                        for phase in phases:
+                            await audio_case(dut, rng, master, tx, slots, width, delayed,
+                                             int(os.getenv("FRAMES", 20)),
+                                             int(os.getenv("BCK", tdm.BCK)), phase, halves)
 
 
 def pdi_frame(byte):
