@@ -11,6 +11,7 @@ A test goes on after a no and fails at its end. tools/drawn_opus.sh runs it.
 
 import os
 import random
+import re
 import sys
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
@@ -36,6 +37,8 @@ import tdm_audio  # noqa: E402
 import tdm_audio_model as tdm  # noqa: E402
 import avr_pdi  # noqa: E402
 import avr_pdi_model as pdi  # noqa: E402
+import lpc  # noqa: E402
+import lpc_model  # noqa: E402
 
 SEED = os.environ.get("SEED", "letterpress")
 WRONG = os.environ.get("WRONG") == "yes"
@@ -1375,4 +1378,269 @@ async def avr_pdi_target(dut, case):
         await stop(dut, reel, f"pdi target {case}", pdi_judge(texts), every=20)
     else:
         await stop(dut, reel, "", [])
+    point.end()
+
+
+# ---- lpc ---------------------------------------------------------------------------------------------
+
+LPC_TOP = {"host": 1.5e6, "peripheral": 1.2e6}              # the fastest LCLK of the host note. The standard has 33 MHz
+LATE_TEXT = r"(LAD|LFRAME#) (changes|let go) ([\d.]+) ns after LCLK rose, 2 to (11|28) are allowed"
+
+
+class Quits(lpc_model.Host):
+    """A host that gives up after so many clocks of wait. It may do that at any time, [LPC] 4.2.1.13."""
+
+    after = None
+
+    def edge(self, ps, lad):
+        if self.state == "sync" and self.after is not None and len(self.waits) == self.after:
+            self.after = None
+            self.stop(ps, "slow")
+            return
+        super().edge(ps, lad)
+
+
+async def lpc_cycle(dut, rng, role, cycle, hertz, direct=True, answer_of=None, after=None, falling=False, running=False):
+    """One cycle between the chip and the model. `falling`: not the standard, but what the host note asks for the decoder: the
+    model moves LAD and LFRAME# when LCLK falls, but lets LFRAME# go up in the middle of the high half.
+    `running`: LCLK does not stop for the host. Gives everything that the points need."""
+    kind, _, _, write = lpc_model.KINDS[cycle.kind]
+    host, short = role == "host", {"io": "io", "memory": "mem", "firmware": "fw"}[cycle.kind.split()[0]]
+    silent, waits = answer_of == "silent", len(cycle.waits)
+    data, programs = lpc.setup(host, short, bool(write), address=cycle.address, payload=bytes(cycle.data), select=cycle.idsel, waits=0 if host else waits,
+                               long=not host and cycle.waits[:1] == "6", error=not host and cycle.sync == 10, silent=not host and silent,
+                               broken=WRONG, direct=direct)  # fmt: skip
+    if host and not write:                                  # the chip cannot know what it will read
+        data = lpc.setup(True, short, False, address=cycle.address, payload=bytes(len(cycle.data)), select=cycle.idsel, broken=WRONG, direct=direct)[0]
+    chip = await fresh(dut)
+    dut.__getattr__("in").value = 0b11110                   # LCLK low, LFRAME# and LRESET# high
+    for k, program in enumerate(programs):
+        await chip.load(k, program)
+    await chip.write(DATA, 0, data)
+    valid, off = rng.randrange(2, 12) * NS, rng.randrange(2, 29) * NS
+    if host:
+        space = cycle.kind.split()[0]
+        memory = {(space, cycle.address + k): byte for k, byte in enumerate(cycle.data)} if not write else {}
+        model = lpc_model.Peripheral(memory, [None if silent else (cycle.waits, cycle.sync)], valid, off, cycle.idsel)
+    else:
+        model = Quits([cycle._replace(data=bytes(len(cycle.data))) if not write else cycle], valid, off)
+        model.after = after
+    half, now = 1e12 / hertz / 2, {"up": 0, "next": None, "out": None, "both": [], "frame": 1, "frames": []}
+
+    def move():
+        t = ps()
+        fell = False
+        while now["next"] is not None and now["next"] <= t:
+            now["up"], now["next"] = 1 - now["up"], now["next"] + half
+            fell = not now["up"]
+        enable = int(dut.uio_oe.value) & 15
+        mine = None if not enable else int(dut.uio_out.value) & enable | int(dut.bus.value) & ~enable & 15
+        lframe = int(dut.uo_out.value) >> 3 & 1
+        if host:
+            yours = model.step(t, now["up"], lframe, mine)
+        else:
+            level, yours = model.step(t, now["up"], mine)
+            if level != (now["frames"][-1][1] if now["frames"] else now["frame"]):
+                now["frames"].append((t + (round(half / 2 if level else half) if falling else 0), level))
+            while now["frames"] and now["frames"][0][0] <= t:
+                now["frame"] = now["frames"].pop(0)[1]
+            lframe = now["frame"]
+        if not falling or fell:
+            now["out"] = yours
+        yours = now["out"]
+        dut.ext_o.value, dut.ext_oe.value = yours or 0, 15 * (yours is not None)
+        dut.__getattr__("in").value = 0b11100 | (0 if host else lframe << 1) | now["up"] | (2 if host else 0)
+        if enable and yours is not None:
+            now["both"].append(t)
+
+    def due():
+        times = [t for t in (now["next"], model.due, now["frames"][0][0] if now["frames"] else None) if t is not None]
+        return min(times) if times else None
+
+    await chip.run(15)
+    await Timer(50 * US + rng.randrange(CLOCK), "ps")
+    record = Record((dut.bus, dut.uio_oe, dut.uo_out, dut.__getattr__("in")),
+                    lambda: (int(dut.bus.value) & 15, int(dut.uio_oe.value) & 15, int(dut.uo_out.value) >> 3 & 1, int(dut.__getattr__("in").value) & 3))  # fmt: skip
+    reel = await keep.start(dut)
+    if host and not running:
+        await chip.send(0, 1)
+        await Timer(1 * US + rng.randrange(CLOCK), "ps")
+    now["next"] = ps() + half
+    partner = Partner((dut.uio_oe, dut.uio_out, dut.uo_out), move, due)
+    if host and running:
+        await Timer(round(10 * half) + rng.randrange(CLOCK), "ps")
+        await chip.send(0, 1)
+    result = await answer(chip, 0, 1 + 1000 * len(cycle.data) / hertz * 40)
+    await Timer(round(12 * half), "ps")
+    now["next"] = None
+    partner.over = True
+    trace = record.stop()
+    size = 2 * len(cycle.data)
+    log = await chip.read(DATA, 512, 2 + (0 if write else size) if host else len(lpc_model.head(cycle)[0]))
+    wires = {
+        "lclk": tdm.squeeze([(t, w[3] & 1) for t, w in trace]), "lad": tdm.squeeze([(t, w[0]) for t, w in trace]),
+        "lframe": tdm.squeeze([(t, w[2] if host else w[3] >> 1) for t, w in trace]),
+    }  # fmt: skip
+    return {"result": result, "log": log, "model": model, "both": now["both"], "wires": wires, "reel": reel, "period": 2 * half}
+
+
+def lpc_split(errors):
+    """The errors of the model: those that only say how late an output is, as numbers, and all others. "In the time of the
+    other side" is what the model says at 28 ns when the chip has not let go. lpc_judge looks if two drive at once."""
+    late, off, rest = [], [], []
+    for error in errors:
+        found = re.search(LATE_TEXT, error)
+        if found:
+            (off if found[2] == "let go" else late).append(float(found[3]))
+        elif "in the time of the other side" not in error:
+            rest.append(error)
+    return late, off, rest
+
+
+def lpc_judge(run, role, cycle, ending=None):
+    """Fields, order, set-up and hold, and that no two drive. The time of the outputs is not in here."""
+    model, write = run["model"], lpc_model.KINDS[cycle.kind][3]
+    _, _, rest = lpc_split(model.errors)
+    assert not rest, rest[0]
+    assert not run["both"], f"two drive LAD at once, first at {run['both'][0]}"
+    if role == "host":
+        want = 15 if ending else cycle.sync
+        assert run["result"] == want, f"box 0 is {run['result']}, not {want}"
+        assert model.heard == [cycle._replace(sync=None, data=b"" if not write else cycle.data, waits="") if ending else cycle], f"the model heard {model.heard}"
+        assert model.aborts == bool(ending), f"{model.aborts} aborts"
+        if not ending and not write:
+            assert run["log"] == [cycle.sync, *lpc_model.nibbles(cycle.data), 15], "the host of the chip gets other data"
+    else:
+        assert run["result"] == (15 if ending else 0), f"box 0 is {run['result']}"
+        assert model.results == [ending or cycle], f"the model got {model.results}"
+        assert run["log"] == lpc_model.head(cycle)[0], "the chip took other nibbles than the model sent"
+    lpc_model.read({name: trace for name, trace in run["wires"].items()}, run["period"] - 2, strict=False) if not ending else None
+
+
+def lpc_some(rng, kind, waits="", sync=0, size=None):
+    size = (size or rng.choice((1, 2, 4))) if kind.startswith("firmware") else 1
+    address = rng.randrange(1 << 4 * lpc_model.KINDS[kind][2]) // size * size
+    return lpc_model.Cycle(kind, address, rng.randbytes(size), waits, sync, rng.randrange(16) if kind.startswith("firmware") else 0)
+
+
+@cocotb.test()
+@cocotb.parametrize(role=["host", "peripheral"], peer=["rise", "fall"], kind=list(lpc_model.KINDS))
+async def lpc_cycles(dut, role, peer, kind):
+    """peer=rise is a device of the standard: its outputs change 2 to 11 ns after LCLK rose. peer=fall waits for the other
+    edge. That one is only told, but the program with a mistake is judged there."""
+    if SHORT and kind != "memory read" or WRONG and peer == "rise":
+        return
+    falling = peer == "fall"
+    point, rng = Points(dut), draw(f"lpc {role} {kind}")
+    number, late, off = ("" if not falling else "told_fall_") + ("2" if kind.startswith("firmware") else "1"), [], []
+    top, fast = LPC_TOP[role], []
+    plan = [("", 0), ("5", 0), ("5" * 8, 0), ("6", 0), ("6" * rng.randrange(2, 64), 0), ("", 10), ("5" * rng.randrange(2, 8), 10)]
+    if kind == "firmware write":
+        plan = [("", 0)] * 4                                # the host note: no wait for it, and always ready
+    elif kind == "firmware read" and role == "peripheral":
+        plan = [(waits, sync) for waits, sync in plan if not sync]      # the host note: never an error
+    if SHORT:
+        plan = plan[1:2]
+    sizes = [None] * len(plan)
+    if kind == "firmware read" and not SHORT:
+        plan, sizes = plan + [("", 0)] * 5, sizes + [1, 2, 4, 16, 128]
+    for (waits, sync), size in zip(plan, sizes):
+        for hertz in (top,) if SHORT or size == 128 else (top, rng.uniform(100_000, top)):
+            cycle = lpc_some(rng, kind, waits, sync, size)
+            run = await lpc_cycle(dut, rng, role, cycle, hertz, falling=falling)
+            told = f"{len(waits)} clocks of 0{int(waits[0]):03b}" if waits else "no waits"
+            with point(f"{number} {role}, {kind}, {len(cycle.data)} bytes, {told}, SYNC {sync:04b}, {hertz / 1e6:.3f} MHz"):
+                lpc_judge(run, role, cycle)
+            a, b, _ = lpc_split(run["model"].errors)
+            late, off = late + a, off + b
+    if not kind.startswith("firmware") or role == "host":
+        for k in range(1 if SHORT else 3):
+            cycle = lpc_some(rng, kind)
+            run = await lpc_cycle(dut, rng, role, cycle, top if k < 2 else rng.uniform(100_000, top), answer_of="silent", falling=falling)
+            with point(f"{number} {role}, {kind}, no SYNC, abort"):
+                lpc_judge(run, role, cycle, "silent")
+            a, b, _ = lpc_split(run["model"].errors)
+            late, off = late + a, off + b
+    if role == "peripheral" and not SHORT and not kind.startswith("firmware"):
+        for k in range(4):
+            cycle = lpc_some(rng, kind, "6" * 40)
+            run = await lpc_cycle(dut, rng, role, cycle, top if k < 3 else rng.uniform(100_000, top), after=rng.randrange(1, 30), falling=falling)
+            with point(f"{number} {role}, {kind}, abort in the wait"):
+                lpc_judge(run, role, cycle, "slow")
+            a, b, _ = lpc_split(run["model"].errors)
+            late, off = late + a, off + b
+    point.limit(f"time {role}, {peer}, {kind}, outputs change 2 to 11 ns after LCLK rose", not late, f"{min(late or [0]):.1f} to {max(late or [0]):.1f} ns")
+    point.limit(f"time {role}, {peer}, {kind}, LAD let go at most 28 ns after LCLK rose", not off, f"{min(off or [0]):.1f} to {max(off or [0]):.1f} ns")
+    if not falling or WRONG:
+        point.end()
+
+
+@cocotb.test(skip=SHORT)
+@cocotb.parametrize(role=["host", "peripheral"], kind=["memory read", "io read"])
+async def lpc_decoder(dut, role, kind):
+    """What the decoder can read: reads without a wait, LAD moves when LCLK falls."""
+    if WRONG:
+        return
+    point, rng = Points(dut), draw(f"lpc decoder {role} {kind}")
+    for hertz in (LPC_TOP[role], 1e6, 200_000):
+        cycle = lpc_some(rng, kind)
+        run = await lpc_cycle(dut, rng, role, cycle, hertz, direct=False, falling=True)
+        with point(f"1 {role}, {kind}, LAD after the falling edge, {hertz / 1e6:.3f} MHz"):
+            lpc_judge(run, role, cycle)
+        digits = lpc_model.KINDS[kind][2]
+        want = [f"Cycle type: {'Memory read' if digits == 8 else 'I/O read'}", f"Address: 0x{cycle.address:0{digits}x}", "SYNC, cycle 0: 0000", f"DATA: 0x{cycle.data[0]:02x}"]
+        wires = {"lframe": keep.sent(9) if role == "host" else keep.heard(9), "lclk": keep.heard(8), **{f"lad{k}": k for k in range(4)}}
+        await stop(dut, run["reel"], f"lpc {role} {kind}", [{"stack": [["lpc", wires]], "show": "lpc=cycle-type:addr:sync:data", "expect": want}])
+    point.end()
+
+
+@cocotb.test(skip=SHORT)
+async def lpc_running(dut):
+    """A board does not stop LCLK for its host. The host note asks for that, so this is only told."""
+    if WRONG:
+        return
+    point, rng = Points(dut), draw("lpc running")
+    for hertz in (LPC_TOP["host"], 1e6, 300_000, 100_000):
+        for _ in range(3):
+            cycle = lpc_some(rng, "memory read")
+            good, why = False, "?"
+            try:
+                run = await lpc_cycle(dut, rng, "host", cycle, hertz, running=True, falling=True)
+                lpc_judge(run, "host", cycle)
+                good = True
+            except (AssertionError, Wrong) as error:
+                why = str(error).splitlines()[0][:120]
+            point.limit(f"running host, LCLK of {hertz / 1e6:.1f} MHz runs all the time", good, why)
+    point.end()
+
+
+@cocotb.test()
+async def lpc_damage(dut):
+    if WRONG:
+        return
+    point, rng = Points(dut), draw("lpc damage")
+    cycle = lpc_some(rng, "memory read", "55")
+    run = await lpc_cycle(dut, rng, "host", cycle, 1e6, falling=True)
+    lpc_judge(run, "host", cycle)
+    wires, period = run["wires"], run["period"]
+
+    def same(wires):
+        assert lpc_model.read(wires, period - 2, strict=False) == [cycle], "another cycle"
+
+    same(wires)
+    lad, lframe, lclk = wires["lad"], wires["lframe"], wires["lclk"]
+    k = rng.randrange(3, len(lad) - 3)
+    rises = [t for t, up in lclk[1:] if up]
+    edge = min(t for t in rises if t > lad[k][0])
+    low = next(n for n, (_, v) in enumerate(lframe) if not v)
+    first = rises.index(min(t for t in rises if t > lframe[low][0]))
+    turn = rises[first + 10] - 100 * NS                     # START, type, 8 of address: this is the turn-around
+    for name, spoiled in {
+        "a nibble changed": {"lad": lad[:k] + [(lad[k][0], lad[k][1] ^ 1 << rng.randrange(4))] + lad[k + 1 :]},
+        "a nibble 6 ns before LCLK rises": {"lad": lad[:k] + [(edge - 6 * NS, lad[k][1])] + lad[k + 1 :]},
+        "LFRAME# never low": {"lframe": lframe[:1]},
+        "0 in the turn-around": {"lad": sorted([p for p in lad if not turn - period < p[0] < turn + 150 * NS] + [(turn, 0), (turn + 150 * NS, 5)])},
+        "a clock lost": {"lclk": [p for p in lclk if not edge - 2 <= p[0] < edge + period / 2 + 2]},
+    }.items():
+        point.refused(f"damage host, {name}", same, wires | spoiled)
     point.end()

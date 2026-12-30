@@ -15,12 +15,13 @@ MISTAKES = {                    # tests that speak with the program of the host 
     "tdm_audio_roles/role=0.*": "but the first: .* frames, asked were",      # a right master has a no in its first frame too
     "tdm_audio_roles/role=1.*": "of them right",
     "avr_pdi_programmer/case=[0-6]": "wrong parity",
+    "lpc_cycles/.*peer=fall.*": "turn-around|1111",
 }
 
 
 def main(path, log, wrong=""):
     points, faults = OrderedDict(), []
-    for number, name, result in re.findall(r"POINT (\S+) (.*?) (yes|no\b.*)$", open(log).read(), re.M):
+    for number, name, result in re.findall(r"POINT (\S+) (.*?) (yes|no: .*)$", open(log).read(), re.M):
         points.setdefault(number, []).append((name, result))
     for number, all_of_it in points.items():
         good = sum(result == "yes" for _, result in all_of_it)
