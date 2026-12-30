@@ -8,7 +8,7 @@ as reference. A field of 100 to 150 kHz is legal. No extra jitter is specified.
 
 The drawn decoder reads Manchester parts A5 and A6 (32 and 64 field cycles
 per bit). In fig. 6 high means switch off, a one falls at mid-bit, a zero
-rises. Set sigrok polarity to active-low for this convention. Inversion at
+rises. Set sigrok polarity to active-high for this convention. Inversion at
 the demodulator is allowed. Biphase (32/64) and PSK (16) are different mask
 options outside this decoder, despite its rate menu.
 
