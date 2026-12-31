@@ -174,6 +174,26 @@ async def dcf77(dut):
 
 
 @cocotb.test()
+async def dcf_gap(dut):
+    # Start 50 ms into the low after second 58. Second 59 is silent.
+    minute = time_bits(random.Random(SEED), "2026-03-29T03:01", summer=True)
+    chip = await start(dut)
+    await chip.load(0, dcf.CLOCK)
+    await slow(dut, chip)
+    await chip.run(1)
+    origin = now() + 16 * SECOND // 10
+    for i, bit in enumerate(dcf.records([minute]) + [0]):
+        if bit != 2:
+            await delay(origin + i * SECOND - now())
+            getattr(dut, "in").value = 1
+            await delay((bit + 1) * SECOND // 10)
+            getattr(dut, "in").value = 0
+    await delay(SECOND)
+    count, = await chip.read(DATA, 0)
+    assert list(dcf.minutes(await chip.read(DATA, 1, count))) == [minute]
+
+
+@cocotb.test()
 async def dcf_clock(dut):
     rng = random.Random(SEED)
     values = [time_bits(rng, f"2017-01-01T00:{i:02}", announce=True) for i in range(55, 60)]

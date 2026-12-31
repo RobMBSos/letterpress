@@ -74,12 +74,21 @@ done:   dbnz r2 next
 """
 
 
-CLOCK = """
+def clock(broken=False):
+    return f"""
         ldi r2 0
         st r2 r2
         wait pin 8 0
-        wait pin 8 1
         time r3
+        wait pin 8 1
+        time r0
+        mov r1 r0
+        sub r0 r3
+        mov r3 r1
+        addi r0 -95
+        shl r0 0
+        br negative again
+        jmp gap
 again:  wait pin 8 0
         wait pin 8 1
         time r0
@@ -112,6 +121,7 @@ bad:    ldi r1 0
 width:  wait pin 8 0
         time r0
         sub r0 r3
+        addi r0 {5 if broken else 0}
         add r0 r1
         addi r2 1
         st r0 r2
@@ -123,6 +133,9 @@ width:  wait pin 8 0
         br zero again
         halt
 """
+
+
+CLOCK = clock()
 
 
 def minutes(log):

@@ -25,7 +25,10 @@ d.sender(broken=True) should violate mark duration.
 ## Clock
 
 Load d.CLOCK and run mask 1. It starts by finding a complete rising
-edge, even from mid-mark. Subsequent marks are logged at DATA 1 onward.
+edge, even from mid-mark. If it sees at least 950 ms of low before
+that edge it treats it as a minute start. An ordinary inter-mark low
+lasts at most 900 ms apart from jitter. Otherwise it waits for the
+first two-second spacing to synchronise. Marks go to DATA 1 onward.
 DATA 0 counts committed records (halts at 1023). A record's low byte
 is width in 10 ms units. High byte 0 means normal spacing, 1 means
 minute gap, 2 means invalid spacing. Read after the next minute's first
@@ -35,3 +38,4 @@ Pass the words excluding the count to list(d.minutes(log)). It yields
 Partial, mistimed, wrong-length and bad parity minutes are discarded.
 The host checks parity and framing, not calendar consistency. This is
 a mark receiver for nominal seconds with small jitter, not an RF filter.
+d.clock(broken=True) should fail to decode a complete minute.
