@@ -67,12 +67,21 @@ class Desk:
 
     async def transfer(self, name, words, mhz=10):
         async with self.lock:
-            begin, self.chip.half = ps(), round(500_000 / mhz)
-            back = await self.chip.transfer(words)
-            if self.rest:
-                await Timer(self.rest, "ps")
-            self.log.append((begin, ps(), name))
-            return back
+            return await self.now(name, words, mhz)
+
+    async def now(self, name, words, mhz=10):
+        begin, self.chip.half = ps(), round(500_000 / mhz)
+        back = await self.chip.transfer(words)
+        if self.rest:
+            await Timer(self.rest, "ps")
+        self.log.append((begin, ps(), name))
+        return back
+
+    async def series(self, name, *transfers):
+        """These follow each other, and nobody comes between."""
+        async with self.lock:
+            for words in transfers:
+                await self.now(name, words)
 
     async def turn(self, on=0, off=0):
         """The run bits of all threads are one word, so the host keeps a copy."""
@@ -332,8 +341,16 @@ class Uart(User, Port):
             self.want = uart_model.told(items[: talker.sent])
 
     async def collect(self):
+        """The new limit, and then the word for RTS#. The host note names no time between the two. With "two" they follow each other at
+        once, added after the ring had overrun: the ring was at its new limit, RTS# was high, and then the late word made it low."""
         if await self.drain():
-            await self.line.write(DATA, UART_RX + 63, [self.consumer + 254 & 0xFFFF])
+            limit = self.consumer + 254 & 0xFFFF
+            if self.how == "two":
+                async with self.box:
+                    await self.line.free(T_TX)
+                    await self.desk.series(self.name, [DATA << 14 | UART_RX + 63, limit], [MAILBOX << 14 | T_TX, 0xFFFF])
+                return
+            await self.line.write(DATA, UART_RX + 63, [limit])
             async with self.box:
                 await self.line.send(T_TX, 0xFFFF)
 
