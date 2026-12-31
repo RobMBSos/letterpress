@@ -59,7 +59,10 @@ class Device:
             print("USB abbreviated gate reset 50 us, recovery 50 us")
         else:
             await self.idle(10)
-            m.reset(edges[1][0] - start, now() - edges[1][0])
+            # Subtract at simulator resolution. At 266 ms subtracting
+            # float ns directly can make exactly 10 ms look too short.
+            begin_ps, end_ps = (round(t*1000) for t, _ in edges)
+            m.reset((end_ps-begin_ps)/1000, (round(now()*1000)-end_ps)/1000)
         await self.notices(True)
         block = await self.snapshot()
         m.require(block[2] != before, "reset counter unchanged")
