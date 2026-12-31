@@ -4,8 +4,9 @@
 
 tools/box.sh "cd test && export DRAW_SEED=draw-1 && make -j1 SIM=verilator COCOTB_TEST_MODULES=drawn_round.own_astra"
 Split with COCOTB_TEST_FILTER=graycode, dcf, tdm_audio, pdi_programmer,
-pdi_target or lpc_bus (one filter at a time). PDI selects Hz for either
-role. For TDM export AUDIO=mt,
+pdi_target, pdi_silent or lpc (one filter at a time). PDI selects Hz for either
+role. PDI_GUARD=1 runs only the first programmer read with its 128 idle bits.
+For TDM export AUDIO=mt,
 mr, st or sr for master/slave and transmit/receive. BCK selects Hz.
 PHASES=1 checks both sides of each slave phase in a four-clock slot.
 HALVES=4 exercises the SPI ring. FORMATS=1 selects delayed alone.
@@ -707,7 +708,8 @@ async def lpc_edges(dut, host, trace):
 
 
 async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=False,
-                   abort=False, size=1, fast=False, phase=None):
+                   abort=False, size=1, fast=False, phase=None,
+                   early=False, frame_early=False, running=False):
     direct = bool(int(os.getenv("DIRECT", "0")))
     rate = int(os.getenv("LCLK", lpc.RATE))
     digits = {"io": 4, "mem": 8, "fw": 7}[kind]
@@ -734,7 +736,7 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
     await chip.run(15)
     await delay(50 * US + rng.randrange(CLK))
     lines = getattr(dut, "in")
-    if host:
+    if host and not running:
         await chip.send(0, 0)
         await delay(US)
     record = (os.getenv("LPC_TAPES") and not (fast or write or waits or silent or abort)
@@ -751,12 +753,35 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
         (dut.uio_out, 15, changes), (dut.uio_oe, 15, enable), (dut.uo_out, 8, strobe)]]
     if phase is not None:
         await delay((anchor + phase - now()) % (4 * CLK) + 4 * CLK)
+    if running:
+        # Keep clocking across the mailbox write. No parallel SPI access.
+        async def submit():
+            await delay(half // 2)
+            await chip.send(0, 0)
+        sender = cocotb.start_soon(submit())
     lines.value = 7
-    await delay(half)
+    if frame_early:
+        await delay(2000)
+        lines.value = 5
+        await delay(half - 2000)
+    else:
+        await delay(half)
     origin = now()
+    if host and not fast:
+        for _ in range(32):
+            lines.value = 6
+            await delay(half)
+            if not int(dut.uo_out.value) & 8:
+                break
+            assert not int(dut.uio_oe.value) & 15, "LAD driven before START"
+            lines.value = 7
+            await delay(half)
+            origin = now()
+        else:
+            raise AssertionError("no START")
     actual, peer_slots = [], set()
 
-    async def clock(owner, nibble=15, frame=1):
+    async def clock(owner, nibble=15, frame=1, following=None):
         peer = owner is not None and owner != host
         if peer:
             peer_slots.add(len(actual))
@@ -765,7 +790,8 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
         lines.value = 4 | frame << 1
         dut.ext_oe.value = 15 if peer else 0
         dut.ext_o.value = nibble
-        await delay(half)
+        if not (host and not fast and not actual):
+            await delay(half)
         oe = int(dut.uio_oe.value) & 15
         value = int(dut.bus.value) & 15
         if host:
@@ -777,7 +803,13 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
             assert value == nibble, (len(actual), value, nibble, request, response)
         actual.append(value)
         lines.value = 5 | frame << 1
-        if not host and len(actual) == 1:
+        if early and peer and following is not None:
+            await delay(2000)
+            dut.ext_o.value = following
+            if len(actual) == 1:
+                lines.value = 7
+            await delay(half - 2000)
+        elif not host and len(actual) == 1:
             await delay(6000)
             lines.value = 7
             await delay(half - 6000)
@@ -785,7 +817,7 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
             await delay(half)
 
     for i, nibble in enumerate(request):
-        await clock(True, nibble, int(i != 0))
+        await clock(True, nibble, int(i != 0), request[i + 1] if i + 1 < len(request) else None)
     await clock(None)
     if silent or abort:
         for i in range(3):
@@ -794,9 +826,11 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
             await clock(True if i == 3 else None, 15, 0)
         await clock(None)
     else:
-        for nibble in response:
-            await clock(False, nibble)
+        for i, nibble in enumerate(response):
+            await clock(False, nibble, 1, response[i + 1] if i + 1 < len(response) else None)
         await clock(None)
+    if running:
+        await sender
     if record:
         recording.cancel()
         raw.append((int(now()), 0))
@@ -832,6 +866,34 @@ async def lpc_case(dut, rng, host, kind, write, waits=0, error=False, silent=Fal
         dut._log.info(f"LPC abort host={host}, last output {max(all_edges or [0])} ps, "
                       f"last release {max(release or [0])} ps")
     return chip.top, max(all_edges or [0]), max(release or [0]), max(lad or [0])
+
+
+@cocotb.test()
+async def lpc_hold(dut):
+    # First SYNC to DATA change 2 ns after a rise, before the next
+    # chip clock. Also change each address digit that early.
+    rng = random.Random(SEED)
+    for host in (True, False):
+        if os.getenv("LPC_ROLE", str(int(host))) != str(int(host)):
+            continue
+        half = round(500_000 * US / int(os.getenv("LCLK", lpc.RATE)))
+        phase = (-4300 - (28 if host else 4) * half) % CLK
+        await lpc_case(dut, rng, host, "mem", False, early=True, phase=phase)
+        for i in range(4):
+            await lpc_case(dut, rng, host, "io", False, 8, error=True, early=True,
+                           frame_early=not host, phase=i * CLK + 1)
+
+
+@cocotb.test()
+async def lpc_start(dut):
+    await lpc_case(dut, random.Random(SEED), False, "mem", False, frame_early=True)
+
+
+@cocotb.test()
+async def lpc_running(dut):
+    for i in range(4):
+        await lpc_case(dut, random.Random(SEED + str(i)), True, "mem", False,
+                       phase=i * CLK + 1, running=True)
 
 
 @cocotb.test()

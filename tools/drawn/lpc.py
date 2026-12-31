@@ -1,8 +1,8 @@
 # Copyright (c) 2026 The Letterpress authors
 # SPDX-License-Identifier: Apache-2.0
 """Slow LPC I/O, memory and firmware cycles, host OR selected peripheral.
-P0..3 LAD, P8 LCLK, P9 LFRAME#, P10 LRESET#. Threads 0 and 1 listen
-in pairs on rising edges. Two more voices drive LAD in pairs. Host sets
+P0..3 LAD, P8 LCLK, P9 LFRAME#, P10 LRESET#. Thread 0 samples
+LAD during low. Voices 2 and 3 drive LAD in pairs. Host sets
 cycle format and outgoing data. Slow clock, late outputs and release.
 No DMA, bus master, asynchronous reset, optional pins or PCI timing.
 """
@@ -50,14 +50,13 @@ def setup(host, kind, write, address=0, payload=b"\0", select=0,
 
     data, programs = [], []
     letters = [("0", "0"), ("1", "0"), ("0", "1"), ("1", "1"), ("x", "x")]
-    for bit in (0, 2):
-        data += voice(1, letters[:4], PLAIN, ticks="rise", tick_pin=8,
-                      track=False, most=0, hear=(bit, bit + 1)) + [0] * 5
     if host:
         main = initiator(len(request), 0 if write else size * 2, direct)
     else:
         main = responder(len(request), len(response), silent)
-    programs.extend(["BASE = 0\n" + BEGIN + main, UPPER])
+    # Preserve the four-entry loader interface. One PINS instruction
+    # takes all four inputs, so the second listener is no longer needed.
+    programs.extend([main, "halt\n"])
     for bit, flag in ((0, 0), (2, 3)):
         program = f"BASE = {len(data)}\n" + BEGIN
         data += voice(1, letters, PLAIN, ticks="rise" if direct else "fall",
@@ -68,6 +67,7 @@ def setup(host, kind, write, address=0, payload=b"\0", select=0,
             # one, now follows an external tick. Re-arm for an abort.
             program += f"""
         wait flag {flag}
+        wait pin 8 0
         say 4
 """ + send(pairs) + f"""
         wait flag {flag}
@@ -82,6 +82,7 @@ def setup(host, kind, write, address=0, payload=b"\0", select=0,
         ldi r1 {len(request) - 1}
         wait pin 9 1
         wait pin 9 0
+        wait pin 8 0
         wait pin 8 1
 count:  wait pin 8 0
         wait pin 8 1
@@ -114,28 +115,12 @@ def send(pairs):
                    for i in range(0, len(stream), 3))
 
 
-UPPER = "BASE = 64\n" + BEGIN + """
-        ldi r1 123
-upper:  read 1 raw
-        getl r0 pop
-        stat r0
-        shl r0 14
-        shr r0 12
-        st r0 r1
-        jmp upper
-"""
-
-
-# Both listeners sample the same rising edge. Thread 1 always writes
-# its pair before the load, even if its GETL is one clock later.
-SAMPLE = """read 1 raw
-        getl r0 pop
-        stat r0
-        shl r0 14
-        shr r0 14
-        ldi r3 123
-        ld r3 r3
-        or r0 r3"""
+# LAD can change just 2 ns after a rise, before a synchronised
+# LCLK edge is visible. Latch it during low, then count that rise.
+SAMPLE = """wait pin 8 0
+        pins r0
+        and r0 r3
+        wait pin 8 1"""
 
 
 def initiator(count, received, direct):
@@ -146,8 +131,11 @@ def initiator(count, received, direct):
         wait pin 10 1
         ldi r2 {count}
         in r0
+        wait pin 8 0
+        wait pin 8 1
         signal 0
         signal 3
+        wait pin 8 0
         wait pin 8 1
 {start}
         wait pin 8 1
@@ -158,28 +146,26 @@ send:   wait pin 8 0
         ldi r2 3
         ldi r1 0
         ldih r1 2
-        read 1 raw
-; Low pair 3 is absent SYNC, 1 short wait, 0 ready. Only a
-; long wait and error share a low pair. Check the upper one then.
-syncs:  read 1 raw
-        getl r0 pop
-        bl 3 silence
-        bl 1 syncs
-        bl 0 normal
-        ldi r3 123
-        ld r3 r3
-        addi r3 -4
-        br zero syncs
-        ldi r0 10
-        jmp ready
-normal: ldi r0 0
-ready:  st r0 r1 +
-        ldi r2 ({received + 1})&255
+        ldi r3 15
+; Save the possible terminal SYNC while the clock is still low.
+; A wait overwrites this slot on the next pass.
+syncs:  wait pin 8 0
+        pins r0
+        and r0 r3
+        st r0 r1
+        wait pin 8 1
+        br zero ready
+        cmp r0 r3
+        br zero silence
+        addi r0 -10
+        br nonzero syncs
+ready:  ldi r2 ({received + 1})&255
         ldih r2 ({received + 1})>>8
 take:   {SAMPLE}
-        st r0 r1 +
+        st r0 r1 1 +
         dbnz r2 take
-        getl r0 pop     ; already listening for the empty turnaround
+        wait pin 8 0
+        wait pin 8 1
         ldi r1 0
         ldih r1 2
         ld r0 r1
@@ -208,9 +194,9 @@ def responder(request, response, silent):
         ldi r1 0
         ldih r1 2
         ldi r2 {request}
+        ldi r3 15
         wait pin 9 1
         wait pin 9 0
-        read 1 raw
 take:   {SAMPLE}
         st r0 r1 +
         dbnz r2 take

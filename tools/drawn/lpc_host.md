@@ -11,17 +11,23 @@ peripheral per reset. No alphabet parameters to fill in. Use
     await chip.write(DATA, 0, data)
     await chip.run(15)
 
-Threads 0 and 1 listen to LAD in pairs. Threads 2 and 3 drive the two
-pairs. All four use voices. P0..3 are LAD0..3, push-pull
+Thread 0 samples all four inputs together. Thread 1 halts. Threads 2
+and 3 drive LAD in pairs using their voices. P0..3 are LAD0..3, push-pull
 when owned with external pull-ups. P8 input is the board's LCLK, P9
 is LFRAME# (host output or peripheral input, idle high), P10 input is
 LRESET# (hold high during the session). Use equal halves of LCLK.
 Allow 50 us after run with LFRAME# high. Start on an idle bus. No recovery
-from starting mid-cycle. For host, hold LCLK low while sending any word
-to mailbox 0 and for 1 us afterwards. Start clocking with one idle rise.
-START is sampled on the next rise. Peripheral waits for LFRAME# to go low.
-Use one START clock. Change peer LAD on falling edges for sigrok, release
-at turnaround. Deassert peer LFRAME# during high after START. Assert
+from starting mid-cycle. As host send any word to mailbox 0. LCLK can
+already be running. If stopped low until 1 us after the write, give
+two idle rises before START. In both cases watch for the first rise
+with LFRAME# low. The peripheral waits for LFRAME# to go low, then
+LCLK low, then the START rise. Use one START clock.
+
+Change peer LAD and LFRAME# 2..11 ns after the preceding rise, or at
+the falling edge for sigrok. The chip samples LAD during the low half,
+so it does not need any hold after the rise. It does need a peer
+with data ready by the falling edge. Release at turnaround. Deassert
+peer LFRAME# during high after START. Assert
 abort by the falling edge before the first abort sample. Use direct=False
 for the decoder. LAD then changes after falling edges. With direct=True
 LAD follows rising edges, which confuses that decoder.
@@ -34,7 +40,7 @@ LAD follows rising edges, which confuses that decoder.
   memory. Firmware allows 1, 2, 4 and, on reads only, 16 or 128.
   Use an aligned address.
 - The host sends the request and listens through short or long SYNC, then
-  receives the terminal SYNC, any data and turnaround. No upper wait limit.
+  receives the terminal SYNC, any data and turnaround. Tested through 63 waits.
   Three absent SYNC clocks cause a four-clock abort. Keep clocking through
   the following idle clock. No retries, DMA or bus master cycles.
 - The peripheral is preselected for the kind, direction and byte count.
@@ -78,14 +84,14 @@ no changes in the first 2 ns after a rise and no overlapping drivers.
 
 | Role | Pass | Next failure |
 | --- | ---: | --- |
-| Host | 1.5 MHz | 1.6 MHz, no completion during a firmware read |
+| Host | 1.5 MHz | 1.6 MHz, missed SYNC with repeated waits |
 | Peripheral | 1.2 MHz | 1.3 MHz, one abort leaves 6.697 ns setup |
 
-In direct mode at those rates, the latest observed regular LAD change
-was 66.662 ns for the host and 80.657 ns for the peripheral. Regular
-release reached 66.503 and 66.416 ns respectively. Host LFRAME# took
-up to 166.670 ns normally and 367.289 ns on timeout. On a peripheral
-abort the last release was 784.385 ns after the preceding rise.
-The host takes ten instructions (40 chip clocks) to combine each pair
-of samples and store the nibble. A sustained firmware read at 1.6 MHz
-gives it only 37.5 clocks per nibble.
+With DIRECT=1 and DRAW_SEED=draw-1, the full runs at those rates
+showed regular LAD changes as late as 66.663 ns for the host and
+82.791 ns for the peripheral. Regular release reached 66.440 and
+66.387 ns respectively. Host LFRAME# took up to 151.628 ns normally.
+The four-phase abort tests reached 417.347 ns for LFRAME# on host
+timeout and 784.385 ns for peripheral release.
+The repeated SYNC path takes ten instructions (40 chip clocks).
+At 1.6 MHz there are only 37.5 clocks per nibble.
