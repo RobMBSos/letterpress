@@ -86,6 +86,8 @@ import stepper_motor_model as motor
 
 sys.path.insert(0, str(HERE.parents[1] / "tools" / "drawn"))
 import stepper_motor as step
+import flexray_model as fr
+import flexray as flex
 import sda2506_model as sda
 import sda2506 as memory_program
 import aud_model as aud
@@ -561,4 +563,247 @@ async def sda2506(dut):
     for rng in bench.seeds():
         for op in ([3] if SHORT else [3, 1, 2]):
             await bench.case(f"1,2 operation {op}", eeprom, rng, op, fault="program duration")
+    bench.finish()
+
+
+def annotations(frame, channel, dts):
+    raw = fr.frame_bytes(frame, channel)
+    header = int.from_bytes(raw[:5], "big") >> 6 & 2047
+    crc = int.from_bytes(raw[-3:], "big")
+    lines = ["Transmission start sequence", "FSS", "Reserved bit: 0",
+             f"Payload preamble indicator: {int(frame.preamble)}",
+             "Null frame indicator: " + ("null frame" if frame.null else "data frame"),
+             f"Sync frame indicator: {int(frame.sync)}", f"Startup frame indicator: {int(frame.startup)}",
+             f"Frame ID: {frame.identifier}", f"Payload length: {len(frame.payload) // 2}",
+             f"Header CRC: 0x{header:X} (OK)", f"Cycle: {frame.cycle}"]
+    lines += [f"Data byte {i}: 0x{x:02x}" for i, x in enumerate(frame.payload)]
+    lines += [f"Frame CRC: 0x{crc:X} (OK)", "Frame end sequence"]
+    if dts:
+        lines.append("Dynamic trailing sequence")
+    return lines + ["Channel idle delimiter"]
+
+
+def frame_tape(label, edges, frame, rate, channel, dts):
+    tape(label, edges, 100_000_000, f"flexray:channel=0:channel_type={channel}:bitrate={rate}",
+         "reserved-bit:ppi:null-frame:sync-frame:startup-frame:id:length:cycle:"
+         "header-crc:frame-crc:data-byte:cid:dts:tss:fss:cid-delimiter", annotations(frame, channel, dts))
+
+
+def frame_words(frame, dts=0):
+    return flex.frame(frame.identifier, frame.payload, frame.cycle, frame.preamble, frame.null,
+                      frame.sync, frame.startup, dts // 3)
+
+
+async def fr_send(dut, label, chip, rate, channel, frame, dts):
+    n = "AB".index(channel)
+    await chip.write(DATA, 780, frame_words(frame, dts))
+    trace = []
+    task = cocotb.start_soon(observe(trace, lambda: int(dut.uo_out.value) >> (2 + 2 * n) & 3,
+                                    dut.uo_out))
+    try:
+        await chip.send(n, 780)
+        answer = await chip.receive(n, 400)
+        await delay(6 * US)
+    finally:
+        task.cancel()
+        await delay(1)
+    need(answer == 0x4000, f"send status {answer:04x}")
+    need(trace[0][1] == trace[-1][1] == 3, f"TxD/TxEN idle {trace[:3]} {trace[-3:]}")
+    data = [(t, v & 1) for i, (t, v) in enumerate(trace) if not i or (v ^ trace[i - 1][1]) & 1]
+    data.append((now(), 1))
+    fr.device(data, frame, rate=rate, channel=channel, dts=dts)
+    period = round(1e12 / rate)
+    en = [(t, v >> 1) for i, (t, v) in enumerate(trace) if i and (v ^ trace[i - 1][1]) & 2]
+    need(len(en) == 2 and en[0][0] <= data[1][0] and en[1][0] >= data[-2][0] + period,
+         f"TxEN {en}, data {data[1]}..{data[-2]}")
+    frame_tape(label, data, frame, rate, channel, dts)
+    # Pin damage at a byte delimiter, the reserved bit and the CRC.
+    for bit, reason in [(1, "BSS"), (2, "reserved"), ((len(frame.payload) + 5) * 10 + 2, "frame CRC")]:
+        # Follow the transmitted clock when choosing the damaged cell.
+        cell = CLK * (60_000_000 // rate)
+        t = data[2][0] + (bit + 1) * cell
+        reject(reason, fr.read, flip(data, t, t + cell), channel, rate, dts)
+
+
+async def play(dut, waves, phase):
+    lines = getattr(dut, "in")
+    events = {}
+    for n, wave in enumerate(waves):
+        for t, bit in wave:
+            events.setdefault(t, []).append((n, bit))
+    pins = 3
+    await delay(phase)
+    start = now()
+    for t, changes in sorted(events.items()):
+        for n, bit in changes:
+            pins = (pins & ~(1 << n)) | (bit << n)
+        if start + t > now():
+            await delay(start + t - now())
+        lines.value = pins
+        await ReadOnly()
+        need(int(lines.value) == pins, "RxD mismatch")
+    await delay(1)
+    return start
+
+
+async def fr_receive(dut, label, chip, rate, rng, frames, ppm, dts=0):
+    waves = []
+    for n, (frame, ch) in enumerate(zip(frames, "AB")):
+        wave = fr.wave(frame, ch, rate, ppm if n == 0 else -ppm, fr.TSS[rate][n], dts)
+        fr.device(wave, frame, channel=ch, rate=rate, dts=dts)
+        waves.append(wave)
+    await play(dut, waves, rng.randint(1, CLK))
+    replies = [await chip.receive(n, 10) for n in range(2)]
+    for n, (frame, ch) in enumerate(zip(frames, "AB")):
+        frame_tape(label + " " + ch, waves[n], frame, rate, ch, dts)
+        reply = replies[n]
+        need(reply & 0xfc00 == 0x1000, f"RX {ch} status {reply:04x} at {ppm} ppm")
+        words = frame_words(frame)
+        got = await chip.read(DATA, (reply & 1023) + 1, len(words))
+        need(got == words, f"RX {ch} words {got[:6]} expected {words[:6]}")
+
+
+async def fr_errors(dut, label, chip, rate, rng):
+    frame = fr.Frame(57, 8, rng.randbytes(4))
+    tss = fr.TSS[rate][0]
+    wire = fr.wave(frame, rate=rate)
+    period = 10**12 // rate
+    for index, code, reason in [(1, 0x2001, "BSS"), (52, 0x2003, "frame CRC")]:
+        t = (12 + tss + 1 + index) * period
+        bad = flip(wire, t, t + period)
+        reject(reason, fr.read, bad, rate=rate)
+        await play(dut, [bad], rng.randint(1, CLK))
+        got = await chip.receive(0, 20)
+        need(got == code, f"damage {reason} status {got:04x} expected {code:04x}")
+    # Corrupt only the header check. Renew the outer check so that
+    # a frame-CRC test alone would accept the altered message.
+    original = fr.frame_bytes(frame, "A")
+    altered = bytearray(original)
+    altered[3] ^= 1
+    bits = "".join(f"{b:08b}" for b in altered[:-3])
+    altered[-3:] = fr.crc(bits, 24, 0x5D6DCB, fr.SEED["A"]).to_bytes(3, "big")
+    bad = wire
+    for j, (a, b) in enumerate(zip(original, altered)):
+        for k in range(8):
+            if (a ^ b) >> (7 - k) & 1:
+                t = (12 + tss + 1 + j * 10 + 2 + k) * period
+                bad = flip(bad, t, t + period)
+    reject("header CRC", fr.read, bad, rate=rate)
+    await play(dut, [bad], rng.randint(1, CLK))
+    need(await chip.receive(0, 20) == 0x2002, "wrong header CRC not reported")
+    await play(dut, [fr.wave(frame, "B", rate)], rng.randint(1, CLK))
+    need(await chip.receive(0, 20) == 0x2003, "accepted channel B seed on A")
+    # At 10 Mbit/s the host note explicitly disclaims this check.
+    t = (12 + tss + 1 + len(original) * 10) * period
+    await play(dut, [flip(wire, t, t + period)], rng.randint(1, CLK))
+    got = await chip.receive(0, 20)
+    if rate == 10_000_000 and got & 0xfc00 == 0x1000:
+        dut._log.info("NO 2 at 10 Mbit/s: FES 11 accepted, as documented")
+    else:
+        need(got == 0x2004, f"FES 11 status {got:04x}")
+
+
+
+
+async def fr_symbol(dut, label, chip, rate, channel):
+    n = "AB".index(channel)
+    start = {2_500_000: 3, 5_000_000: 6, 10_000_000: 9}[rate]
+    for width, times, idle in [(start + 30, 1, False), (60 * rate // 10_000_000, 3, True)]:
+        trace = []
+        task = cocotb.start_soon(observe(trace, lambda: int(dut.uo_out.value) >> (2 + 2 * n) & 1,
+                                        dut.uo_out))
+        try:
+            await chip.send(n, flex.symbol(width, times, idle))
+            reply = await chip.receive(n, 100)
+            await delay(6 * US)
+        finally:
+            task.cancel()
+            await delay(1)
+        need(reply == 0x4000 and len(trace) == 1 + 2 * times and trace[0][1] == trace[-1][1] == 1,
+             f"symbol {reply:04x} {trace}")
+        expected = width * (60_000_000 // rate) * CLK
+        for (t, bit), (end, _) in zip(trace[1:], trace[2:]):
+            need(end - t == expected * (3 if bit else 1), f"symbol width {end - t} ps")
+        if not idle:
+            tape(label + " CAS", trace + [(now(), 1)], 100_000_000,
+                 f"flexray:channel=0:channel_type={channel}:bitrate={rate}", "cas",
+                 ["Collision avoidance symbol"])
+            # One CAS on RxD. The host sees its duration in timer ticks.
+            await play(dut, [[(0, 1), (6 * US, 0), (6 * US + expected, 1), (12 * US + expected, 1)]],
+                       1)
+            got = await chip.receive(0, 20)
+            need(got & 0xf000 == 0x3000 and abs((got & 4095) * 16 * CLK - expected) <= 16 * CLK,
+                 f"received symbol {got:04x} expected {expected} ps")
+
+
+async def fr_slot(dut, label, chip, rng):
+    # One followed static slot and one cycle of holdover. Stop before
+    # a third slot. This does not constitute a cluster state machine.
+    ref = fr.Frame(23, 63, rng.randbytes(4))
+    own = fr.Frame(77, 0, rng.randbytes(4))
+    await chip.write(DATA, 780, frame_words(own))
+    await chip.write(DATA, 208, [ref.identifier, 400, 800, 0, 780, 3])
+    trace = []
+    task = cocotb.start_soon(observe(trace, lambda: int(dut.uo_out.value) >> 2 & 1, dut.uo_out))
+    try:
+        wave = fr.wave(ref)
+        start = await play(dut, [wave], rng.randint(1, CLK)) + wave[1][0]
+        frame_tape(label + " reference", wave, ref, 10_000_000, "A", 0)
+        need((await chip.receive(0, 20)) & 0xfc00 == 0x1000, "missing reference")
+        for _ in range(2):
+            need(await chip.receive(0, 100) == 0x4000, "missing static slot")
+        await delay(10 * US)
+    finally:
+        task.cancel()
+        await delay(1)
+    times = []
+    for i, cycle in enumerate((63, 0)):
+        left = start + i * 800 * 16 * CLK
+        right = left + 600 * 16 * CLK
+        edges = [(t, v) for t, v in trace if left < t < right]
+        need(edges and edges[-1][1] == 1, f"slot {i} missing")
+        times.append(edges[0][0])
+        frame = own._replace(cycle=cycle)
+        capture = [(left, 1)] + edges + [(min(right, now()), 1)]
+        fr.device(capture, frame)
+        frame_tape(label + f" cycle {i}", capture, frame, 10_000_000, "A", 0)
+    offset = times[0] - start - 400 * 16 * CLK
+    period = times[1] - times[0]
+    dut._log.info(f"slot start offset {offset} ps, cycle {period} ps")
+    need(3_100_000 - 16 * CLK <= offset <= 3_300_000 + 16 * CLK, "slot start outside one timer tick")
+    need(abs(period - 800 * 16 * CLK) <= 16 * CLK, "slot spacing")
+
+
+@cocotb.test()
+async def flexray(dut):
+    bench = Bench(dut)
+    for rng in bench.seeds():
+        for rate in ([10_000_000] if SHORT else fr.TSS):
+            chip = await start(dut, inputs=3)
+            mask = await load(chip, flex.parts(speed=rate, wrong=WRONG))
+            await chip.run(mask)
+            await delay(70 * US)
+            a = fr.Frame(rng.randint(1, 1023), rng.randrange(64), rng.randbytes(8))
+            b = fr.Frame(rng.randint(1, 1023), rng.randrange(64), rng.randbytes(6), preamble=True)
+            cases = [("A", a, 0), ("B", b, 0)]
+            if not SHORT:
+                cases += [("A", fr.Frame(1, 0, b""), 0),
+                          ("B", fr.Frame(1023, 63, bytes(4), null=True, sync=True, startup=True), 0),
+                          ("B", fr.Frame(2047, 17, rng.randbytes(254)), 6)]
+            for ch, frame, dts in cases:
+                await bench.case(f"2 TX {ch} {rate} {len(frame.payload)} bytes", fr_send, chip,
+                                 rate, ch, frame, dts, fault="frame CRC")
+            if WRONG:
+                continue
+            for ppm in ([0] if GATES else [-1500, 0, 1500]):
+                await bench.case(f"2 RX A+B {rate} ppm {ppm}", fr_receive, chip, rate, rng, [a, b], ppm)
+            if not GATES:
+                dynamic = [fr.Frame(1735, 19, rng.randbytes(254)), fr.Frame(2047, 42, rng.randbytes(254))]
+                await bench.case(f"2 RX dynamic A+B {rate}", fr_receive, chip, rate, rng, dynamic, 0, 6)
+            await bench.case(f"2 damage {rate}", fr_errors, chip, rate, rng)
+            if not GATES:
+                await bench.case(f"1 symbols {rate}", fr_symbol, chip, rate, "A")
+                if rate == 10_000_000:
+                    await bench.case("1 slot", fr_slot, chip, rng)
+    dut._log.info("NO 1 full node: no startup or wakeup state machine, clock agreement or cluster schedule")
     bench.finish()
