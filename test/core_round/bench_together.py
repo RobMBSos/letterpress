@@ -31,9 +31,9 @@ from standards import Wrong, need
 import bench_i2c
 import bench_spi
 import bench_uart
-import i2c_model
 import spi_model
 import uart_model
+from core_round import i2c_model                           # the name that bench_i2c uses, or its Wrong would be another one
 from bench_i2c import Board, Trace, transaction
 from bench_spi import CS, MISO, Bus, FlashHost, Partner, content, lane, period, readings
 from bench_uart import FORMS, N81, Far, Heard, Port, given
@@ -956,8 +956,8 @@ def bring(reel, notes, must):
 @cocotb.test()
 @cocotb.parametrize(broken=["none", "uart", "spi", "i2c"])
 async def together_tape(dut, broken):
-    """Point 5. With TAPES=yes sigrok reads all from one tape. The mistake is on the wires that the chip drives, so what comes back
-    from the far ends is right also then, but for SPI, where the answer of a flash follows from the command."""
+    """Point 5. With TAPES=yes sigrok reads all from one tape. The mistake in UART is in the sender only, so what the chip hears
+    is right also then. The one in SPI is in both ways: the host gets the answers turned over."""
     point = Points(dut)
     scene = await Scene(dut, broken=broken).open("tape", 1_000_000, 5e6, 400, width=8)
     reel = await keep.start(dut)
@@ -975,7 +975,7 @@ async def together_tape(dut, broken):
         if user.sessions and (user.name != "spi" or len(user.finished) > 1):
             out, back = user.tape()
             (refuse if user.name == broken else agree).extend(judge for _, judge in out)
-            agree += [judge for _, judge in back]
+            (refuse if user.name == broken == "spi" else agree).extend(judge for _, judge in back)     # this mistake turns MISO over too
     with point("5 the chip lost no word"):
         same(errors, 0)
     await stop(dut, reel, f"together, mistake: {broken}", agree)
