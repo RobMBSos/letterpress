@@ -95,7 +95,7 @@ async def transfer(dut, chip, rng, mode, width, lsb, hz, select, lag, count, tim
     back = [rng.randrange(1 << width) for _ in range(count)]
     config = spi.config(mode, width, lsb, hz, select, timing, timing, timing)
     await chip.write(DATA, 0, config)
-    period = 4 * CLK * (1 if hz == 15000000 else 15000000 // hz)
+    period = CLK * (1 + (config[49] & 15)) * 65536 / (config[48] or 65536)
     task = cocotb.start_soon(peripheral(dut, bits(sent, width, lsb), bits(back, width, lsb),
                                         mode, select, lag, period, max(period/2, timing*1000)))
     await chip.send(0, 0)
@@ -126,6 +126,8 @@ async def controller(dut):
         for lag in (0, 6000, 20000):
             for lsb in (False, True):
                 await transfer(dut, chip, rng, mode, 8, lsb, 15000000, lag // 10000, lag, 13, 0)
+    for mode in range(4):
+        await transfer(dut, chip, rng, mode, 11, False, 132500, 0, 20000, 4, 0)
     for width in range(4, 33):
         await transfer(dut, chip, rng, width % 4, width, bool(width & 1), 3000000,
                        width % 3, 20000, 4, 10000)
@@ -253,6 +255,12 @@ async def flash_case(dut, mode, rate, only=None):
         print("flash", mode, rate, hex(opcode), reply.hex())
     if only is not None:
         return
+    assert await x([0x90, 0, 0, 0], 24) == b'\xef\x13' * 12
+    assert await x([0x90, 0, 0, 1], 24) == b'\x13\xef' * 12
+    assert await x([0x9f], 24) == b'\xef\x40\x14' * 8
+    for cmd in ([3, 0xff, 0xff, 0xfe], [11, 0xff, 0xff, 0xfe, 0x5a]):
+        count = int(os.getenv("WRAP", "16"))
+        assert await x(cmd, count) == bytes(contents[(i-2) % 512] for i in range(count))
     assert all(v is None for v in await x([0x42, 0x55, 0xaa]))
     await x([2, 0, 0, 0, 0])
     await x([32, 0, 0, 0])
@@ -267,7 +275,7 @@ async def flash_case(dut, mode, rate, only=None):
     await x([6])
     data = rng.randbytes(int(os.getenv("PAGE", "6")))
     await x([2, 0, 1, 0xfe, *data])
-    assert await x([5], 1) == b'\x01'
+    assert await x([5], 1) == b'\x03'
     await x([6])
     await ready()
     for i, b in enumerate(data):
@@ -276,7 +284,9 @@ async def flash_case(dut, mode, rate, only=None):
     assert bytes(v & 255 for v in await chip.read(DATA, 512, 512)) == contents
     await x([6])
     await x([32, 0, 0, 0])
-    assert await x([5], 1) == b'\x01'
+    status = await x([5], 32)
+    assert status[0] == 3 and status[-1] == 0
+    assert status == bytes([3]) * status.count(3) + bytes(status.count(0)), status
     await ready()
     assert await chip.read(DATA, 512, 512) == [255] * 512
     print("SPI flash", mode, rate, "words", front, back, "programmed", len(data),

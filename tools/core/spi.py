@@ -34,12 +34,20 @@ def config(mode=0, bits=8, lsb=False, hz=15000000, select=0, lead=0, tail=0, idl
     if not 1000 <= hz <= 15000000:
         raise ValueError("SPI clock")
     quarter = ceil(15000000 / hz)
-    rate = (65536 // quarter) & 65535
-    clock = ("0110", "1100", "1001", "0011")[mode]
+    # With a fractional tick a quarter can be one clock shorter than the
+    # average. Give CPHA=0 three eighths for setup and leave one at idle.
+    if mode in (0, 2) and 65536 % quarter:
+        clock = "00011110" if mode == 0 else "11100001"
+        sample = 4
+    else:
+        clock = ("0110", "1100", "1001", "0011")[mode]
+        sample = 2 - (mode & 1)
+    ticks = len(clock)
+    rate = (65536 * ticks // (4 * quarter)) & 65535
     drawings = [(clock, str(b ^ int(broken))) for b in (0, 1)] + [(str(mode >> 1), "1")]
-    words = voice(4, drawings, PLAIN, rate=rate, most=0, track=False, msb=not lsb,
-                  say=(sck, mosi), hear=(15, miso), mask=1 << (18 - (mode & 1)), mute=(2,))
-    half = 2 * ceil(65536 / (rate or 65536))
+    words = voice(ticks, drawings, PLAIN, rate=rate, most=0, track=False, msb=not lsb,
+                  say=(sck, mosi), hear=(15, miso), mask=1 << (16 + sample), mute=(2,))
+    half = ceil(ticks * 32768 / (rate or 65536))
     for delay in (idle, lead, tail):
         wait = 1 + ceil(max(half, delay * .06) / 16)
         if wait > 32767:
@@ -290,7 +298,7 @@ select: ldi r1 64
         ; address speculatively so even its first bit cannot be missed.
         ld r2 r3 59
         ldi r1 0x9a
-        ldi r0 1
+        ldi r0 3
         cmp r2 r0
         br nonzero armed
         ldih r1 255
@@ -336,9 +344,9 @@ finish: wait break
         jmp select
 
 jedec:  abort
-        br break finish
-        spell 32
-        jmp finish
+idloop: br break finish
+        spell 24
+        jmp idloop
 
 status: abort
 again:  puth r2
@@ -358,10 +366,9 @@ device: getl r0 pop
         addi r0 66
         ld r0 r0
         puth r0
-        putl r0
-        br break finish
-        spell 32
-        jmp finish
+pair:   br break finish
+        spell 16
+        jmp pair
 
         ; A 0B dummy lets us queue the first response during that byte.
 fast:   ldi r2 0
@@ -445,11 +452,13 @@ exact:  br break accepted
         shr r0 10
         br nonzero finish
 accepted:
+        mov r0 r2
+        addi r0 -1
+        br zero sector
         st r2 r3 59
-        addi r2 -1
-        br nonzero finish
-        st r2 r3 61
-launch: ldi r0 1
+        jmp finish
+sector: st r0 r3 61
+launch: ldi r0 3
         st r0 r3 59
         signal {flag}
         jmp finish
