@@ -69,11 +69,20 @@ def config(baud, bits=8, kind="none", stops=1, tx=8, rx=8, broken=False):
     tx_words = voice(length, drawings[::-1] if broken else drawings, table,
                      rate=rate, track=False, say=(tx, 15), lag=0)
     tx_words += [n + int(stops) - 6, k // 2 if stops == 1.5 else 0, 0, 0, 0]
-    # At slow rates use a timer for RX. At high rates use a whole-bit vote.
+    # At slow rates use a timer for RX. Faster rates use the matcher.
     slow = round(3750000 / baud) if baud < 19200 else 0
-    length, _, rate = divider(max(baud, 19200), [1], range(16, 9, -1))
-    rx_words = voice(length, drawings, PLAIN, rate=rate, track=False, most=15,
-                     hear=(rx, 15), mask=(1 << (length - 1)) - 1)
+    if baud <= 3750000:
+        # HUNT locks on low sample 11. Compare the newest four samples
+        # on both inputs so the median of 15 votes is sample 8 of 16.
+        # This leaves five ticks after the last vote for break recovery.
+        length, _, rate = divider(max(baud, 19200), [1], [16])
+        rx_words = voice(length, [("0", "0"), ("1", "1")], PLAIN,
+                         rate=rate, track=False, most=15,
+                         hear=(rx, rx), mask=0x000f07ff)
+    else:
+        length, _, rate = divider(baud, [1], range(15, 9, -1))
+        rx_words = voice(length, drawings, PLAIN, rate=rate, track=False, most=15,
+                         hear=(rx, 15), mask=(1 << (length - 1)) - 1)
     rx_words += [n - 5, slow, 0, n, 254]
     return tx_words, rx_words
 
@@ -81,6 +90,39 @@ def config(baud, bits=8, kind="none", stops=1, tx=8, rx=8, broken=False):
 def sender(cts=None, rts=None):
     """One block per pair of mailbox words. Select SPELL size before waiting to queue it."""
     gate = "" if cts is None else f"wait voice\nwait pin {cts} 0\n"
+    finish = "jmp block"
+    if cts is not None and rts is not None:
+        # PUTL has already copied the frame. r0 and r3 are scratch here.
+        # While stopped, service the RTS command or save one queued block.
+        gate = "call check\n"
+        finish = f"""
+        ldi r3 BASE&255
+        ldih r3 BASE>>8
+        ld r2 r3 62
+        mov r2 r2
+        br zero block
+        ld r1 r3 61
+        ldi r0 0
+        st r0 r3 62
+        jmp next_tx
+check:  br in service
+        br busy check
+        pins r0
+        shl r0 {15-cts}
+        br negative check
+        ret
+service: in r0
+        mov r0 r0
+        br negative ready
+        ldi r3 BASE&255
+        ldih r3 BASE>>8
+        st r0 r3 61
+        in r0
+        st r0 r3 62
+        jmp check
+ready:  pin {rts} low
+        jmp check
+"""
     resume = "" if rts is None else f"""
         mov r2 r1
         br negative resume
@@ -109,7 +151,7 @@ next_tx: ld r0 r1 +
         jmp sent
 size{n}:
 """
-    return source + """
+    return source + f"""
 low:    putl r0
         spell 16
         jmp next_word
@@ -124,7 +166,7 @@ next_word:
         dbnz r2 next_tx
         wait voice
         out r1
-        jmp block
+        {finish}
 """
 
 
@@ -173,8 +215,8 @@ store:  mov r3 r1
         hunt 1 0
         geth r0 pop
         bl 1 good
-        abort
         wait pin RX 1
+        abort
         hunt 1 0
 good:   ret
 
