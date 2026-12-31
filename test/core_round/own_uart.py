@@ -53,13 +53,13 @@ def levels(x, bits, parity, stops):
     return [0] + data + [1] * int(stops)
 
 
-async def drive(dut, payload, period, bits, kind, stops, error=None):
+async def drive(dut, payload, period, bits, kind, stops, error=None, cts=0):
     for i, x in enumerate(payload):
         bits_out = levels(x, bits, kind, stops)
         if error and i == 0:
             bits_out[-2 if error == "parity" else -1] ^= 1
         for bit in bits_out:
-            getattr(dut, "in").value = bit
+            getattr(dut, "in").value = bit | (cts << 1)
             await delay(period)
         if error and i == 0:
             getattr(dut, "in").value = 1
@@ -230,6 +230,32 @@ async def flow(dut):
     assert uart.received((await chip.read(DATA, 256))[0]) == (42, None)
     print("CTS pause and resume, RTS with 256 outstanding, ring wrap OK")
 
+    # CTS stays high through a full RX ring and host drain. The TX
+    # mailbox also receives a block for later, ahead of the RTS update.
+    await chip.write(DATA, 127, [257 + 254])
+    pin.value = 3
+    trace = []
+    capture = cocotb.start_soon(observe(dut, trace))
+    await chip.write(MAILBOX, 0, [512, 4])
+    await delay(5e6)
+    await chip.write(MAILBOX, 0, [513, 2])
+    await drive(dut, range(256), bit, 8, "none", 1, cts=1)
+    assert int(dut.uo_out.value) & 8
+    assert (await chip.read(DATA, 125))[0] == 513
+    ring = await chip.read(DATA, 256, 256)
+    assert [uart.received(x) for x in ring[1:] + ring[:1]] == [(v, None) for v in range(256)]
+    await chip.write(DATA, 127, [513 + 254])
+    await chip.send(0, 0xffff)
+    await delay(2e6)
+    assert not int(dut.uo_out.value) & 8
+    assert len(trace) == 1
+    pin.value = 1
+    assert await chip.receive(0) == 516
+    assert await chip.receive(0) == 515
+    capture.cancel()
+    assert len(trace) == 61
+    print("RTS resumed within 2 us while CTS held two blocks, six TX frames preserved")
+
 
 @cocotb.test()
 async def ceiling(dut):
@@ -253,3 +279,108 @@ async def margin(dut):
                 assert percent > 3.29, exc
                 print("First observed 8N1 RX error at", sign * percent, "percent")
                 break
+
+
+@cocotb.test()
+async def stream(dut):
+    """Continuous wire, concurrent SPI drain through multiple ring wraps."""
+    chip = await start(dut)
+    count = int(os.getenv("COUNT", "2000"))
+    for spec in os.getenv("CASES", "2938656:8:none").split(","):
+        speed, width, kind = spec.split(":")
+        baud, bits = int(speed), int(width)
+        n = bits + 1 + (kind != "none")
+        for err in map(float, os.getenv("ERR", ".3125,-.3125").split(",")):
+            rng = random.Random(os.getenv("CORE_SEED", "core-1") + spec)
+            data = [rng.randrange(1 << bits) for _ in range(count)]
+            tx, rx = uart.config(baud, bits, kind)
+            await chip.run(0)
+            await chip.write(DATA, 0, tx + rx)
+            await chip.run(3)
+            period = 1e12 / baud / (1 + err/(n+.5))
+            await delay(25e6 + 2 * period)
+            sender = cocotb.start_soon(drive(dut, data, period, bits, kind, 1))
+            got = []
+            while True:
+                if not sender.done():
+                    await delay((n+1)*period*26)
+                else:
+                    await delay(2e6 + 2*period)
+                num = (await chip.read(DATA, 125))[0]
+                take = num - len(got)
+                assert 0 <= take <= 256, ("host fell behind", take)
+                if not take and sender.done():
+                    break
+                while take:
+                    head = len(got) % 256
+                    part = min(take, 256-head)
+                    words = await chip.read(DATA, 256+head, part)
+                    got.extend(uart.received(w, bits, kind) for w in words)
+                    take -= part
+            await sender
+            bad = next(((i, x, y) for i, (x, y) in enumerate(zip(data, got))
+                        if (x, None) != y), None)
+            print("Stream", spec, err, len(got), "first wrong", bad, flush=True)
+            assert len(got) == count and bad is None, (len(got), bad)
+
+
+@cocotb.test()
+async def recovery(dut):
+    chip = await start(dut)
+    for baud in map(int, os.getenv("RATES", "3000000,2938656,2531877").split(",")):
+        for bits, kind in ((6, "none"), (5, "none"), (8, "none"), (9, "odd")):
+            n = 1 + bits + (kind != "none")
+            for drift in (.3125, -.3125):
+                await chip.run(0)
+                tx, rx = uart.config(baud, bits, kind)
+                await chip.write(DATA, 0, tx + rx)
+                await chip.run(3)
+                pin = getattr(dut, "in")
+                period = 1e12 / baud / (1 + drift / (n+.5))
+                await delay(25e6 + 2*period)
+                expected = []
+                for i in range(32):
+                    value = 0x19 if i < 16 else i
+                    pin.value = 0
+                    await delay(period * (n + 1 + (.1, .001, .5, 9.5)[i % 4]))
+                    pin.value = 1
+                    await delay(period)
+                    await drive(dut, [value], period, bits, kind, 1)
+                    await delay(2*period + i*971)
+                    expected.extend([(None, "break"), (value, None)])
+                await delay(2e6 + 3*period)
+                num = (await chip.read(DATA, 125))[0]
+                got = [uart.received(x, bits, kind) for x in await chip.read(DATA, 256, num)]
+                print("Recovery", baud, bits, kind, drift, num, flush=True)
+                assert got == expected, (got[:10], expected[:10])
+
+
+@cocotb.test()
+async def sample_bounds(dut):
+    """Bound the physical sample positions over every fast RX divider bin."""
+    from math import ceil, floor
+
+    # Simulation has 16668 ps clocks, slightly slower than ideal. Include
+    # both clocks and both ends of each rounded phase increment interval.
+    ticks = 65536
+    scale = ticks * 16 / 60e6
+    min_low = 16
+    edge = high = 100
+    for rate in range(round(19200*scale), round(3e6*scale)+1):
+        shortest = (1e12 / 16668) * scale / (rate + .5)
+        longest = 60e6 * scale / (rate - .5)
+        min_low = min(min_low, floor(shortest / (1 + .3125/6.5))*rate // ticks)
+        for n in range(6, 12):
+            delta = .3125 / (n+.5)
+            fast = shortest / (1 + delta)
+            slow = longest / (1 - delta)
+            # Tick eight of the stop bit. A start can arrive anywhere
+            # between two ticks, and tick edges round to chip clocks.
+            early = (16*n+7)*ticks // rate
+            late = ceil((16*n+8)*ticks / rate)
+            edge = min(edge, early - n*slow, (n+1)*fast - late)
+            # Three matcher clocks, 2..5 to GET, then BL and WAIT.
+            wait = ceil((16*n+11)*ticks / rate) + 16
+            high = min(high, (n+2)*fast - wait)
+    print("Minimum start ticks", min_low, "stop margin clocks", edge, "break margin clocks", high)
+    assert min_low >= 11 and edge > 0 and high > 0

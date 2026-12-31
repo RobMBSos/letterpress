@@ -24,8 +24,11 @@ await chip.run(3)
 * Put a block of uart.frame(value, bits, kind, stops) words in free DATA,
   for example at 512. Send [512, count] to mailbox 0 in one write.
   Count is positive. Wait for one reply, the address after the block.
-  Next blocks may be queued as space permits. Keep continuous runs
-  inside one block. There can be idle between blocks.
+  Keep a continuous run inside one block. There can be idle between
+  blocks. With flow control allow one active and one pending block.
+  Send a pending pair only once TX has accepted the current pair.
+  TX BASE+61 and +62 hold its deferred address and count. Wait for
+  the first reply before queuing another block.
 * In C, put start 0 in bit 0, data in bits 1 up, then optional parity,
   then floor(stops) ones. For a break insert the list returned by
   uart.send_break(bit_times, bits, kind, stops). Each word 0 sends
@@ -45,8 +48,10 @@ await chip.run(3)
 * Optional flow uses uart.sender(9, 9) and uart.receiver(8, 9). CTS#
   gates ordinary frames. RTS# rises at 254 received, leaving two places.
   After draining, set RX BASE+63 to (consumer+254) & 65535 then send
-  the single word 0xffff to the idle TX mailbox to lower RTS# again.
-  Keep CTS# and RTS# active low. This version may insert idle for CTS#.
+  the single word 0xffff to the TX mailbox to lower RTS# again.
+  Send this between complete command pairs, even while CTS# is high.
+  TX polls the mailbox while waiting for CTS#. Keep reading completion
+  replies. Flow control can add idle between frames.
 * On RP2350 generate or cache the data pages by format. Use SPI DMA
   at 10 MHz for the two bursts and mailbox writes. Budget 1.6 us per
   RAM word plus headers. Preload TX for long simultaneous bursts.
@@ -55,21 +60,39 @@ await chip.run(3)
 
 ## RTL measurements, CORE_SEED=core-1
 
-* TX 55 words, RX 79, shared loader 7. With CTS and RTS, 74 and 88
-  plus the same loader. These are separate threads.
+* TX 55 words, RX 79, shared loader 7. With CTS and RTS, 92 and 88
+  plus the same loader. With SPI and I²C controllers (135 and 99)
+  the four threads and loader use 421 of 512 words.
 * Nominal 60 MHz. TX repeats each bit k = 2, 4, 6 or 8 letters. Choose
   1..16 ticks per letter to minimize absolute fractional rate error.
-  RX uses timer ticks below 19200 baud and 10..16 ticks per bit above.
+  RX uses a timer below 19200 baud and 16 ticks per bit from there
+  through 3 Mbaud. Both matcher inputs hear RXD. The last 11 samples
+  count once and the newest four count again. A start needs 11 lows.
+  The middle vote is sample 8. The result is ready at sample 11 plus
+  the matcher delay. A low stop waits for high before aborting the
+  queued search, so the high between a break and a new start is seen.
 * Use 300 to 3000000 baud. All 75 formats tested at 3 Mbaud. The
   256-frame 8N1 duplex run passed ±3.289% far clock. On a 64-byte
-  8N1 sweep first errors were at −4.5% and +5%. At slower rates
+  8N1 sweep first errors were at −4.5% and +5.5%. At slower rates
   the test uses shorter bursts. At 300 baud it checks one frame per sign.
+* Correction 1. At 2938656 baud the old search required 14 samples of
+  low but a fast start could contain only 13. The old abort before
+  waiting for high also cost four clocks after a break. The new RX
+  passed 1536 breaks with one high bit, across six rates and four
+  formats including 6N1. RTS# resumed within 2 us of the command
+  while CTS# held two blocks, then all six frames arrived.
+* Each of these passed 2000 gapless bytes at both clock limits
+  (36,000 total), with the host reading through ring wraps.
+  2938656 baud 8N1 and 8E1, 2795985 8N1 and 8M1, 2531877 7O1,
+  2187629 6N1, 2875001 7N1, 3000000 5N1 and 9O1.
 * The exploratory 5N1 and 9O1 runs passed at 4.5 Mbaud with 3/16 bit
   of drift. 5 Mbaud failed 5N1 with a fast peer. The API accepts up to
   6 Mbaud for experiments. That is not a guaranteed operating range.
 
-From the root, run the following command separately with FILTER replaced
-by f (formats, faults, flow), corners, ceiling, margin or duplex.
+From the root replace FILTER with formats, faults, flow, corners, ceiling,
+margin, duplex, recovery, sample_bounds or stream. For stream add CASES
+to the export, for example CASES=2938656:8:none,2795985:8:mark.
+By default stream checks 2000 bytes per sign at ±5/16 bit drift.
 
 ```
 tools/box.sh "cd test && export CORE_SEED=core-1 && make -j1 SIM=verilator COCOTB_TEST_MODULES=core_round.own_uart COCOTB_TEST_FILTER=FILTER"
