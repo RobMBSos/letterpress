@@ -146,7 +146,7 @@ def read(trace, form, baud, until=None):
     need(trace[0][1] == 1, "the wire is not high at the start")
     until = trace[-1][0] + 20 * bit if until is None else until
     falls = [ps for ps, up in trace[1:] if not up]
-    slip, count, end, least = 0.0, 0, None, None
+    slips, end, least = [], None, None
     k = 0
     while k < len(falls):
         start = falls[k]
@@ -168,7 +168,7 @@ def read(trace, form, baud, until=None):
             place = round(far)
             off = ps - start - place * bit
             need(place and abs(off) <= 0.01 * place * bit + slack(bit), f"an edge {far:.3f} bits after the start edge")
-            slip, count = slip + off / (place * bit), count + 1
+            slips.append((place * bit, off))
         got = [level(trace, start + (j + 0.5) * bit) for j in range(n + 1)]
         need(got[0] == 0, "the start bit is too short")
         need(got[n], f"a frame with a low stop bit, {(start - trace[0][0]) / 1e6:.3f} us after the begin")
@@ -180,8 +180,10 @@ def read(trace, form, baud, until=None):
             k += 1
     if frames and end is not None:
         need(until >= end - 0.01 * least - CLOCK - 1, "the record ends inside the last stop bit")
-    if count >= 100:
-        need(abs(slip / count) <= 0.01, f"the rate is {100 * slip / count:+.2f} % off, 1 is allowed")
+    if len(slips) >= 100:                                  # the slope: how much later an edge comes for each bit that it is away
+        x, y = (sum(pair[k] for pair in slips) / len(slips) for k in (0, 1))
+        slope = sum((a - x) * (b - y) for a, b in slips) / max(1, sum((a - x) ** 2 for a, _ in slips))
+        need(abs(slope) <= 0.01, f"a bit is {100 * slope:+.2f} % too long, 1 is allowed")
     speed(frames, baud)
     return frames
 

@@ -371,6 +371,71 @@ async def uart_tolerance(dut, n):
     point.end()
 
 
+@cocotb.test()
+@cocotb.parametrize(case=[0, 1, 2, 3, 4, 5])
+async def uart_many(dut, case):
+    """Point 4 with 2000 bytes without a gap for each end, added after a byte was wrong at 2 938 656 baud and +3.29 % in a run where
+    the first one had been right: how the edges meet the clock of the chip decides it, and that needs many bytes."""
+    point, rng = Points(dut), draw(f"many {case}")
+    port = Port(dut, rng)
+    rates = [3e6, 2938656, 1e6 * rng.uniform(2.7, 3), 1e6 * rng.uniform(2.7, 3), 1e6 * rng.uniform(2, 2.7), 1e6 * rng.uniform(1, 2)]
+    for form in (N81, rng.choice([f for f in FORMS if f.stop == 1])):
+        baud = round(rates[case])
+        await port.change(form, baud)
+        for error in (model.tolerance(form), -model.tolerance(form)):
+            items = given(some(rng, form, 2000))
+            heard = await both(port, point, f"4 {name(form)} at {baud} baud, 2000 bytes without a gap, far end {100 * error:+.2f} %", [], items, error=error)
+            if heard and heard.got != heard.want:
+                parts = sum(a != b for a, b in zip(heard.got, heard.want)) if len(heard.got) == len(heard.want) else "more than one, and the count is wrong"
+                await port.change(form, baud)
+                best = await edge(port, rng, 1 if error > 0 else -1, 2000)
+                dut._log.info(f"MEASURED {name(form)} at {baud} baud: 2000 bytes are right only up to {100 * best:+.2f} %")
+                dut._log.info(f"MEASURED {len(heard.got)} of 2000 came, wrong are {parts}, errors told: {sum(kind != 'byte' for kind, _ in heard.got)}")
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(part=[0, 1, 2, 3])
+async def uart_map(dut, part):
+    """Point 4 over the rates from 1 to 3 Mbaud, 1000 bytes of 8N1 for each end. Added after the first run, as uart_many."""
+    point, rng = Points(dut), draw(f"map {part}")
+    port = Port(dut, rng)
+    lines = []
+    for k in range(part, 41, 4):
+        baud = 1_000_000 + 50_000 * k
+        await port.change(N81, baud)
+        for error in (model.tolerance(N81), -model.tolerance(N81)):
+            with point(f"4 8N1 at {baud} baud, 1000 bytes without a gap, far end {100 * error:+.2f} %"):
+                heard = await port.duplex([], given(some(rng, N81, 1000)), error)
+                bad = sum(kind != "byte" for kind, _ in heard.got)
+                lines.append((baud, round(100 * error, 2), len(heard.got), bad))
+                same(heard.got, heard.want)
+    dut._log.info(f"MEASURED as (baud, far end in %, bytes of 1000 that came, errors told): {[line for line in lines if line[2:] != (1000, 0)]}, all others are right")
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(part=[0, 1])
+async def uart_rate_map(dut, part):
+    """Point 3: how far the rate of the chip is off, over many rates. Added after 2.7 Mbaud was +1.05 % off in one of three runs."""
+    point, rng = Points(dut), draw(f"rate map {part}")
+    port, found = Port(dut, rng), []
+    for baud in [*(1_000_000 + 40_000 * k + 20_000 * part for k in range(50)), *(round(1e6 * 0.02 ** rng.random()) for _ in range(12))]:
+        await port.change(N81, baud)
+        with point(f"3 the rate of the chip at {baud} baud"):
+            heard = await port.duplex([some(rng, N81, 30)], [])
+            falls, bit = [when for when, level in heard.trace[1:] if not level], 1e12 / baud
+            starts = [falls[0]]                             # the start edges by themselves: the judge would stop at the first edge that is too far
+            for when in falls:
+                if when > starts[-1] + 9.6 * bit:
+                    starts.append(when)
+            off = 100 * (10 * bit * (len(starts) - 1) / (starts[-1] - starts[0]) - 1)
+            found.append((round(off, 3), baud))
+            port.sent(heard)
+    dut._log.info(f"MEASURED the rate of the chip as (% off, baud): {sorted(found)[:6]} to {sorted(found)[-12:]}")
+    point.end()
+
+
 async def edge(port, rng, sign, count, step=0.0025):
     """How far the far end may be off without an error, in steps: from what the sheet asks outwards, or inwards if that is wrong."""
     async def right(k):

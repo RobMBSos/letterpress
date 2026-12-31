@@ -43,8 +43,9 @@ def long_test():
 
 
 async def until(when):
-    if when > ps():
-        await Timer(round(when) - ps(), "ps")
+    left = round(when) - ps()
+    if left > 0:
+        await Timer(left, "ps")
 
 
 class Points:
