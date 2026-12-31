@@ -34,7 +34,7 @@ A word in the mailbox of either thread means "look": a SETUP, OUT data, a report
 |---|---|---|
 | 0 | SETUPS | [15:8] counts SETUPs (and resets). If it changed there is a new request |
 | 1 | COUNT | bytes of OUT data that came after the SETUP |
-| 2 | RESETS | counts resets. If it changed: address 0, no configuration, protocol 1 |
+| 2 | RESETS | counts resets: both wires low for 100 us are one, for 50 us not. The host holds them for 10 ms. If it changed: address 0, no configuration, protocol 1 |
 | 3, 4 | NEXT0, NEXT1 | tokens that endpoint 0 and 1 answer to, after the status of this request, if REPLY[1] is set. NEXT1 = 0: endpoint 1 is silent |
 | 5, 6 | FROM, LEFT | place and number of the bytes to send |
 | 7 | REPLY | [15:8] of SETUPS as you read it, [0] STALL, [1] take NEXT0 and NEXT1 and begin endpoint 1 with DATA0 |
@@ -75,12 +75,12 @@ Write the order, then one word to the mailbox of the first thread. One word come
 |---|---|---|
 | 0 | TOKEN | `usb.token(address)` |
 | 1 | LENGTH | wLength, and [15] = 1 if the data come to the host |
-| 2 | PATIENCE | how often one packet may be answered with NAK, once in a frame of 1 ms |
+| 2 | PATIENCE | the order ends on this NAK to the same packet, 1 or more. The chip asks once in a frame of 1 ms, so 2 gives two INs |
 | 3 to 10 | SETUP | the 8 bytes. `usb.control(...)` makes the places 0 to 10 |
 | 11, 12 | TOKEN1, TOGGLE1 | for polls. Write the token and 0xC3 (DATA0) after SET_CONFIGURATION and CLEAR_FEATURE(halt). The chip keeps the toggle after that |
 | 40 and more | DATA | the bytes that go or came |
 
-The codes (`usb.answer(word)` gives `(code, bytes)`): 0 `OK`. 1 `NAK`: a poll without a report, or in a control transfer NAK for more than PATIENCE frames. 2 `STALL`: refused. 3 `ERROR`: three times no right answer to one packet. 4 `LONG`: more data than asked.
+The codes (`usb.answer(word)` gives `(code, bytes)`): 0 `OK`. 1 `NAK`: a poll without a report, or in a control transfer the PATIENCE-th NAK to one packet. 2 `STALL`: refused. 3 `ERROR`: three times no right answer to one packet. 4 `LONG`: more data than asked.
 
 A poll ends at the first NAK, so call it every 10 ms or as the endpoint descriptor says. After SET_ADDRESS wait 2 ms. A lost or damaged packet is said again in the next frame, three times in all. If a device repeats a report because the ACK was lost, the chip acknowledges it, gives none of its bytes, and asks again in the next frame within the same order. That counts as one of the three tries. So the order ends with OK and the fresh report, or with NAK, STALL, or ERROR after three. An answer may come up to 16 bits late.
 
@@ -90,8 +90,8 @@ A poll ends at the first NAK, so call it every 10 ms or as the endpoint descript
 |---|---|---|---|
 | answer after the end of a packet | 2 to 6.5 bits, host 7.5 | 3.6 to 5.7 | 3.4 to 5.0 |
 | wait for an answer | device 16 to 18 bits, host 18 or more | 16.9 to 17.6 | next frame |
-| rate of the other side | host 0.05 %, device 1.5 % | 5 % right, 7 % errors | 5 % right, 7 % errors |
-| every edge off by up to | | 120 ns right, 150 ns errors | 120 ns right, 150 ns errors |
+| rate of the other side | host 0.05 %, device 1.5 % | 2.5 % right, 3 % errors | 2.5 % right, 3 % errors |
+| every edge off by up to | | 119 ns right, 150 ns errors | 119 ns right, 150 ns errors |
 | frame, with 59.995 MHz | 1 ms, 500 ns off at most | | 1000.080 us |
 | both wires low at an end | 1250 to 1500 ns | 1333 ns | 1333 ns |
 
