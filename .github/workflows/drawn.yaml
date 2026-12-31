@@ -1,0 +1,93 @@
+name: drawn
+
+# The ten protocols of the public draw (docs/DRAWN.md): both benches with one seed, on the Verilog, and the sigrok
+# decoders on the pins. It is a workflow of its own, so that test.yaml does not become slower. A failure is red.
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  drawn:
+    name: drawn (${{ matrix.name }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The models have to accept right signals and refuse wrong ones before they judge the chip.
+          - name: models
+            run: python3 -B test/drawn_round/check_models_astra.py && python3 -B test/drawn_round/check_models_opus.py
+          - name: em4100
+            run: tools/drawn_astra.sh em4100
+          - name: sda2506, stepper_motor, aud
+            run: tools/drawn_astra.sh sda2506 && tools/drawn_astra.sh stepper_motor && tools/drawn_astra.sh aud
+          - name: flexray
+            run: tools/drawn_astra.sh flexray
+          - name: graycode, tdm_audio
+            run: tools/drawn_opus.sh graycode && tools/drawn_opus.sh tdm_audio
+          - name: avr_pdi
+            run: tools/drawn_opus.sh avr_pdi
+          - name: lpc
+            run: tools/drawn_opus.sh lpc
+          # A run each, because the simulator counts its time only up to 9000 s.
+          - name: dcf77
+            run: tools/drawn_opus.sh dcf77_sender && tools/drawn_opus.sh dcf77_clock && tools/drawn_opus.sh dcf77_damage
+          # Programs with a mistake on purpose. A bench that does not notice one is an error.
+          - name: mistakes, bench of Astra
+            run: tools/drawn_astra.sh
+            wrong: 'yes'
+          - name: mistakes, bench of Opus
+            run: |
+              for name in graycode tdm_audio avr_pdi lpc dcf77_sender dcf77_clock; do tools/drawn_opus.sh $name || bad=1; done
+              exit ${bad:-0}
+            wrong: 'yes'
+    env:
+      BOX: none
+      LIMIT: 4800
+      TAPES: ${{ !matrix.wrong && 'yes' || '' }}
+      WRONG: ${{ matrix.wrong }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+
+      - name: Install the sigrok decoders
+        run: sudo apt-get update && sudo apt-get install -y sigrok-cli
+
+      # drawn_opus.sh asks for the decoders in this image, and for the repository at /w, where Docker has it.
+      - name: Make the places that the scripts expect
+        run: |
+          docker build -q -t letterpress-sigrok -f tools/sigrok.Dockerfile tools
+          sudo ln -s "$GITHUB_WORKSPACE" /w
+
+      - name: Setup python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install Python packages
+        run: pip install -r test/requirements.txt
+
+      # As in test.yaml: the Verilator of Ubuntu 26.04 is 5.032, and cocotb 2.1 needs a newer one.
+      - name: Install Verilator
+        if: matrix.name != 'models'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/suite.tgz" https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-29/oss-cad-suite-linux-x64-20261229.tgz
+          echo "935fb0e620bffd4f59a9e117dc839195fd1f3e938354ede72e161779ea552c24  $RUNNER_TEMP/suite.tgz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/suite.tgz" -C "$RUNNER_TEMP"
+
+      # The suite comes last in PATH: only Verilator is taken from it.
+      - name: Run
+        run: |
+          export PATH="$PATH:$RUNNER_TEMP/oss-cad-suite/bin"
+          ${{ matrix.run }}
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: drawn ${{ matrix.name }}
+          path: |
+            build/drawn_astra/**/run.log
+            build/drawn_opus/**/run.log
