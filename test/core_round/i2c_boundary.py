@@ -3,7 +3,8 @@
 """Host-note guarantees at STOP and before repeated START, separate from §3.1.8.
 
 Hold SDA low through the intended transition. A second driver supplies the
-only STOP. No data bit races a START or STOP (undefined in UM10204 §3.1.8).
+only STOP. SDA rises while SCL stays high, so this is a late STOP under
+§3.1.4. No rival clocks data here. See i2c_winner for that case.
 """
 
 import random
@@ -54,11 +55,13 @@ async def boundary(dut, restart):
     await bench.delay(2 * bench.T.period * 1000)
     target.cancel()
     samples = [(t, oe) for t, _, _, oe, _ in tr.samples if t >= rise]
-    print(name, "LOST expected at", (0, count), "got", i2c.answer(reply, listing, bench.ORDER),
+    expected = (2, (0, count)) if restart else (0, None)
+    print(name, "expected", expected, "got", i2c.answer(reply, listing, bench.ORDER),
           "raw", hex(reply), "relative ns and OE", [((t-rise)/1000, oe) for t, oe in samples])
     await tr.verify(bench.transaction(a, data), "controller")
-    bench.expect(reply >> 12, 2, name + " LOST")
-    bench.expect(i2c.answer(reply, listing, bench.ORDER), (2, (0, count)), name + " byte")
+    bench.expect(i2c.answer(reply, listing, bench.ORDER), expected, name + " reply")
+    end = [(t - rise, c, d) for t, c, d, _ in tr.edges if t >= rise]
+    bench.expect(end, [(0, 1, 0), (3 * bench.T.period * 1000, 1, 1)], name + " late STOP")
     if restart:
         bench.expect(samples[0][1], 0, "release before Sr")
     else:
