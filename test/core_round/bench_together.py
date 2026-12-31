@@ -1000,6 +1000,48 @@ async def together_pair(dut, how, baud):
     point.end()
 
 
+@cocotb.test()
+@cocotb.parametrize(baud=[115_200, 500_000, 1_000_000, 2_000_000, 3_000_000])
+async def together_pair_at(dut, baud):
+    """Added after together_pair, which lost pairs at 2 Mbaud only. Here the first word of the pair comes into the box at a chosen
+    moment: 0.3 of a frame after the start of frame 3 or of the last one, in a block of 6."""
+    point, rng = Points(dut), draw(f"pair at {baud}")
+    for how in ("one", "slow", "two"):
+        for frame in (3, 6):
+            lost_at, count, tell = 0, 8 if baud > 2e5 else 3, ""
+            for number in range(count):
+                scene = await Scene(dut).open(f"pair at {number}", baud, 15e6, 400, only="uart")
+                one, begin = scene.uart, ps()
+                one.how = "two"
+                await one.block(UART_OUT[0], [rng.randrange(256) for _ in range(6)])
+                await one.line.write(DATA, UART_OUT[1], [uart.frame(0x55)] * 6)
+
+                def starts():
+                    return [when + begin for when in one.progress(begin)["uart out"]]
+
+                while len(starts()) < 2:
+                    await Timer(100, "ns")
+                first = starts()
+                step, word = first[1] - first[0], (3.2 if how == "slow" else 1.6) * US
+                await until(first[0] + (frame - 0.7) * step - (2 * word if how != "two" else 2 * 1.6 * US))
+                one.how = how
+                aim = ps()
+                if how == "two":
+                    await one.line.write(MAILBOX, T_TX, [UART_OUT[1]])
+                    await one.line.send(T_TX, 6)
+                else:
+                    await scene.desk.transfer("uart", [MAILBOX << 14 | T_TX, UART_OUT[1], 6], 5 if how == "slow" else 10)
+                if (await one.line.read(CONTROL, 3))[0]:
+                    lost_at += 1
+                    tell = tell or f"for example frame 1 from {first[0] / US:.3f} us, the first word in the box at {(aim + 2 * word) / US:.3f}, the second at {(aim + 3 * word) / US:.3f}"
+                await scene.close()
+            title = f"'{how}' at {baud / 1e3:g} kbaud, the first word comes in frame {frame} of 6"
+            dut._log.info(f"MEASURED {title}: {lost_at} of {count} lost their count {tell}")
+            with point(f"1 {title}"):
+                need(not lost_at, f"{lost_at} of {count} lost")
+    point.end()
+
+
 def bring(reel, notes, must):
     """The readings of the wires with a mistake, for bench_together_sigrok.py. In UART and SPI all levels are turned over, and sigrok
     has to refuse that. In I2C SDA comes too late, and the decoder looks at no times, so there it is only told what it does."""
