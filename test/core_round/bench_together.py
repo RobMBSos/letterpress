@@ -358,7 +358,8 @@ class Uart(User, Port):
         frames = self.sent_right(wire, b, asked)
         same(got, want)
         if self.cts:
-            uart_model.obeys(frames, self.cts, form, baud)
+            longest = bench_uart.held(frames, self.cts, form, baud)      # point 14 of uart_scope.md. uart_model.obeys asks for more
+            self.dut._log.info(f"MEASURED a frame began at most {longest:.2f} bits after CTS# went high, at {baud:.0f} baud")
 
     def sent_right(self, wire, end, asked):
         return Port.sent(self, Heard(wire, end, asked, None, None))
@@ -679,6 +680,12 @@ class I2c(User):
         return [("i2c", {"stack": [["i2c", {"scl": SCL, "sda": SDA}]], "show": "i2c=addr-data", "expect": list(annotations(self.sessions[0][3]))})], []
 
 
+def lost(errors):
+    """The error bits of docs/ISA.md, control word 3."""
+    names = [text for bit, text in enumerate(("a memory access was lost", "a word was written to a full mailbox and lost")) if errors >> bit & 1]
+    need(not names, " and ".join(names))
+
+
 class Nothing:
     def cancel(self):
         pass
@@ -731,7 +738,7 @@ class Scene:
 
     async def judge(self, point, title, errors):
         with point(f"1 {title}: the chip lost no word"):
-            same(errors, 0)
+            lost(errors)
         for user in self.users:
             with point(f"{title}: {user.name}"):
                 try:
@@ -792,7 +799,7 @@ async def compare(dut, point, baud, hz, khz, window=6 * MS, rest=0):
     now, parts, good = scene.progress(), [], True
     for name, steps in now.items():
         count = min(level(steps, window), len(before[name]))
-        ratio = before[name][count - 1] / steps[count - 1] if count else 0
+        ratio = (before[name][count - 1] - before[name][0]) / (steps[count - 1] - steps[0]) if count > 1 else 0      # without the wait for the first one
         good &= ratio >= 0.99
         parts.append(f"{name} {100 * ratio:.1f} %")
     high = scene.uart.stalled(scene.start, scene.start + window) if scene.uart.fars else 100
@@ -977,7 +984,7 @@ async def together_tape(dut, broken):
             (refuse if user.name == broken else agree).extend(judge for _, judge in out)
             (refuse if user.name == broken == "spi" else agree).extend(judge for _, judge in back)     # this mistake turns MISO over too
     with point("5 the chip lost no word"):
-        same(errors, 0)
+        lost(errors)
     await stop(dut, reel, f"together, mistake: {broken}", agree)
     bring(reel, refuse, broken != "i2c")
     point.end()
