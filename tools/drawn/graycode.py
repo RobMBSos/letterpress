@@ -65,7 +65,7 @@ def table(n):
     return words * (256 // len(words))
 
 
-def counter(n):
+def counter(n, broken=False):
     assert 2 <= n <= 8
     return f"""
         ldi r2 0
@@ -90,9 +90,9 @@ poll:   pins r0
         br zero down
         add r3 r0
         br nonzero fault
-        addi r2 1
+        addi r2 {-1 if broken else 1}
         jmp save
-down:   addi r2 -1
+down:   addi r2 {1 if broken else -1}
         jmp save
 fault:  ldi r0 1
         ldi r3 0

@@ -51,7 +51,7 @@ def setup(master, tx, slots, width, frames, delayed=True, broken=False, bck=BCK)
         in r0
         signal 0
         wait flag 1
-""" + ("        say 0\n" if delayed else "")
+""" + ("        say 0 0\n" if delayed else "        say 0\n")
         elif delayed:
             # Put the dummy and first 16 bits in the same command. A
             # one-bit SAY here would leave too little time to queue SPELL.
@@ -89,10 +89,10 @@ sent:
         source += "        wait pin 1 0\n"
         if follow:
             source += "        hunt 3 0\n"
-        elif delayed:
-            source += "        read 1\n"
+        else:
+            source += f"        read {1 + int(delayed)}\n"
         source += f"        read {31 if first else 32}\n"
-        if master and delayed:
+        if master:
             source += "        getl r0 pop\n"
         if first:
             source += """
@@ -170,6 +170,7 @@ again:  read 32
         ldi r2 {n & 255}
         ldih r2 {n >> 8}
 """ + ("        wait flag 0\n        signal 1\n" if tx else "        in r1\n") + """
+        say 0
 frame:  say 1
         spell 31
 """ + "        spell 32\n" * (size // 32 - 1)
