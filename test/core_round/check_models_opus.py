@@ -1,8 +1,8 @@
 # Copyright (c) 2026 The Letterpress authors
 # SPDX-License-Identifier: Apache-2.0
-"""The models of UART and SPI must accept right signals up to the edge of the tolerance and refuse wrong ones.
+"""The models of UART, SPI and 10BASE-T must accept right signals up to the edge of the tolerance and refuse wrong ones.
 
-    python3 test/core_round/check_models_opus.py            some seconds, no simulator
+    python3 test/core_round/check_models_opus.py            a minute, no simulator
 
 The class Sigrok gives the same signals to the decoders of the sigrok project, which are not ours. It needs the docker image
 letterpress-sigrok (tools/sigrok.Dockerfile) and says "skipped" without it. A signal that a decoder reads wrong although it is right
@@ -18,6 +18,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import spi_model as spi
+import standards
+import tenbase_model as eth
 import uart_model as uart
 from spi_model import MS, NS, US, Flash, Order, Shape, Target
 from standards import Wrong
@@ -367,6 +369,134 @@ class W25q(Case):
         self.assertEqual((flash.peek(0, 512), flash.busy > 0, flash.wel), ([255] * 512, True, 1))
         flash.finish()
         self.assertEqual((flash.busy, flash.wel), (0, 0))
+
+
+# ---- 10BASE-T ----------------------------------------------------------------------------------------
+
+ME, YOU = bytes.fromhex("020000000001"), bytes.fromhex("0200000000fe")
+
+
+def packet(rng, size, to=YOU):
+    return eth.frame(to, ME, 0x88B5, rng.randbytes(size - 18))
+
+
+class Tenbase(Case):
+    def test_by_hand(self):
+        """The bits 1 1 0, and the check sequence of a frame that others have published: CRC-32 of "123456789" is CBF43926."""
+        self.assertEqual(eth.signal([1, 1, 0]), [(0, -1), (50_000, 1), (100_000, -1), (150_000, 1), (250_000, -1), (300_000, 1), (600_000, 0)])
+        self.assertEqual(eth.filled(b"123456789", 0)[-4:], bytes.fromhex("2639f4cb"))
+
+    def test_good(self):
+        rng = random.Random(11)
+        for size in (64, 65, 100, 1518, *(rng.randrange(64, 1519) for _ in range(12))):
+            body = packet(rng, size)
+            for shake, idle in ((0, 300 * NS), (10.5 * NS, 250 * NS), (0, 450 * NS)):
+                got = eth.read(eth.wave(body, 5 * US, shake=shake, rng=rng, idle=idle))
+                self.assertEqual([one.body for one in got], [body])
+            self.assertEqual(eth.read(grid(eth.wave(body, 5 * US)))[0].body, body)
+        self.assertEqual(eth.read(eth.wave(packet(rng, 64)[:20]))[0].body[20:], bytes(40))
+        self.assertEqual({eth.wave(rng.randbytes(60))[-2][0] % 100_000 for _ in range(40)}, {0, 50_000})     # both last bits were there
+
+    def test_older_judge(self):
+        """test/standards.py was written before by itself. Each reads what the other one sends."""
+        rng = random.Random(12)
+        for _ in range(20):
+            body = packet(rng, rng.randrange(64, 400))
+            self.assertEqual(standards.ethernet_frame([(ps / 1000, level) for ps, level in eth.wave(body)]), body)
+            self.assertEqual(eth.read([(round(ps * 1000), level) for ps, level in standards.ethernet_wave(body)])[0].body, body)
+            for spoil in eth.SPOILS:
+                if spoil != "long":                        # that one it does not look for
+                    with self.assertRaises(Wrong):
+                        standards.ethernet_frame([(ps / 1000, level) for ps, level in eth.wave(body, spoil=spoil, rng=rng)])
+
+    def test_refused(self):
+        rng = random.Random(13)
+        body = packet(rng, 200)
+        for spoil, text in (("check", "wrong check"), ("short", "64 to 1518"), ("long", "64 to 1518"), ("bits", "more than whole|check"),
+                            ("code", "a level of|no edge"), ("cut", "")):  # fmt: skip
+            for _ in range(10):
+                self.refuse(text, eth.read, eth.wave(body, spoil=spoil, rng=rng))
+        self.refuse("a level of|from its place", eth.read, eth.wave(body, shake=14 * NS, rng=rng))
+        self.refuse("ppm", eth.read, eth.wave(body, ppm=300))
+        self.refuse("preamble|starts low", eth.read, eth.wave(body, missing=2))
+        for idle in (240, 460):
+            self.refuse("start of idle", eth.read, eth.wave(body, idle=idle * NS))
+        self.refuse("starts low", eth.read, [(ps, -level) for ps, level in eth.wave(body)])
+
+    def test_line(self):
+        """Gaps and link pulses at the ends of what is allowed, and beyond."""
+        body = packet(random.Random(14), 64)
+        one = eth.wave(body, US)
+        end = eth.read(one)[0].end
+        for quiet, good in ((9.6 * US, True), (9.5 * US, False), (24 * MS, True), (24.1 * MS, False)):
+            line = eth.join([one, eth.wave(body, end + quiet)])
+            if good:
+                self.assertEqual(len(eth.read(line)), 2)
+            else:
+                self.refuse("after the signal|of silence", eth.read, line)
+        for quiet, width, text in ((8 * MS, 60, None), (24 * MS, 200, None), (7.9 * MS, 100, "8 are the least"), (24.1 * MS, 100, "of silence"),
+                                   (16 * MS, 50, "60 to 200"), (16 * MS, 210, "60 to 200")):  # fmt: skip
+            line = eth.join([one, eth.pulse(end + quiet, width * NS)])
+            if text is None:
+                self.assertEqual([type(x) for x in eth.read(line, end + quiet + 20 * MS)], [eth.Frame, eth.Pulse])
+            else:
+                self.refuse(text, eth.read, line)
+        self.refuse("positive", eth.read, eth.join([one, eth.pulse(end + 16 * MS, sign=-1)]))
+        self.refuse("no link pulse", eth.read, one, end + 25 * MS)
+
+    def link(self, times, told, until, **options):
+        eth.judge_link([("pulse", round(t * MS), round(t * MS) + 100 * NS) for t in times], [(round(t * MS), up) for t, up in told], round(until * MS), **options)
+
+    def test_link(self):
+        steady = [16 * k for k in range(1, 30)]
+        for at in (33, 100, 160):                          # up after 2 to 10 pulses
+            self.link(steady, [(0, 0), (at, 1)], 470)
+        self.refuse("can not be", self.link, steady, [(0, 0), (25, 1)], 470)
+        self.refuse("has to be up", self.link, steady, [(0, 0), (180, 1)], 470)
+        for at in (464 + 51, 464 + 150):                   # down 50 to 150 ms after the last one
+            self.link(steady, [(0, 0), (100, 1), (at, 0)], 700)
+        self.refuse("has to be up", self.link, steady, [(0, 0), (100, 1), (464 + 45, 0)], 700)
+        self.refuse("can not be", self.link, steady, [(0, 0), (100, 1), (464 + 160, 0)], 700)
+        for gap in (1.9, 151):                             # these never bring it up
+            wrong = [gap * k for k in range(1, 25)]
+            self.link(wrong, [(0, 0)], wrong[-1])
+            self.refuse("can not be", self.link, wrong, [(0, 0), (wrong[-3], 1)], wrong[-1])
+        for gap in (7.1, 24):
+            right = [gap * k for k in range(1, 25)]
+            self.refuse("has to be up", self.link, right, [(0, 0)], right[-1])
+        signs = [("frame", 5 * MS, 5 * MS + 60 * US)]
+        eth.judge_link(signs, [(0, 0), (6 * MS, 1), (100 * MS, 0)], 300 * MS)
+        self.refuse("has to be up", eth.judge_link, signs, [(0, 0)], 300 * MS)
+
+    def test_fast_pulses(self):
+        line = eth.join([eth.burst(16 * MS * k) for k in range(1, 20)])
+        signs = eth.activity(line)
+        self.assertEqual(len(signs), 19 * 19)
+        eth.judge_link(signs, [(0, 0), (70 * MS, 1)], 320 * MS, fast=True)
+        eth.judge_link(signs, [(0, 0)], 320 * MS)          # a chip without point 15
+        self.refuse("has to be up", eth.judge_link, signs, [(0, 0)], 320 * MS, fast=True)
+
+    def test_collision(self):
+        rng = random.Random(15)
+        body = packet(rng, 200)
+        bits = standards.bits_of(b"\x55" * 7 + b"\xd5" + eth.filled(body))
+        first = eth.signal(bits[:150], 100 * US)
+        other = eth.signal(bits[:110], 110 * US)
+        clear = other[-1][0] + eth.GAP
+        for slots, more, text in ((0, 0, None), (1, 0, None), (0, -US, "was silent"), (2, 0, "too late")):
+            line = eth.join([first, eth.wave(body, clear + slots * eth.SLOT + more)])
+            if text:
+                self.refuse(text, eth.collisions, line, eth.join([other]))
+            else:
+                (count, sent, wait), = eth.collisions(line, eth.join([other]))
+                self.assertEqual((count, round(sent), round(wait / US)), (1, 53, round((clear - first[-1][0]) / US + 51.2 * slots)))
+        self.refuse("bits after", eth.collisions, eth.join([eth.signal(bits[:115], 100 * US)]), eth.join([eth.signal(bits[:110], 109 * US)]))
+        self.refuse("bits after", eth.collisions, eth.join([eth.wave(body, 100 * US)]), eth.join([other]))
+
+    def test_filter(self):
+        body = packet(random.Random(16), 64)
+        self.assertEqual([eth.accepts(body, own, every) for own, every in ((YOU, False), (ME, False), (ME, True))], [True, False, True])
+        self.assertTrue(eth.accepts(eth.EVERYBODY + body[6:], ME))
 
 
 # ---- The decoders of sigrok --------------------------------------------------------------------------
