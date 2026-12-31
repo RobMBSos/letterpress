@@ -5,13 +5,13 @@
 #
 #   test/core_round/bench_together.sh                     all parts on the RTL. SEED="any words" changes all contents
 #   test/core_round/bench_together.sh tape change         only these parts
-#   PAIR=slow test/core_round/bench_together.sh           the pair for the UART sender goes out at 5 MHz, see together_verdict.md
+#   PAIR=two test/core_round/bench_together.sh            the host waits between the two words for the UART sender, see together_verdict.md
 #   test/core_round/bench_together.sh gates               the short run on test/gate_level_netlist.v, with Icarus
 cd "$(dirname "$0")/../.." || exit 1
 root=build/core_bench/together bad=0
 mkdir -p $root && echo "${PAIR:-one}" > $root/pair          # bench.sh hands on only its own settings
 for part in ${*:-tape mixed change edges rates limit slow_host pair pair_at}; do
-  log=$root/${SEED:-letterpress}_$part${PAIR:+_$PAIR}.txt && log=${log// /_}
+  log=$root/${SEED:-letterpress}_$part${PAIR:+_pair_$PAIR}.txt && log=${log// /_}
   echo "== $part, seed ${SEED:-letterpress}"
   case $part in
     tape) TAPES=yes test/core_round/bench.sh together "together_tape.*" ;;
