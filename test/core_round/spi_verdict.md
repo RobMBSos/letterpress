@@ -84,3 +84,53 @@ Highest clock in kHz with every transfer right / the first step with an error, t
 ## On the gates
 
 `GATES=yes`, `spi_gates.*`, seed `letterpress`, Icarus: 5 of 5 tests, 14 of 14 checks (points 2, 8, 10, 12, 16 a, b, d), in 24 minutes: controller 8.0, target 1.9 + 3.2 + 2.1, memory 8.6. The two faults of the memory are not part of this short version, because it asks for 9Fh and not for 90h, and does not look at WEL while the work goes on.
+
+# Correction 1, commit f60050e
+
+The program was corrected for 90h read on, for WEL during the work, and for MOSI a quarter of a period before the edge. The bench ran with commit e4588e7, as a whole, with three seeds and sigrok.
+
+## What changed in the bench, before the first run
+
+1. **MOSI is judged with the full quarter of a period again**, before and after the edge. The 99.9 % of entry 1 above are gone. Only 1 ps is left, because the times of the simulator are whole ps.
+2. **The clock that is expected follows the rule of the new host note**: 8 ticks for a bit when CPHA is 0 and the divider is not even, else 4. The new clocks are nearer to what was asked, and the old rule would have called them too fast. That no clock is faster than asked is still checked against the asked one.
+3. The short version for the gates has two more points: 90h read on for five bytes, and WEL during the work.
+
+After the run only the reader of the results changed, for `WRONG=yes`: `spi_tgt_limits` and `spi_ctl_flash` were not tried with the mistake before and had no reason, or that of another test, in its list.
+
+## Verdict
+
+| Point | First program, final bench | Correction 1: `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|---|
+| 1 to 8, 10 to 15, 17, host note | all hold | all hold | all hold | all hold |
+| 9 clocks | **28 of 29** with `core-3` | 29 of 29 | 29 of 29 | 29 of 29 |
+| 16 a names and status | **22 of 30** | 30 of 30 | 30 of 30 | 30 of 30 |
+| 16 WEL while it works | **0 of 2** | 2 of 2 | 2 of 2 | 2 of 2 |
+| the rest of 16 | all hold | all hold | all hold | all hold |
+| all checks | | 1703 of 1703 | 1703 of 1703 | 1703 of 1703 |
+| 18 sigrok, `spi` and `spiflash` | all agree | 134 of 134 | 134 of 134 | 134 of 134 |
+
+**All that the sheet asks for works**: the controller up to 15 MHz, the generic target at the clocks of the note, and the small memory at its 500 kHz.
+
+## Measured
+
+Highest clock in kHz with every transfer right / the first step with an error, the lowest of three seeds:
+
+| | modes 0 and 2 | modes 1 and 3 |
+|---|---|---|
+| receive | 8500 / 9000 | 4000 / 4500 |
+| stream, delayed, packed | 5500 / 6000 | 4000 / 4500 |
+| command | 1375 / 1500 | 1375 / 1500 |
+
+* The new note says the same, and names the modes now. In modes 1 and 3 its 4 MHz have no room above them.
+* Memory, modes 0 and 3: 9Fh 1125 / 1250, 90h and 05h 1250 / 1375, 03h 1375 / 1500, 0Bh 5500 / 6000. BUSY lasts about 226 us, with the time of asking.
+* Shortest lead at 4 MHz 200 to 400 ns, shortest idle 200 to 700 ns, packed 1300 ns. The note asks for more.
+* MISO is off at most 50 ns after the end of select, 200 are allowed.
+* Controller: tL is 935 to 3900 ns and tT 1018 to 2476 ns longer than asked.
+
+## The program with a mistake
+
+All 109 tests of the bench were tried with `broken=True`. All fail, and each for a reason that the mistake makes.
+
+## On the gates
+
+`GATES=yes`, `spi_gates.*`, seed `letterpress`, Icarus: 5 of 5 tests, 16 of 16 checks, in 16 minutes. 90h read on and WEL during the work are in it now, and both are right.

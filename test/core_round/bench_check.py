@@ -14,8 +14,11 @@ MISTAKES = {                    # broken=True of uart turns TXD over. Tests that
     "uart_(formats|rates|any_rate|slow|classic|tolerance|duplex|gaps|damage|glitch|break_out|values|change|note|cts|rts|gates|gates_flow|long|long_count)(/.*)?": SENDER,
     # broken=True of spi turns the levels of MOSI, or of all data of the target, over. The memory then reads another command and never answers
     "spi_(ctl_(modes|words|length|times|mixed|clocks|note)|gates_ctl)(/.*)?": "from number 0 on came|wrong words sent, the first is number 0",
-    "spi_(tgt_(modes|cut|many|long|limits)|gates_tgt)(/.*)?": r"from number 0 on came|the byte 0 of \d+ on MISO is",
-    "spi_(mem_(read|write|busy|random|limits)|gates_mem|ctl_flash)(/.*)?": "is None, the part gives|BUSY was never seen",
+    "spi_(tgt_(modes|cut|many|long)|gates_tgt)(/.*)?": r"from number 0 on came|the byte 0 of \d+ on MISO is",
+    "spi_tgt_limits/.*": "the clock of the host note, [0-9.]+ MHz, is inside of the limit: right only up to 0 kHz",
+    "spi_(mem_(read|write|busy|random|limits)|gates_mem)(/.*)?": "is None, the part gives|BUSY was never seen",
+    # and the flash of the model hears another command and answers nothing, or zeros
+    "spi_ctl_flash/.*": r"from number 0 on came \[0, 0(, 0)?\], asked \[(239|2),",
 }
 UNHURT = {                      # points that the mistake must not touch, by the end of their name
     "uart": ", heard",
