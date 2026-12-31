@@ -234,6 +234,19 @@ async def ask(chip, parts, place=512, most_ms=100, thread=0):
     return got, i2c.received(words, await chip.read(DATA, place, len(words)))
 
 
+def thin(reel, every):
+    """Keeps one sample of so many, with four bytes instead of three: sigrok-cli reads pieces of 4 MiB, and loses its place if a sample
+    is cut."""
+    if reel is None:
+        return
+    folder = Path(f"tapes/{60_000_000 // every}")
+    folder.mkdir(exist_ok=True)
+    whole = Path(f"tapes/{reel}.bin").read_bytes()
+    (folder / f"{reel}.bin").write_bytes(b"".join(whole[k : k + 3] + b"\0" for k in range(0, len(whole), 3 * every)))
+    Path(f"tapes/{reel}.json").rename(folder / f"{reel}.json")
+    Path(f"tapes/{reel}.bin").unlink()
+
+
 @cocotb.test()
 @cocotb.parametrize(speed=[100e3, 400e3, 1e6])
 async def i2c_controller(dut, speed):
@@ -284,13 +297,7 @@ async def stop(dut, reel, test, want):
             parts.append(item)
             ends.append(True)
     await keep.stop(dut, reel, test, [keep.i2c(SCL, SDA, parts, [k for k, more in enumerate(ends) if more])])
-    # Every sixth sample, with four bytes instead of three: sigrok-cli reads pieces of 4 MiB, and loses its place if a sample is cut.
-    folder = Path("tapes/10000000")
-    folder.mkdir(exist_ok=True)
-    whole = Path(f"tapes/{reel}.bin").read_bytes()
-    (folder / f"{reel}.bin").write_bytes(b"".join(whole[k : k + 3] + b"\0" for k in range(0, len(whole), 18)))
-    Path(f"tapes/{reel}.json").rename(folder / f"{reel}.json")
-    Path(f"tapes/{reel}.bin").unlink()
+    thin(reel, 6)
 
 
 @cocotb.test()
