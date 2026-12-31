@@ -1318,20 +1318,31 @@ async def avr_pdi_programmer_damage(dut):
     result, *_ = await pdi_tool(dut, rng, 500_000, script, Mute({}), pull_down)
     with point("damage programmer, the wire held low while it sends: box 0 says so"):
         assert result == 1, f"box 0 is {result}"
-    dut.ext_oe.value = 0
-    asked = [k for k, word in enumerate(script) if word == avr_pdi.RX]
-    for last in (0, rng.randrange(1, len([one for one in want if one is not None]))):
+    point.end()
 
-        class Quiet(pdi.Target):                            # it answers so many times and then no more
-            def step(self, *args):
-                out = super().step(*args)
-                return out if sum(one[0].startswith("LD") for one in self.heard) <= last else None
 
-        result, memory, *_ = await pdi_tool(dut, rng, 500_000, script, Quiet({}))
-        with point(f"damage programmer, no answer after {last}: box 0 says so, and the answers before it are right"):
-            assert result == 2, f"box 0 is {result}"
-            got = [one for one in pdi_answers(ops, script, places, memory) if one is not None]
-            assert got[:last] == [one for one in want if one is not None][:last], f"{got[:last]}"
+@cocotb.test()
+@cocotb.parametrize(later=[False, True])
+async def avr_pdi_silent(dut, later):
+    """A target that says no more, from the first answer on or from a later one. The host note gives the wait up to 17 ms."""
+    if WRONG or SHORT and later:
+        return
+    point, rng = Points(dut), draw(f"pdi silent {later}")
+    ops, want = pdi_ops(rng, 7, combos=[(4, 1)], repeats=[])
+    script, places = pdi_script(ops)
+    right = [one for one in want if one is not None]
+    last = rng.randrange(1, len(right)) if later else 0
+
+    class Quiet(pdi.Target):
+        def step(self, *args):
+            out = super().step(*args)
+            return out if sum(one[0].startswith("LD") for one in self.heard) <= last else None
+
+    result, memory, *_ = await pdi_tool(dut, rng, 500_000, script, Quiet({}))
+    with point(f"silent programmer, no answer after {last}: box 0 says so, and the answers before it are right"):
+        assert result == 2, f"box 0 is {result}"
+        got = [one for one in pdi_answers(ops, script, places, memory) if one is not None][:last]
+        assert got == right[:last], f"{got}"
     point.end()
 
 

@@ -8,6 +8,7 @@
 #   WRONG=yes tools/drawn_opus.sh [name]    the programs with a mistake. An error if one passes or fails for another reason
 #   SHORT=yes tools/drawn_opus.sh [name]    little content
 #   GATES=yes tools/drawn_opus.sh name      the short content on test/gate_level_netlist.v, with Icarus. LIMIT is in seconds
+#                                           avr_pdi_programmer, avr_pdi_silent and avr_pdi_target need a run each there
 cd "$(dirname "$0")/.." && mkdir -p build
 name=${1:-all} && name=${name//[^a-z0-9_]/_}
 root=build/drawn_opus/$name settings="SIM=verilator EXTRA_ARGS='--no-public-flat-rw --public-depth 1 -CFLAGS -O3'"
