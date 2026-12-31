@@ -723,8 +723,8 @@ async def uart_note(dut):
         for error in (model.tolerance(form, 3 / 16), -model.tolerance(form, 3 / 16)):
             await both(port, point, f"note: {name(form)} at 4.5 Mbaud, far end {100 * error:+.2f} %", [some(rng, form, 100)], given(some(rng, form, 100)), error=error)
     await port.open(N81, 3e6, flow=True)
-    with point("note: with flow control 74, 88 and 7 words of program"):
-        same([*port.size, port.chip.top - sum(port.size)], [74, 88, 7])
+    with point("note: with flow control 92, 88 and 7 words of program"):
+        same([*port.size, port.chip.top - sum(port.size)], [92, 88, 7])
     point.end()
 
 
@@ -839,7 +839,7 @@ class Far:
 
 
 async def credit(port):
-    """Tells the chip that the host has read. TX is idle, as the host note asks."""
+    """Tells the chip that the host has read. Between whole pairs for the sender, as the host note asks."""
     await port.chip.write(DATA, RX + 63, [port.consumer + 254 & 0xFFFF])
     await port.chip.send(0, 0xFFFF)
 
@@ -920,10 +920,11 @@ async def uart_rts_full(dut):
         same(port.out(3), 1)
         more = await port.drain()
         same(port.told(), model.told(items[waiting : waiting + more]))
+        await credit(port)                                 # the note of a3ada6e allows it now, that of 7230bad did not
         end = ps() + 2 * MS
-        while ps() < end and port.out(3) and not (await port.chip.status())["out"] & 1:      # the host note: only when TX is idle
+        while ps() < end and port.out(3):
             await Timer(20, "us")
-        need(not port.out(3), "2 ms after the host read all, RTS# is still high: the host note lets the host tell it only when the sender is idle")
+        need(not port.out(3), "2 ms after the host read all, RTS# is still high")
     with point("15 nothing is lost after CTS# goes low again"):
         port.drive(1, 0)
         same(await answer(port.chip, 0, 2 * MS), WORDS + 8)
@@ -935,6 +936,60 @@ async def uart_rts_full(dut):
             got += await port.drain()
         same(port.told(), model.told(items[waiting + more :]))
     far.stop()
+    point.end()
+
+
+@cocotb.test()
+async def uart_held(dut):
+    """Points 14 and 15 together, added for correction 1: CTS# holds two blocks, and meanwhile the host reads and tells it, several
+    times. RTS# follows each time, no frame is sent, and then both blocks come in their order."""
+    point, rng = Points(dut), draw("held")
+    port = Port(dut, rng)
+    for form, baud in ((N81, 3e6), (rng.choice(FORMS), 1e6)):
+        title = f"{name(form)} at {baud:.0f} baud"
+        await port.open(form, baud, flow=True)
+        items = given(some(rng, form, 1100))
+        far = Far(port, items, rng.uniform(-1, 1) * model.tolerance(form), 1)
+        got = 0
+        for turn in range(2):
+            port.drive(1, 1)
+            await Timer(5, "us")
+            record, blocks = Record((dut.uo_out,), lambda: port.out(2)), [some(rng, form, rng.randrange(1, 9)) for _ in range(2)]
+            for k, values in enumerate(blocks):
+                await port.chip.write(DATA, WORDS + 16 * k, [program.frame(v, form.bits, form.parity, form.stop) for v in values])
+                while (await port.chip.status())["in"] & 1:
+                    await Timer(2, "us")
+                await port.chip.write(MAILBOX, 0, [WORDS + 16 * k, len(values)])
+            for step in range(2):
+                with point(f"15 {title}: RTS# goes high and low again while CTS# holds two blocks, turn {turn}.{step}"):
+                    end = ps() + round(400 * port.frame)
+                    while not port.out(3) and ps() < end:
+                        await Timer(5, "us")
+                    same(port.out(3), 1)
+                    await Timer(round(4 * port.frame), "ps")
+                    got += await port.drain()
+                    await credit(port)
+                    end = ps() + 50 * US
+                    while port.out(3) and ps() < end:
+                        await Timer(1, "us")
+                    same(port.out(3), 0)
+            with point(f"14 {title}: both blocks come when CTS# is low again, and not before, turn {turn}"):
+                low = ps()
+                port.drive(1, 0)
+                same([await answer(port.chip, 0, MS) for _ in range(2)], [WORDS + 16 * k + len(v) for k, v in enumerate(blocks)])
+                await Timer(round(2 * port.frame), "ps")
+                frames = port.sent(Heard(record.stop(), ps(), [("byte", v) for values in blocks for v in values], None, None))
+                need(frames[0].ps > low, "a frame was sent while CTS# was high")
+        with point(f"15 {title}: all {len(items)} bytes came"):
+            end = ps() + round(3000 * port.frame)
+            while got < len(items) and ps() < end:
+                new = await port.drain()
+                got += new
+                if new:
+                    await credit(port)
+                await Timer(round(2 * port.frame), "ps")
+            same(port.told(), model.told(items))
+        far.stop()
     point.end()
 
 
@@ -978,6 +1033,10 @@ async def uart_gates(dut):
             values = some(rng, form, 4)
             values[2:2] = [("break", 15)]
             await both(port, point, f"7 {name(form)} at {baud:.0f} baud, damages and breaks", [values], hurt(rng, form, 5))
+    for baud, items in ((3e6, [Item(kind, v, gap) for _ in range(6) for kind, v, gap in (("break", 10.1, 1), ("byte", rng.randrange(256), 3.3))]), (2938656, given(some(rng, N81, 60)))):
+        await port.change(N81, baud)                       # the first program failed here
+        await both(port, point, f"{'7 d breaks of 10.1 bits, 1 bit high, bytes' if baud == 3e6 else '4 60 bytes'} at {baud:.0f} baud, far end +3.29 %",
+                   [], items, error=model.tolerance(N81))  # fmt: skip
     point.end()
 
 
