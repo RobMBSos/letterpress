@@ -26,3 +26,4 @@ mid-path. Each subsequent state must last at least 1.67 us. At pauses
 allow 2 us to settle, then read two words at DATA 0. The first is net
 displacement modulo 65536, the second is 0 for good or 1 for an invalid
 jump. A fault freezes the count and halts. There is no mailbox traffic.
+g.counter(n, broken=True) should report the wrong displacement.
