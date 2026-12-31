@@ -88,3 +88,60 @@ Long runs (LONG=yes, one seed): 6 of 6.
 ## On the gates
 
 The two tests of `uart_gates.*`, with Icarus on `test/gate_level_netlist.v`: 14 of 14, in 13 minutes. They are a little of points 2, 7, 14 and 15.
+
+# Correction 1, commit a3ada6e
+
+The program was corrected for the points 4, 7 d and 15. The bench ran with commit 4eb6daa and three seeds, also `uart_many`, `uart_map` and `uart_after`, which had found the failures.
+
+## What changed in the bench, before the first full run
+
+1. The host of the bench tells the chip that it has read also while CTS# is high. The new host note allows it and says how. Before, no way was given.
+2. The number of words of the receiver and the sender with flow control is that of the new note.
+3. New test `uart_held`: two blocks are held by CTS#, the host reads all, and RTS# has to go low (point 15). Then both blocks have to come (point 14).
+4. The short version for the gates has two cases that failed before: 7 d at 3 Mbaud, and 60 bytes at 2 938 656 baud with the far end at +3.29 %. The first program fails the 7 d case in it, with 10 of 12 items.
+
+No check was made weaker.
+
+## Verdict
+
+| Point | First program, final bench | Correction 1: `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|---|
+| 1, 2, 3, 5, 6, 8 to 12, 14, host note | all hold | all hold | all hold | all hold |
+| 4 tolerance and limits | **319 of 320** with `core-2`, 16 of 16 | 336 of 336 | 336 of 336 | 336 of 336 |
+| 4 long, `uart_many` | **20 of 24** | 24 of 24 | 24 of 24 | 24 of 24 |
+| 4 between the rates, `uart_map` | **81 of 82** | 82 of 82 | 82 of 82 | 82 of 82 |
+| 7 damages | **449, 448, 445 of 450** | 450 of 450 | 450 of 450 | 450 of 450 |
+| 7 d after a short break, and after other errors, `uart_after` | **failed after a break** | 216 of 216 | 216 of 216 | 216 of 216 |
+| 15 | **in part** | 27 of 27 | 27 of 27 | 27 of 27 |
+| 13 sigrok | all agree | 839 of 839 | 840 of 840 | 840 of 840 |
+| 6 long at 1200 and 300 baud, and more than 65536 bytes, `LONG=yes` | 6 of 6 | 3 of 3 tests | not run | not run |
+
+**3 Mbaud is right now for every point of the sheet and every far end that it allows**, in all that was tried with three seeds: all 75 formats, both ends of the tolerance, fixed and random rates from 300 baud up, and 2000 bytes without a gap at the rates where the first program failed. There is no lower rate to name.
+
+**All that the sheet asks for works.**
+
+## Measured
+
+64 bytes without a gap are right with a far end off by (in %, the worst of three seeds, asked is in the last column):
+
+| | 3 Mbaud | 1 Mbaud | asked |
+|---|---|---|---|
+| 5N1 | -6.25 to +7.50 | -6.75 to +7.50 | 4.81 |
+| 8N1 | -4.25 to +5.25 | -4.50 to +5.25 | 3.29 |
+| 8E1 | -3.75 to +4.75 | -4.00 to +4.75 | 2.98 |
+| 9O1 | -3.50 to +4.25 | -3.75 to +4.25 | 2.72 |
+
+* After a short break at 3 Mbaud the wire has to be high for 0.8 bits with the fastest far end, 0.4 without an error of the rate, 0.2 with the slowest. After a framing error it is 0.85 bits. The sheet allows 1 and 2. At 1 Mbaud 0.3 are enough.
+* A low pulse of up to 60 % of a bit is no start (84 % with the first program). The sheet asks for 25 %.
+* A frame began at most 1.14 bits after CTS# went high, which is in the frame before it or at its end, and at most 42 bits after it went low (11 with the first program). The sheet has no limit for that.
+* Above 3 Mbaud, with 3/16 of a bit: 4 and 4.5 Mbaud held all points with three seeds. 5 Mbaud fails with a fast far end, 6 Mbaud at both ends. The host note says so.
+
+The script around the long run was stopped by a time limit of the host after the first test. The simulator went on to the end. Its result file says 3 tests, no failure and no error, but the lines of the single points after the first test are lost.
+
+## The program with a mistake
+
+All 19 lists of tests fail as they should, for the reason that TXD is turned over, and what is only heard stays right.
+
+## On the gates
+
+`uart_gates.*`, Icarus, seed `letterpress`: 2 of 2 tests, 16 of 16 checks, in 16 minutes, with the two cases that failed before.
