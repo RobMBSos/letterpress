@@ -24,11 +24,11 @@ await chip.run(3)
 * Put a block of uart.frame(value, bits, kind, stops) words in free DATA,
   for example at 512. Send [512, count] to mailbox 0 in one write.
   Count is positive. Wait for one reply, the address after the block.
-  Keep a continuous run inside one block. There can be idle between
-  blocks. With flow control allow one active and one pending block.
-  Send a pending pair only once TX has accepted the current pair.
-  TX BASE+61 and +62 hold its deferred address and count. Wait for
-  the first reply before queuing another block.
+  Keep continuous traffic in one block. There may be extra idle when
+  processing other orders. Both versions take one active block and one
+  pending pair, even during the last frame. TX BASE+61 and +62 hold
+  the pending address and count. Read the oldest reply before sending
+  a third pair. Never interleave a wake or another order inside a pair.
 * In C, put start 0 in bit 0, data in bits 1 up, then optional parity,
   then floor(stops) ones. For a break insert the list returned by
   uart.send_break(bit_times, bits, kind, stops). Each word 0 sends
@@ -45,13 +45,13 @@ await chip.run(3)
   stop gives "framing", except all samples zero give (None, "break")
   once per low run. On fast RX the event posts on return high. An
   all-zero damaged frame is indistinguishable from break here.
-* Optional flow uses uart.sender(9, 9) and uart.receiver(8, 9). CTS#
-  gates ordinary frames. RTS# rises at 254 received, leaving two places.
-  After draining, set RX BASE+63 to (consumer+254) & 65535 then send
-  the single word 0xffff to the TX mailbox to lower RTS# again.
-  Send this between complete command pairs, even while CTS# is high.
-  TX polls the mailbox while waiting for CTS#. Keep reading completion
-  replies. Flow control can add idle between frames.
+* Optional flow uses uart.sender(9, 9, rx_base=64) and uart.receiver(8, 9).
+  Set rx_base to the receiver's BASE. CTS# gates ordinary frames. RTS#
+  rises at 254 received, leaving two places. After draining, write
+  (consumer+254) & 65535 to RX BASE+63, then send 0xffff to TX between
+  pairs. A late wake lowers RTS# only if credit remains, even with CTS#
+  high or an unread completion. Advance consumer only for actual reads.
+  Flow control can add idle between frames.
 * On RP2350 generate or cache the data pages by format. Use SPI DMA
   at 10 MHz for the two bursts and mailbox writes. Budget 1.6 us per
   RAM word plus headers. Preload TX for long simultaneous bursts.
@@ -60,9 +60,9 @@ await chip.run(3)
 
 ## RTL measurements, CORE_SEED=core-1
 
-* TX 55 words, RX 79, shared loader 7. With CTS and RTS, 92 and 88
-  plus the same loader. With SPI and I²C controllers (135 and 99)
-  the four threads and loader use 421 of 512 words.
+* TX 133 words, RX 79, shared loader 7. With CTS and RTS, 148 and 90
+  plus the same loader. With SPI and I²C controllers (135 and 120)
+  the four threads and loader use 500 of 512 words.
 * Nominal 60 MHz. TX repeats each bit k = 2, 4, 6 or 8 letters. Choose
   1..16 ticks per letter to minimize absolute fractional rate error.
   RX uses a timer below 19200 baud and 16 ticks per bit from there
@@ -85,15 +85,16 @@ await chip.run(3)
   (36,000 total), with the host reading through ring wraps.
   2938656 baud 8N1 and 8E1, 2795985 8N1 and 8M1, 2531877 7O1,
   2187629 6N1, 2875001 7N1, 3000000 5N1 and 9O1.
-* The exploratory 5N1 and 9O1 runs passed at 4.5 Mbaud with 3/16 bit
-  of drift. 5 Mbaud failed 5N1 with a fast peer. The API accepts up to
-  6 Mbaud for experiments. That is not a guaranteed operating range.
+* Correction 2. TX polls while the final frame drains. The old wait
+  could drop a count. RX publishes its count five slots before raising
+  RTS#, so a wake based on an older count finishes first. Sweep with
+  pairs (FLOW=0 and 1), adjacent and credits. At 3 Mbaud plain 8N1
+  now takes 10.8 bit times per frame. Use up to 3 Mbaud.
 
 From the root replace FILTER with formats, faults, flow, corners, ceiling,
 margin, duplex, recovery, sample_bounds or stream. For stream add CASES
 to the export, for example CASES=2938656:8:none,2795985:8:mark.
 By default stream checks 2000 bytes per sign at ±5/16 bit drift.
-
 ```
 tools/box.sh "cd test && export CORE_SEED=core-1 && make -j1 SIM=verilator COCOTB_TEST_MODULES=core_round.own_uart COCOTB_TEST_FILTER=FILTER"
 ```

@@ -9,7 +9,7 @@ import cocotb
 from cocotb.triggers import Timer, ReadOnly
 from cocotb.utils import get_sim_time
 
-from chip import DATA, MAILBOX
+from chip import CONTROL, DATA, MAILBOX
 from test import power_up
 from core import uart
 
@@ -384,3 +384,185 @@ async def sample_bounds(dut):
             high = min(high, (n+2)*fast - wait)
     print("Minimum start ticks", min_low, "stop margin clocks", edge, "break margin clocks", high)
     assert min_low >= 11 and edge > 0 and high > 0
+
+
+def verify_blocks(trace, expected, period, bits, kind, stops):
+    """Check all transitions independently of the permissible gaps between commands."""
+    pos = 1
+    starts = []
+    assert trace[0][1] == 1
+    for value in expected:
+        first = trace[pos][0]
+        if starts:
+            minimum = 1 + bits + (kind != "none") + stops
+            assert (first-starts[-1])/period >= minimum-.12, (first, starts[-1], minimum)
+        starts.append(first)
+        prev = 1
+        for bit, level in enumerate(levels(value, bits, kind, stops)):
+            if level != prev:
+                t, got = trace[pos]
+                assert got == level and abs((t-first)/period - bit) < .15, (value, bit, t, got)
+                pos += 1
+                prev = level
+    assert pos == len(trace), (pos, trace[pos:])
+    return starts
+
+
+@cocotb.test()
+async def pairs(dut):
+    """Time the first word of the pending pair against each part of a frame."""
+    use_flow = int(os.getenv("FLOW", "1"))
+    pin = 9 if use_flow else None
+    chip = await start(dut, pin, pin)
+    phases = int(os.getenv("PHASES", "12"))
+    width = int(os.getenv("BITS", "8"))
+    kind = os.getenv("KIND", "none")
+    stops = float(os.getenv("STOPS", "1"))
+    count = 6
+    values = [0] * count + [0x15, 3, 0x1e]
+    for baud in map(int, os.getenv("RATES", "115200,500000,1000000,2000000,3000000").split(",")):
+        period = 1e12 / baud
+        frame = (1 + width + (kind != "none") + stops)*period
+        await chip.run(0)
+        tx, rx = uart.config(baud, width, kind, stops)
+        await chip.write(DATA, 0, tx + rx)
+        await chip.write(DATA, 512, [uart.frame(x, width, kind, stops) for x in values])
+        await chip.run(3)
+        await delay(25e6+2*period)
+        trace = []
+        capture = cocotb.start_soon(observe(dut, trace))
+        epoch = now()
+        await chip.write(MAILBOX, 0, [512, count])
+        await delay(frame*count)
+        assert await chip.receive(0) == 518
+        capture.cancel()
+        base = verify_blocks(trace, values[:count], period, width, kind, stops)
+        for index in (2, 5):
+            for phase in range(phases):
+                trace = []
+                capture = cocotb.start_soon(observe(dut, trace))
+                start_at = now()
+                await chip.write(MAILBOX, 0, [512, count])
+                # The header and first word take 3.2 us. The second follows 1.6 us later.
+                at = start_at + base[index] - epoch + (phase+.5)*frame/phases
+                await delay(at - now() - 3200000)
+                await chip.write(MAILBOX, 0, [518, 2])
+                err = (await chip.read(CONTROL, 3))[0]
+                assert not err, (baud, index, phase, "overflow", err)
+                assert await chip.receive(0) == 518
+                await chip.write(MAILBOX, 0, [520, 1])
+                assert await chip.receive(0) == 520
+                assert await chip.receive(0) == 521
+                capture.cancel()
+                assert not (await chip.read(CONTROL, 3))[0], (baud, index, phase)
+                verify_blocks(trace, values, period, width, kind, stops)
+            print("pairs", use_flow, baud, width, kind, stops, "frame", index+1, phases, "phases OK", flush=True)
+
+
+@cocotb.test()
+async def credits(dut):
+    """Sweep a late RTS wake across the last available credit, including in-flight bytes."""
+    chip = await start(dut, 9, 9)
+    pin = getattr(dut, "in")
+    bit = 1e12/3000000
+    tx, rx = uart.config(3000000)
+    await chip.write(DATA, 0, tx + rx)
+    await chip.write(DATA, 512, [uart.frame(x) for x in range(6)])
+    await chip.run(3)
+    await delay(25e6)
+    rts = []
+
+    async def watch_rts():
+        while True:
+            await ReadOnly()
+            level = (int(dut.uo_out.value) >> 3) & 1
+            if not rts or rts[-1][1] != level:
+                rts.append((now(), level))
+            await dut.uo_out.value_change
+
+    async def last_byte(value, cts):
+        await delay(3200000)
+        await drive(dut, [value], bit, 8, "none", 1, cts=cts)
+
+    capture = cocotb.start_soon(watch_rts())
+    await drive(dut, range(254), bit, 8, "none", 1)
+    await delay(2e6)
+    assert rts[-1][1] == 1
+    total = 254
+    for stage in range(3):
+        if stage == 1:
+            pin.value = 3
+            await chip.write(MAILBOX, 0, [512, 3])
+            await chip.write(MAILBOX, 0, [515, 3])
+        if stage == 2:
+            pin.value = 1
+            await delay(40e6)  # second completion blocked by the first
+        for ns in range(0, 6700, 50):
+            # Drain one entry, then allow one more in-flight byte. Move
+            # the wake from a full frame before to a full frame after it.
+            first = (total-254) & 255
+            assert uart.received((await chip.read(DATA, 256+first))[0]) == (first, None)
+            await chip.write(DATA, 127, [total+1])
+            mark = len(rts)
+            incoming = cocotb.start_soon(last_byte(total & 255, stage == 1))
+            if ns:
+                await delay(ns*1000)
+            await chip.write(MAILBOX, 0, [0xffff])
+            await incoming
+            await delay(2e6)
+            total += 1
+            assert (await chip.read(DATA, 125))[0] == total
+            assert rts[-1][1] == 1, (stage, ns, total, rts[mark:])
+            assert [v for _, v in rts[mark:]] in ([], [0, 1]), (stage, ns, rts[mark:])
+        print("credit sweep stage", stage, "producer", total, "134 phases OK", flush=True)
+    assert await chip.receive(0) == 515
+    assert await chip.receive(0) == 518
+    await drive(dut, [0xa1, 0xb2], bit, 8, "none", 1)
+    mark = len(rts)
+    await chip.write(MAILBOX, 0, [0xffff, 0xffff, 512, 2, 0xffff])
+    assert await chip.receive(0) == 514
+    assert len(rts) == mark and rts[-1][1] == 1
+    await chip.write(DATA, 127, [total+2+254])
+    await chip.send(0, 0xffff)
+    await delay(2e6)
+    assert rts[-1][1] == 0
+    assert (await chip.read(CONTROL, 3))[0] == 0
+    capture.cancel()
+
+
+@cocotb.test()
+async def adjacent(dut):
+    """Minimum SPI separation between orders, wakeups and the two words of each pair."""
+    chip = await start(dut, 9, 9)
+    for baud in (115200, 3000000):
+        tx, rx = uart.config(baud)
+        await chip.run(0)
+        await chip.write(DATA, 0, tx + rx)
+        words = [uart.frame(x) for x in (4, 17, 0, 0x55)]
+        await chip.write(DATA, 512, words + [0, 0xffff])
+        await chip.run(3)
+        bit = 1e12/baud
+        await delay(25e6+2*bit)
+        for i in range(24):
+            trace = []
+            capture = cocotb.start_soon(observe(dut, trace))
+            await chip.write(MAILBOX, 0, [0xffff, 512, 2, 0xffff, 514, 2, 0xffff])
+            await delay((i+.5)/24*10*bit)
+            await chip.write(MAILBOX, 0, [0xffff]*3)
+            assert await chip.receive(0) == 514
+            assert await chip.receive(0) == 516
+            assert not (await chip.read(CONTROL, 3))[0], (baud, i)
+            capture.cancel()
+            verify_blocks(trace, [4, 17, 0, 0x55], bit, 8, "none", 1)
+            trace = []
+            capture = cocotb.start_soon(observe(dut, trace))
+            await chip.write(MAILBOX, 0, [516, 2])
+            await delay((i+.5)/24*16*bit)
+            await chip.write(MAILBOX, 0, [0xffff, 512, 1, 0xffff])
+            assert await chip.receive(0) == 518
+            assert await chip.receive(0) == 513
+            assert not (await chip.read(CONTROL, 3))[0], (baud, i, "break")
+            capture.cancel()
+            assert (trace[2][0]-trace[1][0])/bit >= 15.9
+            verify_blocks(trace[2:], [4], bit, 8, "none", 1)
+        print("Adjacent pairs, wakeups and breaks OK", baud, flush=True)
