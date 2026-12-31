@@ -12,6 +12,10 @@ from collections import OrderedDict
 SENDER = "the wire is not high at the start|1 came, 1 were asked, from number 0 on came \\[0\\]"
 MISTAKES = {                    # broken=True of uart turns TXD over. Tests that only hear are right with it
     "uart_(formats|rates|any_rate|slow|classic|tolerance|duplex|gaps|damage|glitch|break_out|values|change|note|cts|rts|gates|gates_flow|long|long_count)(/.*)?": SENDER,
+    # broken=True of spi turns the levels of MOSI, or of all data of the target, over. The memory then reads another command and never answers
+    "spi_(ctl_(modes|words|length|times|mixed|clocks|note)|gates_ctl)(/.*)?": "from number 0 on came|wrong words sent, the first is number 0",
+    "spi_(tgt_(modes|cut|many|long|limits)|gates_tgt)(/.*)?": r"from number 0 on came|the byte 0 of \d+ on MISO is",
+    "spi_(mem_(read|write|busy|random|limits)|gates_mem|ctl_flash)(/.*)?": "is None, the part gives|BUSY was never seen",
 }
 UNHURT = {                      # points that the mistake must not touch, by the end of their name
     "uart": ", heard",

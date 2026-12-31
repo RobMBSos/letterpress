@@ -6,6 +6,7 @@
     WRONG   yes: the programs get the mistake that their host notes name (broken=True).
     LONG    yes: only then the tests with a long wire exist, those that begin with <protocol>_long."""
 
+import math
 import os
 import random
 import sys
@@ -43,7 +44,7 @@ def long_test():
 
 
 async def until(when):
-    left = round(when) - ps()
+    left = math.ceil(when) - ps()                          # rounded down it could be 0 for ever
     if left > 0:
         await Timer(left, "ps")
 
