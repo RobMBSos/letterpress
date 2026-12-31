@@ -54,6 +54,11 @@ def draw(name):
     return random.Random(f"{SEED} {name}")
 
 
+def long_test():
+    """A test that SHORT leaves out. `skip` would not do it: a test that is chosen by its name runs all the same."""
+    return (lambda test: None) if SHORT else cocotb.test()
+
+
 class Points:
     """The checks of one test. A judge that refuses, or a comparison that fails, is a no. Any other error stops the test."""
 
@@ -341,7 +346,7 @@ async def graycode_counter(dut, n):
     point.end()
 
 
-@cocotb.test(skip=SHORT)
+@long_test()
 async def graycode_long(dut):
     """The count for n = 2 has 16 bits: it goes on after 65535."""
     if WRONG:
@@ -590,12 +595,12 @@ async def dcf77_clock(dut, case):
     point.end()
 
 
-@cocotb.test(skip=SHORT)
+@long_test()
 @cocotb.parametrize(kind=["minute parity", "hour parity", "date parity", "missing", "missing last", "mark 59", "extra", "short", "61", "150 ms"])
 async def dcf77_clock_damaged(dut, kind):
     """One minute in the middle is spoiled. It must not come as a good one, and the others may not suffer: only the
     next one may be lost too, when the silent second between them is."""
-    if WRONG:
+    if WRONG or SHORT and kind > 1:
         return
     point, rng = Points(dut), draw(f"dcf77 damaged {kind}")
     when = datetime(2027, 5, 6, 7, 8) + timedelta(minutes=rng.randrange(300_000))
@@ -804,7 +809,7 @@ async def tdm_audio_roles(dut, role, delay, kind):
     point.end()
 
 
-@cocotb.test(skip=SHORT)
+@long_test()
 @cocotb.parametrize(role=["slave sends", "slave receives"], delay=[1, 0])
 async def tdm_audio_slave(dut, role, delay):
     """The fastest BCK with many phases, LRCK and data a little after BCK, and a start in the middle of a frame."""
@@ -836,7 +841,7 @@ async def tdm_audio_slave(dut, role, delay):
     point.end()
 
 
-@cocotb.test(skip=SHORT)
+@long_test()
 async def tdm_audio_192(dut):
     """192 kHz itself. The clock of the chip is no multiple of it, so single frames are one tick shorter or longer."""
     if WRONG:
@@ -883,7 +888,7 @@ async def tdm_audio_damage(dut):
     point.end()
 
 
-@cocotb.test(skip=SHORT)
+@long_test()
 @cocotb.parametrize(role=list(ROLES))
 async def tdm_audio_endless(dut, role):
     """More than the scope sheet asks: sound without an end, in halves that the host fills or empties, at 48 kHz with 4 x 32."""
@@ -937,7 +942,7 @@ async def tdm_audio_endless(dut, role):
     point.end()
 
 
-@cocotb.test(skip=SHORT)
+@long_test()
 @cocotb.parametrize(role=["slave sends", "slave receives"], delay=[1, 0])
 async def tdm_audio_joins(dut, role, delay):
     """The clocks run already when the chip begins, at any moment of a frame."""
@@ -1226,7 +1231,7 @@ async def avr_pdi_programmer(dut, case):
         point.end()
 
 
-@cocotb.test(skip=SHORT)
+@long_test()
 @cocotb.parametrize(fault=["parity", "stop", "stop 2"])
 async def avr_pdi_programmer_faults(dut, fault):
     """One answer of the target has a fault. The host has to see it, and at the right byte."""
@@ -1575,7 +1580,7 @@ async def lpc_cycles(dut, role, peer, kind):
         point.end()
 
 
-@cocotb.test(skip=SHORT)
+@long_test()
 @cocotb.parametrize(role=["host", "peripheral"], kind=["memory read", "io read"])
 async def lpc_decoder(dut, role, kind):
     """What the decoder can read: reads without a wait, LAD moves when LCLK falls."""
@@ -1594,7 +1599,7 @@ async def lpc_decoder(dut, role, kind):
     point.end()
 
 
-@cocotb.test(skip=SHORT)
+@long_test()
 async def lpc_running(dut):
     """A board does not stop LCLK for its host. The host note asks for that, so this is only told."""
     if WRONG:
