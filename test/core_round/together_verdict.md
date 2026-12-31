@@ -68,9 +68,11 @@ All failures are of the UART.
 | 2 limits | **20 of 22** | **20 of 22** | **20 of 22** |
 | 2 slow host | 17 of 17 | 17 of 17 | 17 of 17 |
 | 2 mixed | **11 of 12** | 12 of 12 | 12 of 12 |
-| 3 edges | **125 of 126** | **124 of 126** | EDGES3 |
+| 3 edges | **125 of 126** | **124 of 126** | **125 of 126** |
 | 4 one changes, two go on | 12 of 12 | **11 of 12** | 12 of 12 |
-| 5 one tape, mistakes, sigrok | 16 of 16, 19 of 19 | 16 of 16, 19 of 19 | TAPE3 |
+| 5 one tape, mistakes, sigrok | 16 of 16, 19 of 19 | 16 of 16, 19 of 19 | 16 of 16, 19 of 19 |
+
+These runs had the SPI judge of ad84c3d. With the last one, 399fa1c, which asks for a full quarter of a period on MOSI, the parts mixed, change and tape ran again with all three seeds, and rates and edges with the first. The results are the same.
 
 Each no in 2 and 4 is the rate that is said above. Those in 3 are explained below.
 
