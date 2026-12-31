@@ -11,11 +11,14 @@ from collections import OrderedDict
 
 MISTAKES = {                    # tests that speak with the program of the host note that has a mistake
     "graycode_source.*": "path|wires|no step|state",
+    "graycode_counter.*": "the host gets",
+    "dcf77_clock/.*": "the host gets",
+    "avr_pdi_target.*": "parity",
     "dcf77_sender.*": "a mark of",
     "tdm_audio_roles/role=0.*": "but the first: .* frames, asked were",      # a right master has a no in its first frame too
     "tdm_audio_roles/role=1.*": "of them right",
-    "avr_pdi_programmer/case=[0-6]": "wrong parity",
-    "lpc_cycles/.*peer=fall.*": "turn-around|1111",
+    "avr_pdi_programmer/case=[0-689]": "wrong parity",
+    "lpc_cycles/.*": "turn-around|1111",
 }
 
 

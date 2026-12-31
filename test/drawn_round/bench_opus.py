@@ -19,7 +19,7 @@ from pathlib import Path
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, First, ReadOnly, ReadWrite, Timer
+from cocotb.triggers import ClockCycles, First, ReadOnly, ReadWrite, RisingEdge, Timer
 from cocotb.utils import get_sim_time
 
 for folder in (".", "test", "tools/drawn"):
@@ -289,7 +289,7 @@ class Shaft:
     async def begin(self, position):
         chip = await fresh(self.dut)
         self.show(gray.code(position))
-        await chip.load(0, graycode.counter(self.n))
+        await chip.load(0, graycode.counter(self.n, broken=WRONG))
         await chip.write(DATA, 256, graycode.table(self.n))
         self.dut._log.info(f"{chip.top} words of program with the loader")
         await chip.run(1)
@@ -312,8 +312,6 @@ class Shaft:
 @cocotb.parametrize(n=[2, 3, 4, 5, 6, 7, 8])
 async def graycode_counter(dut, n):
     """Random paths in pieces. After each piece the shaft rests, and the host reads the count."""
-    if WRONG:                                               # the host note has no mistake for the counter
-        return
     point, rng = Points(dut), draw(f"gray counter {n}")
     for fast in (False, True):
         path = gray.walk(rng, n, 40 if SHORT else rng.randrange(900, 1400))
@@ -528,7 +526,7 @@ async def dcf_listen(dut, marks, started, rng, ppm=0):
     """Plays marks, starts the clock `started` ps after the first one, and gives the host the minutes."""
     chip = await fresh(dut)
     dut.__getattr__("in").value = 0x1E
-    await chip.load(0, dcf77.CLOCK)
+    await chip.load(0, dcf77.clock(broken=True) if WRONG else dcf77.CLOCK)
     dut._log.info(f"{chip.top} words of program with the loader")
     await slow_clock(dut, chip, ppm)
     await Timer(rng.randrange(2000 * US), "ps")             # any phase
@@ -562,10 +560,12 @@ def dcf_compare(got, want):
 
 
 @cocotb.test()
-@cocotb.parametrize(case=range(10))
+@cocotb.parametrize(case=range(13))
 async def dcf77_clock(dut, case):
-    """From the wire alone: marks at the ends of the tolerance, a start in the middle, the leap second."""
-    if WRONG or SHORT and case:                             # the host note has no mistake for the clock
+    """From the wire alone: marks at the ends of the tolerance, a start in the middle, the leap second. The clock takes a
+    long low for the start of a minute. So case 11 gives it all it can see of the low after an ordinary 0, and case 12 the
+    low of a mark that is missing: neither is the start of a minute."""
+    if SHORT and case not in (0, 9):
         return
     point, rng = Points(dut), draw(f"dcf77 clock {case}")
     count = 2 if SHORT else rng.randrange(3, 6)
@@ -576,6 +576,8 @@ async def dcf77_clock(dut, case):
         count = 11
     minutes = dcf.minutes_of(when, count, rng, leap)
     late, shake = {1: (dcf.SLACK, 0), 2: (-dcf.SLACK, 0), 4: (0, dcf.SLACK // 2 - 1), 8: (0, dcf.SLACK // 2 - 1)}.get(case, (0, 0))
+    if case == 11:
+        late = -dcf.SLACK                                   # the shortest marks, so the longest low
     marks = dcf_marks(minutes, late, shake, rng)
     # The first minute has no mark before it, which a transmitter always has. So it may be missing.
     started, skip, name = 0, 1, f"marks {late / US:.1f} us longer, edges {shake / US:.1f} us off"
@@ -587,6 +589,19 @@ async def dcf77_clock(dut, case):
     if case == 9:                                           # it still sees 1.6 s without a mark, all of second 59
         begin, length = marks[58]
         started, name = begin + length - marks[0][0] + 50 * MS, "started just after second 58, so that it sees the whole silent second"
+    if case == 10:                                          # any other start that still sees all of second 59
+        begin, length = marks[58]
+        started = begin + length - marks[0][0] + rng.randrange(50, 600) * MS
+        name = "started later in second 58, so that it sees the whole silent second"
+    if case == 11:                                          # `run` takes 0.17 s, so it wakes when the mark falls
+        second = rng.choice([k for k in range(1, 57) if not minutes[0].bits[k]])
+        begin, length = marks[second]
+        started, name = begin + length - marks[0][0] - 165 * MS, f"started when the 0 of second {second} falls, marks {late / US:.1f} us longer"
+    if case == 12:
+        second = rng.randrange(3, 50)
+        begin, length = marks[second - 1]
+        started, name = begin + length - marks[0][0] - 100 * MS, f"started where the mark of second {second} is missing"
+        del marks[second]
     got = await dcf_listen(dut, marks, started, rng)
     if skip and got[:1] == dcf_want(minutes[:1]) and not started:
         got = got[1:]
@@ -1190,10 +1205,11 @@ async def pdi_tool(dut, rng, hz, script, target, force=None, pulled=False):
 
 
 @cocotb.test()
-@cocotb.parametrize(case=range(8))
+@cocotb.parametrize(case=range(10))
 async def avr_pdi_programmer(dut, case):
-    """Case 7 is case 5 with the wire that no data sheet has, only told: is there more than one reason for its no?"""
-    if SHORT and case != 6 or WRONG and case == 7:
+    """Case 7 is case 5 with the wire that no data sheet has, only told: is there more than one reason for its no? Cases 8 and 9 are
+    new after the corrections: the longest wait for an answer that the standard has, and a BREAK that SHORT has too."""
+    if SHORT and case not in (6, 9) or WRONG and case == 7:
         return
     point, rng = Points(dut), draw(f"pdi programmer {case}")
     hz, guard, idle, options = [
@@ -1202,7 +1218,9 @@ async def avr_pdi_programmer(dut, case):
         (500_000, 0, 200, {"combos": [(2, 1), (3, 4)], "repeats": [(4, 2)]}),
         (rng.choice((125_000, 1_000_000)), rng.randrange(8), 5, {"combos": [(1, 1), (4, 4)], "breaks": True}),
         (1_000_000, 7, 0, {"combos": [(4, 1)], "repeats": [(1, 1)]}),
-        (rng.choice((125_000, 1_000_000)), rng.randrange(8), 5, {"combos": [(1, 1), (4, 4)], "breaks": True})][case]  # fmt: skip
+        (rng.choice((125_000, 1_000_000)), rng.randrange(8), 5, {"combos": [(1, 1), (4, 4)], "breaks": True}),
+        (10_050, 0, 0, {"combos": [(4, 1)], "repeats": [(1, 1)]}),
+        (1_000_000, 7, 0, {"combos": [(1, 1)], "repeats": [(1, 1)], "breaks": True})][case]  # fmt: skip
     ops, want = pdi_ops(rng, guard, **options)
     script, places = pdi_script(ops)
     target = pdi.Target({}, lag=rng.randrange(1, 60) * NS, idle=idle, rng=rng)
@@ -1300,6 +1318,20 @@ async def avr_pdi_programmer_damage(dut):
     result, *_ = await pdi_tool(dut, rng, 500_000, script, Mute({}), pull_down)
     with point("damage programmer, the wire held low while it sends: box 0 says so"):
         assert result == 1, f"box 0 is {result}"
+    dut.ext_oe.value = 0
+    asked = [k for k, word in enumerate(script) if word == avr_pdi.RX]
+    for last in (0, rng.randrange(1, len([one for one in want if one is not None]))):
+
+        class Quiet(pdi.Target):                            # it answers so many times and then no more
+            def step(self, *args):
+                out = super().step(*args)
+                return out if sum(one[0].startswith("LD") for one in self.heard) <= last else None
+
+        result, memory, *_ = await pdi_tool(dut, rng, 500_000, script, Quiet({}))
+        with point(f"damage programmer, no answer after {last}: box 0 says so, and the answers before it are right"):
+            assert result == 2, f"box 0 is {result}"
+            got = [one for one in pdi_answers(ops, script, places, memory) if one is not None]
+            assert got[:last] == [one for one in want if one is not None][:last], f"{got[:last]}"
     point.end()
 
 
@@ -1316,7 +1348,7 @@ class Small(dict):
 @cocotb.test()
 @cocotb.parametrize(case=range(9))
 async def avr_pdi_target(dut, case):
-    if WRONG or SHORT and case != 8:                        # the host note has no mistake for the target
+    if SHORT and case != 8:
         return
     point, rng = Points(dut), draw(f"pdi target {case}")
     faults = {"breaks": True, "plain": False, "repeats": [(1, 0), (2, 2), (4, 1)]}
@@ -1333,7 +1365,7 @@ async def avr_pdi_target(dut, case):
     for k, byte in enumerate(memory):
         after[k] = byte
     pdi.wave([op for op in ops if op[0] not in ("bad", "break")], US, target=pdi.Target(after))
-    image, source = avr_pdi.target(memory, hz=int(khz * 1000))
+    image, source = avr_pdi.target(memory, hz=int(khz * 1000), broken=WRONG)
     chip = await fresh(dut)
     dut.ext_oe.value, dut.ext_o.value = 3, 1                # clock low, data high
     await chip.load(0, source)
@@ -1405,10 +1437,13 @@ class Quits(lpc_model.Host):
         super().edge(ps, lad)
 
 
-async def lpc_cycle(dut, rng, role, cycle, hertz, direct=True, answer_of=None, after=None, falling=False, running=False):
+async def lpc_cycle(dut, rng, role, cycle, hertz, direct=True, answer_of=None, after=None, falling=False, running=False,
+                    times=None, flight=0, high=0.5, phase=None):  # fmt: skip
     """One cycle between the chip and the model. `falling`: not the standard, but what the host note asks for the decoder: the
     model moves LAD and LFRAME# when LCLK falls, but lets LFRAME# go up in the middle of the high half.
-    `running`: LCLK does not stop for the host. Gives everything that the points need."""
+    `running`: LCLK does not stop for the host. times: the delays of the model, on and off. flight: how long its outputs need
+    to the chip. high: the part of a period that LCLK is high. phase: LCLK begins so long after an edge of the chip's clock.
+    Gives everything that the points need."""
     kind, _, _, write = lpc_model.KINDS[cycle.kind]
     host, short = role == "host", {"io": "io", "memory": "mem", "firmware": "fw"}[cycle.kind.split()[0]]
     silent, waits = answer_of == "silent", len(cycle.waits)
@@ -1423,6 +1458,8 @@ async def lpc_cycle(dut, rng, role, cycle, hertz, direct=True, answer_of=None, a
         await chip.load(k, program)
     await chip.write(DATA, 0, data)
     valid, off = rng.randrange(2, 12) * NS, rng.randrange(2, 29) * NS
+    if times:
+        valid, off = times
     if host:
         space = cycle.kind.split()[0]
         memory = {(space, cycle.address + k): byte for k, byte in enumerate(cycle.data)} if not write else {}
@@ -1430,13 +1467,13 @@ async def lpc_cycle(dut, rng, role, cycle, hertz, direct=True, answer_of=None, a
     else:
         model = Quits([cycle._replace(data=bytes(len(cycle.data))) if not write else cycle], valid, off)
         model.after = after
-    half, now = 1e12 / hertz / 2, {"up": 0, "next": None, "out": None, "both": [], "frame": 1, "frames": []}
+    half, now = 1e12 / hertz / 2, {"up": 0, "next": None, "out": None, "both": [], "frame": 1, "frames": [], "lads": [], "said": None}
 
     def move():
         t = ps()
         fell = False
         while now["next"] is not None and now["next"] <= t:
-            now["up"], now["next"] = 1 - now["up"], now["next"] + half
+            now["up"], now["next"] = 1 - now["up"], now["next"] + 2 * half * (high if not now["up"] else 1 - high)
             fell = not now["up"]
         enable = int(dut.uio_oe.value) & 15
         mine = None if not enable else int(dut.uio_out.value) & enable | int(dut.bus.value) & ~enable & 15
@@ -1446,11 +1483,17 @@ async def lpc_cycle(dut, rng, role, cycle, hertz, direct=True, answer_of=None, a
         else:
             level, yours = model.step(t, now["up"], mine)
             if level != (now["frames"][-1][1] if now["frames"] else now["frame"]):
-                now["frames"].append((t + (round(half / 2 if level else half) if falling else 0), level))
+                now["frames"].append((t + (round(half / 2 if level else half) if falling else flight), level))
             while now["frames"] and now["frames"][0][0] <= t:
                 now["frame"] = now["frames"].pop(0)[1]
             lframe = now["frame"]
-        if not falling or fell:
+        if flight:
+            if yours != now["said"]:
+                now["lads"].append((t + flight, yours))
+                now["said"] = yours
+            while now["lads"] and now["lads"][0][0] <= t:
+                now["out"] = now["lads"].pop(0)[1]
+        elif not falling or fell:
             now["out"] = yours
         yours = now["out"]
         dut.ext_o.value, dut.ext_oe.value = yours or 0, 15 * (yours is not None)
@@ -1459,8 +1502,8 @@ async def lpc_cycle(dut, rng, role, cycle, hertz, direct=True, answer_of=None, a
             now["both"].append(t)
 
     def due():
-        times = [t for t in (now["next"], model.due, now["frames"][0][0] if now["frames"] else None) if t is not None]
-        return min(times) if times else None
+        coming = [t for t in (now["next"], model.due, *(line[0][0] for line in (now["frames"], now["lads"]) if line)) if t is not None]
+        return min(coming) if coming else None
 
     await chip.run(15)
     await Timer(50 * US + rng.randrange(CLOCK), "ps")
@@ -1470,7 +1513,9 @@ async def lpc_cycle(dut, rng, role, cycle, hertz, direct=True, answer_of=None, a
     if host and not running:
         await chip.send(0, 1)
         await Timer(1 * US + rng.randrange(CLOCK), "ps")
-    now["next"] = ps() + half
+    if phase is not None:
+        await RisingEdge(dut.clk)
+    now["next"] = ps() + half + (phase or 0)
     partner = Partner((dut.uio_oe, dut.uio_out, dut.uo_out), move, due)
     if host and running:
         await Timer(round(10 * half) + rng.randrange(CLOCK), "ps")
@@ -1532,8 +1577,8 @@ def lpc_some(rng, kind, waits="", sync=0, size=None):
 @cocotb.parametrize(role=["host", "peripheral"], peer=["rise", "fall"], kind=list(lpc_model.KINDS))
 async def lpc_cycles(dut, role, peer, kind):
     """peer=rise is a device of the standard: its outputs change 2 to 11 ns after LCLK rose. peer=fall waits for the other
-    edge. That one is only told, but the program with a mistake is judged there."""
-    if SHORT and kind != "memory read" or WRONG and peer == "rise":
+    edge, which the host note offers too. That one is only told."""
+    if SHORT and kind != "memory read":
         return
     falling = peer == "fall"
     point, rng = Points(dut), draw(f"lpc {role} {kind}")
@@ -1599,24 +1644,70 @@ async def lpc_decoder(dut, role, kind):
     point.end()
 
 
-@long_test()
+@cocotb.test()
 async def lpc_running(dut):
-    """A board does not stop LCLK for its host. The host note asks for that, so this is only told."""
+    """A board does not stop LCLK for its host."""
     if WRONG:
         return
     point, rng = Points(dut), draw("lpc running")
-    for hertz in (LPC_TOP["host"], 1e6, 300_000, 100_000):
-        for _ in range(3):
-            cycle = lpc_some(rng, "memory read")
-            good, why = False, "?"
-            try:
-                run = await lpc_cycle(dut, rng, "host", cycle, hertz, running=True, falling=True)
+    for hertz in (LPC_TOP["host"],) if SHORT else (LPC_TOP["host"], 1e6, 300_000, 100_000):
+        for kind in ["memory read"] if SHORT else [*lpc_model.KINDS, "memory read", "io write"]:
+            cycle = lpc_some(rng, kind, "" if kind == "firmware write" else "5" * rng.randrange(0, 4))
+            run = await lpc_cycle(dut, rng, "host", cycle, hertz, running=True)
+            with point(f"{2 if 'firm' in kind else 1} host, {kind}, LCLK of {hertz / 1e6:.1f} MHz runs all the time"):
                 lpc_judge(run, "host", cycle)
+    point.end()
+
+
+# The earliest and the latest a sender may be. TVAL1 is 2 to 11 ns after LCLK rose, [SST] table 18, and it does not grow with
+# the period, TCYC has only a least value. So a sender that is ready only 7 ns before the next rise is allowed at 33 MHz at
+# most. There 30 - 7 = 23 ns is the latest that a receiver can get a level, so the wire may take 12 ns after the 11.
+LPC_SENDERS = {
+    "2 ns": ((2 * NS, 2 * NS), 0), "2 ns, off after 28": ((2 * NS, 28 * NS), 0), "11 ns": ((11 * NS, 28 * NS), 0),
+    "11 ns and 12 of wire": ((11 * NS, 28 * NS), 12 * NS),
+}  # fmt: skip
+
+
+@cocotb.test()
+@cocotb.parametrize(role=["host", "peripheral"], sender=list(LPC_SENDERS))
+async def lpc_senders(dut, role, sender):
+    """The ends of the times of the other side, each with LCLK at eight places between two edges of the chip's clock."""
+    if WRONG or SHORT and sender not in ("2 ns", "11 ns"):
+        return
+    point, rng = Points(dut), draw(f"lpc senders {role} {sender}")
+    times, flight = LPC_SENDERS[sender]
+    fastest = 40 if role == "host" else 50                  # clocks of the chip in one of LCLK, so that the place stays
+    for clocks in (fastest,) if SHORT else (fastest, 61, 300):
+        for place in (rng.randrange(8),) if SHORT else range(8):
+            kind = "memory read" if SHORT else rng.choice(list(lpc_model.KINDS))
+            cycle = lpc_some(rng, kind, "" if kind == "firmware write" else "5" * rng.randrange(0, 4))
+            phase = place * CLOCK // 8 + rng.randrange(CLOCK // 8)
+            run = await lpc_cycle(dut, rng, role, cycle, 1e12 / (clocks * CLOCK), times=times, flight=flight, phase=phase, running=rng.random() < 0.5)
+            with point(f"{2 if 'firm' in kind else 1} {role}, {kind}, sender {sender}, {1e6 / (clocks * CLOCK):.3f} MHz, {phase / NS:.1f} ns after a clock"):
+                lpc_judge(run, role, cycle)
+    point.end()
+
+
+@long_test()
+@cocotb.parametrize(role=["host", "peripheral"])
+async def lpc_beyond(dut, role):
+    """Only told. A sender that is ready 7 ns before the next rise, which the standard does not allow at this clock, and an
+    LCLK with unequal halves, which the standard allows and the host note does not."""
+    if WRONG:
+        return
+    point, rng = Points(dut), draw(f"lpc beyond {role}")
+    for hertz in (LPC_TOP[role], 500_000):
+        late = round(1e12 / hertz) - 7 * NS - 11 * NS
+        for name, more in {"a sender that is ready 7 ns before the rise": {"times": (11 * NS, 11 * NS), "flight": late},
+                           "LCLK is high for 40 %": {"high": 0.4}, "LCLK is high for 60 %": {"high": 0.6}}.items():  # fmt: skip
+            cycle, good, why = lpc_some(rng, "memory read", "5"), False, "?"
+            try:
+                run = await lpc_cycle(dut, rng, role, cycle, hertz, **more)
+                lpc_judge(run, role, cycle)
                 good = True
             except (AssertionError, Wrong) as error:
                 why = str(error).splitlines()[0][:120]
-            point.limit(f"running host, LCLK of {hertz / 1e6:.1f} MHz runs all the time", good, why)
-    point.end()
+            point.limit(f"told {role}, {hertz / 1e6:.1f} MHz, {name}", good, why)
 
 
 @cocotb.test()
@@ -1625,7 +1716,7 @@ async def lpc_damage(dut):
         return
     point, rng = Points(dut), draw("lpc damage")
     cycle = lpc_some(rng, "memory read", "55")
-    run = await lpc_cycle(dut, rng, "host", cycle, 1e6, falling=True)
+    run = await lpc_cycle(dut, rng, "host", cycle, 1e6)
     lpc_judge(run, "host", cycle)
     wires, period = run["wires"], run["period"]
 
