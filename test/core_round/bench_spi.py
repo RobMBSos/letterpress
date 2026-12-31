@@ -39,9 +39,11 @@ def content(rng, shape, count):
 
 # ---- The chip as controller --------------------------------------------------------------------------
 
-def period(hz):
-    """The rule of the host note, in ps."""
-    return 1e12 / 15e6 * 65536 / min(65536, 65536 // math.ceil(15e6 / hz)) * TICK / (1e3 / 60)
+def period(hz, shape=None):
+    """The rule of the host note, in ps: 8 ticks a bit when CPHA is 0 and the divider is not even, else 4."""
+    q = math.ceil(15e6 / hz)
+    n = 8 if shape and not shape.mode & 1 and 65536 % q else 4
+    return 1e12 / 60e6 * 65536 * n / (16384 * n // q) * TICK / (1e3 / 60)
 
 
 class Bus:
@@ -88,10 +90,10 @@ class Controller:
         self.at ^= 64                                       # the last one may still be in use for the idle time
         await self.chip.write(DATA, self.at, page)
         # which of two selects the idle time between them belongs to is not said, so the shorter one counts
-        self.asked.append(Order(select, list(words), shape, period(hz), lead * NS, tail * NS, min(self.idle, idle) * NS))
+        self.asked.append(Order(select, list(words), shape, period(hz, shape), lead * NS, tail * NS, min(self.idle, idle) * NS))
         self.idle = idle
         await self.chip.send(0, self.at)
-        most = 100 * US + (len(words) * shape.width + 4) * period(hz) * 1.5 + 4 * (lead + tail + idle) * NS + len(words) * 20 * US      # it may pause
+        most = 100 * US + (len(words) * shape.width + 4) * period(hz, shape) * 1.5 + 4 * (lead + tail + idle) * NS + len(words) * 20 * US      # it may pause
         got, sizes = [], list(blocks or [])
         while sum(sizes) < len(words):
             sizes.append(min(224, len(words) - sum(sizes)))
@@ -150,7 +152,7 @@ async def order(host, partner, point, text, shape, hz, words, select=0, **option
     partner.ready(select, shape)
     with point(text):
         got = await host.transfer(shape, hz, words, select, **options)
-        await Timer(round(2 * period(hz)) + 20 * US + options.get("tail", 0) * 2 * NS, "ps")       # the last word is replied before the select ends
+        await Timer(round(2 * period(hz, shape)) + 20 * US + options.get("tail", 0) * 2 * NS, "ps")       # the last word is replied before the select ends
         partner.check(select, words, got)
 
 
@@ -1059,6 +1061,8 @@ async def spi_gates_mem(dut):
     await memory.open(mode)
     with point(f"16a mode {mode}, 9Fh"):
         same(await memory.call([0x9F], 3), [0xEF, 0x40, 0x14])
+    with point(f"16a mode {mode}, 90h goes on (WB 8.5.23)"):
+        same(await memory.call(place(0x90, 1), 5), [0x13, 0xEF, 0x13, 0xEF, 0x13])
     with point(f"16b mode {mode}, 03h and 0Bh"):
         await memory.call(place(0x03, 510), 4)
         await memory.call(place(0x0B, 100) + [0], 3)
@@ -1067,4 +1071,6 @@ async def spi_gates_mem(dut):
         await memory.call(place(0x02, 254) + [rng.randrange(256) for _ in range(4)])
         await memory.finish()
         await memory.compare()
+    with point(f"16 mode {mode}, WEL stays 1 until the work is done (WB 8.5.13)"):
+        same(sorted(memory.during), [3])
     point.end()
