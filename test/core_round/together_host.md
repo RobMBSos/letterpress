@@ -47,8 +47,8 @@ Two of each, so that the host fills one while the chip works on the other.
 
 1. Load the four programs, write the pages, set the run bits to 15, wait 25 us and two bit times of the UART.
 2. Set the interrupt mask (control word 2) to 13. The pin rises when thread 0, 2 or 3 has a word. Then read the status once, and the mailbox. This costs less than asking again and again.
-3. UART out: send the pair of the second block when the first one has been taken. After each reply fill that block again.
-4. UART in: read the count at 125 at least every 200 characters, then the new words of the ring. Write the new limit to 127 and send ffff to thread 0, only between two whole pairs.
+3. UART out: send the pair of the second block when the first one has been taken. After each reply fill that block again. With a3ada6e write the address, wait until the status says that it is taken, and only then write the count. In one write the count can be lost, see `together_verdict.md`.
+4. UART in: read the count at 125 at least every 200 characters, then the new words of the ring. Then wait until the mailbox of thread 0 is empty, write the new limit to 127 and at once ffff to that mailbox, with nothing between them. Do this only between two whole pairs.
 5. SPI: one page for each target. A page that is still right does not have to be written again. While one block is on the wires, write the next one.
 6. I2C: the place of the next list can wait in the mailbox while the chip works on the list before.
 
