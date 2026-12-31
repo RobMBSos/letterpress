@@ -1,0 +1,895 @@
+# Copyright (c) 2026 The Letterpress authors
+# SPDX-License-Identifier: Apache-2.0
+"""The bench for tools/core/uart.py, by the author of uart_model.py. The program is of the other author and a black box
+here: only its host note was read. A check prints "POINT <number> ... yes" or "no", the numbers are those of uart_scope.md.
+"note" is a claim of the host note, "beyond" is a measurement outside of what the sheet asks. bench.sh runs it.
+
+A far end (uart_model.wave or Talker) drives RXD, uart_model.read judges TXD, and the host reads the ring as the host note
+says. Unless a test says otherwise both directions run at once, each with its own bytes, start and rate."""
+
+from bisect import bisect_right
+from collections import namedtuple
+
+import cocotb
+from cocotb.triggers import First, Timer
+
+from bench_common import MS, US, WRONG, Points, Record, answer, draw, fresh, keep, long_test, ps, same, stop, until
+from chip import CONTROL, DATA, MAILBOX
+from core import uart as program
+from standards import Wrong, need
+import uart_model as model
+from uart_model import FORMS, Format, Item
+
+TX, RX, WORDS, RING = 0, 64, 512, 256                      # where the host note has them
+N81 = Format(8, "none", 1)
+Heard = namedtuple("Heard", "trace end asked got want")    # TXD, when the record ended, and what was sent and heard
+
+
+class Overrun(Wrong):
+    pass
+
+
+def name(form):
+    return f"{form.bits}{form.parity[0].upper()}{form.stop}"
+
+
+def some(rng, form, count):
+    """Good bytes without gaps. The first ones are the hardest: no edge, all edges."""
+    full = (1 << form.bits) - 1
+    values = [0, full, 0x155 & full, 0xAA & full, 1, full >> 1][:count]
+    return values + [rng.randrange(full + 1) for _ in range(count - len(values))]
+
+
+def given(values):
+    return [Item("byte", value) for value in values]
+
+
+def hurt(rng, form, count):
+    """Point 7 and 8: good bytes with all damages between them. After a parity or a framing error the wire is high for 2 bit
+    times, after a break for 1, and never for longer than that, so that the next byte comes as early as the sheet allows."""
+    items = []
+    kinds = ["framing", "break", "glitch", *(["parity"] if form.parity != "none" else [])]
+    order = kinds + [rng.choice(kinds) for _ in range(count - len(kinds))]
+    rng.shuffle(order)
+    for kind in order:
+        items.append(Item("byte", rng.randrange(1 << form.bits), 1 if kind == "glitch" else 0))
+        value = rng.randrange(1, 1 << form.bits)
+        if kind == "parity":
+            items.append(Item(kind, value, max(0, 2 - form.stop)))
+        elif kind == "framing":
+            items.append(Item(kind, value, 2 - (form.stop - 1)))
+        elif kind == "break":
+            items.append(Item(kind, model.before(form) + rng.choice((1.1, rng.uniform(1.1, 3), rng.uniform(3, 60))), 1))
+        else:
+            items.append(Item(kind, rng.choice((0.25, rng.uniform(0.02, 0.25))), 1))
+    return items + given(some(rng, form, 3))
+
+
+class Port:
+    """The chip with both programs, and the host that uses it as the host note says."""
+
+    def __init__(self, dut, rng):
+        self.dut, self.rng, self.level, self.chip = dut, rng, 0x1F, None
+
+    def drive(self, bit, level):
+        self.level = self.level & ~(1 << bit) | level << bit
+        self.dut.__getattr__("in").value = self.level
+
+    def out(self, bit):
+        return int(self.dut.uo_out.value) >> bit & 1
+
+    async def open(self, form, baud, flow=False):
+        self.chip, self.flow, self.level, self.sick = await fresh(self.dut), flow, 0x1F, False
+        if flow:
+            self.drive(1, 0)
+        await self.pages(form, baud)
+        self.size = [await self.chip.load(0, program.sender(9, 9) if flow else program.sender(), {"BASE": TX}),
+                     await self.chip.load(1, program.receiver(8, 9) if flow else program.receiver(), {"BASE": RX, "RING": RING})]  # fmt: skip
+        await self.start()
+
+    async def pages(self, form, baud):
+        self.form, self.baud, self.bit = form, baud, 1e12 / baud
+        self.frame = (model.before(form) + form.stop) * self.bit
+        tx, rx = program.config(baud, bits=form.bits, kind=form.parity, stops=form.stop, broken=WRONG)
+        await self.chip.write(DATA, TX, tx + rx)
+
+    async def start(self):
+        """After this the far end may send at once: the host note asks for 25 us and two bit times."""
+        await self.chip.run(3)
+        self.consumer, self.old = 0, []
+        await Timer(round(25 * US + 2 * self.bit), "ps")
+
+    async def change(self, form, baud):
+        """Point 12, without a load. After a test that went wrong everything starts again."""
+        if self.sick or self.chip is None:
+            return await self.open(form, baud)
+        await self.drain()
+        await self.chip.write(CONTROL, 0, [0])
+        await self.pages(form, baud)
+        await self.start()
+
+    async def drain(self):
+        """The new words of the ring, as the host note reads it."""
+        count = (await self.chip.read(DATA, RX + 61))[0]
+        new = count - self.consumer & 0xFFFF
+        if new > 256:
+            raise Overrun(f"overrun: {new} words were not read")
+        words, at = [], self.consumer & 255
+        for first, size in ((at, min(new, 256 - at)), (0, max(0, new - 256 + at))):
+            if size:
+                words += await self.chip.read(DATA, RING + first, size)
+        if new and (await self.chip.read(DATA, RX + 61))[0] - self.consumer & 0xFFFF > 256:
+            raise Overrun("overrun while the host was reading")
+        self.consumer = self.consumer + new & 0xFFFF
+        self.old += words
+        return new
+
+    async def rest(self, when, read=True):
+        """Reads the ring until `when`."""
+        pace = max(self.frame, 40 * US)
+        while ps() < when:
+            if read:
+                await self.drain()
+            await until(min(when, ps() + pace))
+
+    def told(self):
+        """What came since the last call, as [(kind, value), ...]."""
+        words, self.old = self.old, []
+        pairs = [program.received(word, self.form.bits, self.form.parity) for word in words]
+        return [(error or "byte", value) for value, error in pairs]
+
+    async def ask(self, address, count, read=True):
+        """Sends a block and waits for its reply."""
+        while (await self.chip.status())["in"] & 1:
+            pass
+        await self.chip.write(MAILBOX, 0, [address, count])
+        longest = 1.1 * max(self.frame, 17 * self.bit) * self.length + 200 * US
+        end = ps() + longest
+        while not (await self.chip.status())["out"] & 1:
+            need(ps() < end, f"no reply to a block of {count} words after {longest / US:.0f} us")
+            await self.rest(min(end, ps() + max(self.frame, 40 * US)), read)
+        back = (await self.chip.read(MAILBOX, 0))[0]
+        need(back == address + count, f"the reply to a block is {back}, {address + count} is the address after it")
+
+    async def play(self, trace):
+        for when, level in trace:
+            await until(when)
+            self.drive(0, level)
+
+    async def duplex(self, blocks, items, error=0.0, pause=0.0, read=True, tape=None, repeat=1):
+        """Sends blocks of values, or ("break", bit times), with up to `pause` bits between them, while the far end sends items.
+        Gives a Heard. `read` False: the host reads nothing before the end."""
+        form, bit = self.form, self.bit
+        words, spots, asked = [], [], []
+        for block in blocks:
+            begin = len(words)
+            for value in block:
+                if isinstance(value, tuple):
+                    words += program.send_break(value[1], form.bits, form.parity, form.stop)
+                    asked.append(("break", None))
+                else:
+                    words.append(program.frame(value, form.bits, form.parity, form.stop))
+                    asked.append(("byte", value))
+            spots.append((WORDS + begin, len(words) - begin))
+        need(len(words) <= 512, "the test asks for too many words")
+        self.length = max([size for _, size in spots], default=0) + 20
+        if words:
+            await self.chip.write(DATA, WORDS, words)
+        self.old, self.sick = [], True
+        record = Record((self.dut.uo_out,), lambda: self.out(2))
+        slow = tape and self.baud < 9000
+        reel = await keep.start(self.dut) if tape and not slow else None
+        begin = ps() + self.rng.randrange(round(3 * bit)) + 1
+        trace = model.wave(form, self.baud, items, error, begin) if items else []
+        far = cocotb.start_soon(self.play(trace))
+        try:
+            await Timer(self.rng.randrange(round(3 * bit)) + 1, "ps")
+            for _ in range(repeat):
+                for address, count in spots:
+                    if pause:
+                        await self.rest(ps() + self.rng.uniform(0, pause) * bit, read)
+                    await self.ask(address, count, read)
+            if trace:
+                await self.rest(trace[-1][0], read)
+            await self.rest(ps() + 2 * self.frame + 20 * US, read)
+            await self.drain()
+        finally:
+            far.cancel()
+            self.drive(0, 1)
+            sent, end = record.stop(), ps()
+            got = self.told()
+            judges = []
+            if reel:
+                judges = [*self.judges(keep.sent(8), [Item(*pair) for pair in asked] * repeat), *self.judges(keep.heard(8), items)]
+            await stop(self.dut, reel, f"uart {tape}", judges, max(1, int(60e6 / self.baud / 40)))
+        self.sick = False
+        return Heard(sent, end, asked * repeat, got, model.told(items))
+
+    def judges(self, channel, items):
+        """Point 13. Good traffic is read together with all errors, so an error that is not there would be a line too many."""
+        options = {"rx": channel, **model.judge(self.form, self.baud)}
+        rows = dict(zip(("rx-data", "rx-warnings", "rx-break"), model.printed(items, self.form)))
+        rows["rx-parity-err"] = ["Parity error"] * sum(i.kind == "parity" or i.kind == "break" and self.form.parity in ("odd", "mark") for i in items)
+        if any(rows[row] for row in rows if row != "rx-data"):
+            asked = [(row, lines) for row, lines in rows.items() if lines]
+        else:
+            asked = [("rx-data:rx-warnings:rx-break:rx-parity-err", rows["rx-data"])] if items else []
+        return [{"stack": [["uart", options]], "show": f"uart={row}", "expect": lines} for row, lines in asked]
+
+    def sent(self, heard, tight=False):
+        """Points 3 and 9, and 6 if it is `tight`. Gives the frames."""
+        frames = model.read(heard.trace, self.form, self.baud, heard.end)
+        same([(frame.kind, frame.value) for frame in frames], heard.asked)
+        if tight and len(frames) > 1:
+            longest = max(model.gaps(frames, self.baud))
+            need(longest < 1, f"{longest:.2f} bits of silence between two frames of a block")
+        return frames
+
+
+async def both(port, point, title, blocks, items, tight=False, soft=False, **options):
+    """One run and its two points. If the run itself stops, for example with an overrun, both are a no."""
+    try:
+        heard, why = await port.duplex(blocks, items, **options), None
+    except Wrong as error:
+        heard, why = None, error
+    if blocks:
+        with point(f"{title}, sent", soft):
+            if why:
+                raise why
+            port.sent(heard, tight)
+    if items:
+        with point(f"{title}, heard", soft):
+            if why:
+                raise why
+            same(heard.got, heard.want)
+    return heard
+
+
+async def everything(port, point, title, rng, baud, count, less, eye=5 / 16, soft=False):
+    """All that has to hold at one rate, in formats of 5 to 11 bits before the stop bit."""
+    forms = [N81, Format(5, "none", 1), Format(9, "odd", 1), rng.choice(FORMS)]
+    if baud < 5000:
+        forms = [N81, forms[3]]
+    for k, form in enumerate(forms):
+        many = less if k else count
+        await port.change(form, baud)
+        off = model.tolerance(form, eye)
+        for error in (off, -off):
+            text = f"{title} {name(form)}, {many} without a gap, far end {100 * error:+.2f} %"
+            await both(port, point, text, [some(rng, form, many)], given(some(rng, form, many)), tight=True, soft=soft, error=error, tape=k < 2 and text)
+        items = [item._replace(gap=rng.uniform(0, 6)) for item in given(some(rng, form, less))]
+        values = some(rng, form, less)
+        half = less // 2
+        await both(port, point, f"{title} {name(form)}, {less} with gaps", [values[:half], values[half:]], items, soft=soft,
+                   error=rng.uniform(-off, off), pause=6)  # fmt: skip
+        if k == len(forms) - 1 or k == 0 and baud > 5000:
+            rough = hurt(rng, form, 4 if baud < 5000 else 8)
+            values = some(rng, form, 4)
+            values[2:2] = [("break", rng.randrange(1, 40))]
+            await both(port, point, f"{title} {name(form)}, damages and breaks", [values], rough, soft=soft, error=rng.uniform(-off, off))
+
+
+# ---- Formats and rates -------------------------------------------------------------------------------
+
+@cocotb.test()
+@cocotb.parametrize(bits=[5, 6, 7, 8, 9])
+async def uart_formats(dut, bits):
+    """All 75, one after the other without a load."""
+    point, rng = Points(dut), draw(f"formats {bits}")
+    port = Port(dut, rng)
+    for form in rng.sample([f for f in FORMS if f.bits == bits], 15):
+        await port.change(form, 3e6)
+        text = f"1 {name(form)} at 3 Mbaud"
+        await both(port, point, text, [some(rng, form, 40)], given(some(rng, form, 40)), tight=True, tape=text)
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(baud=[9600, 115200, 1_000_000, 3_000_000])
+async def uart_rates(dut, baud):
+    point, rng = Points(dut), draw(f"rates {baud}")
+    await everything(Port(dut, rng), point, f"2 {baud} baud", rng, baud, 256, 24 if baud < 20_000 else 60)
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(case=[0, 1, 2, 3])
+async def uart_any_rate(dut, case):
+    """Rates that nobody chose, from 10 000 baud up. uart_slow and uart_classic have others below."""
+    point, rng = Points(dut), draw(f"any rate {case}")
+    baud = round(3e6 * (10_000 / 3e6) ** rng.uniform(case / 4, (case + 1) / 4))
+    await everything(Port(dut, rng), point, f"2 {baud} baud", rng, baud, 256 if baud > 100_000 else 100, 24)
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(baud=[300, 1200])
+async def uart_slow(dut, baud):
+    """Little content. uart_long has the 256 bytes."""
+    point, rng = Points(dut), draw(f"slow {baud}")
+    await everything(Port(dut, rng), point, f"2 {baud} baud", rng, baud, 6 if baud == 300 else 24, 4 if baud == 300 else 10)
+    point.end()
+
+
+@cocotb.test()
+async def uart_classic(dut):
+    """The usual rates between, some that are next to the 19200 where the host note changes its way, and random ones."""
+    point, rng = Points(dut), draw("classic")
+    port, shifts = Port(dut, rng), []
+    rates = [2400, 4800, 14400, 19199, 19200, 19201, 31250, 38400, 57600, 74880, 230400, 250000, 460800, 921600, 1_500_000, 2_000_000,
+             2_500_000, 2_999_999, *(round(3e6 * 0.001 ** rng.random()) for _ in range(12))]  # fmt: skip
+    for baud in rates:
+        form = rng.choice([f for f in FORMS if f.stop == 1])
+        await port.change(form, baud)
+        off = rng.choice((-1, 1)) * model.tolerance(form)
+        count = 12 if baud > 4000 else 10
+        heard = await both(port, point, f"2 {baud} baud {name(form)}, far end {100 * off:+.2f} %", [some(rng, form, count)],
+                           given(some(rng, form, count)), tight=True, error=off)  # fmt: skip
+        if heard and not WRONG:
+            with point(f"3 the rate of the chip at {baud} baud"):
+                frames = port.sent(heard)
+                real = model.speed(frames, baud) or 1e12 * sum(f.bits for f in frames[:-1]) / (frames[-1].ps - frames[0].ps)
+                shifts.append((100 * (real / baud - 1), baud))
+                need(abs(real / baud - 1) <= 0.01, f"{100 * (real / baud - 1):+.3f} % off")
+    if shifts:
+        dut._log.info(f"MEASURED the rate of the chip is from {min(shifts)} to {max(shifts)}, as (% off, baud)")
+    point.end()
+
+
+# ---- What the far end may do -------------------------------------------------------------------------
+
+@cocotb.test()
+@cocotb.parametrize(n=[6, 7, 8, 9, 10, 11])
+async def uart_tolerance(dut, n):
+    """The two ends of the tolerance, with 1 stop bit, where it is hardest."""
+    point, rng = Points(dut), draw(f"tolerance {n}")
+    port, forms = Port(dut, rng), [f for f in FORMS if model.before(f) == n and f.stop == 1]
+    for baud, count in ((3e6, 200), (2.7e6, 100), (1e6, 200), (rng.uniform(1.5e5, 2.9e6), 200), (115200, 40)):
+        for form in rng.sample(forms, min(len(forms), 3)):
+            await port.change(form, baud)
+            for error in (model.tolerance(form), -model.tolerance(form)):
+                await both(port, point, f"4 n={n} {name(form)} at {baud:.0f} baud, far end {100 * error:+.2f} %", [some(rng, form, count)],
+                           given(some(rng, form, count)), error=error)  # fmt: skip
+    point.end()
+
+
+async def edge(port, rng, sign, count, step=0.0025):
+    """How far the far end may be off without an error, in steps: from what the sheet asks outwards, or inwards if that is wrong."""
+    async def right(k):
+        items = given(some(rng, port.form, count))
+        try:
+            heard = await port.duplex([], items, sign * k * step)
+            same(heard.got, heard.want)
+            return True
+        except Wrong:
+            await port.change(port.form, port.baud)
+            return False
+
+    k = int(model.tolerance(port.form) / step)
+    if await right(k):
+        while k < 60 and await right(k + 1):
+            k += 1
+        return sign * k * step
+    while k and not await right(k - 1):
+        k -= 1
+    return sign * max(0, k - 1) * step
+
+
+@cocotb.test()
+@cocotb.parametrize(case=[0, 1, 2, 3])
+async def uart_limits(dut, case):
+    """The true limits of point 4, measured in steps of 0.25 %."""
+    point, rng = Points(dut), draw(f"limits {case}")
+    port = Port(dut, rng)
+    by_bits = [Format(5, "none", 1), Format(6, "none", 1), Format(7, "none", 1), N81, Format(8, "even", 1), Format(9, "odd", 1)]
+    for form, baud, count in ([(f, 3e6, 64) for f in by_bits], [(f, 1e6, 64) for f in by_bits], [(N81, 115200, 64), (Format(9, "odd", 1), 115200, 40)],
+                              [(N81, 19200, 24), (N81, 9600, 16)])[case]:  # fmt: skip
+        await port.change(form, baud)
+        ends = [await edge(port, rng, sign, count) for sign in (-1, 1)]
+        want = model.tolerance(form)
+        dut._log.info(f"MEASURED {name(form)} at {baud:.0f} baud: {count} bytes are right from {100 * ends[0]:+.2f} to {100 * ends[1]:+.2f} %, "
+                      f"{100 * want:.2f} are asked")  # fmt: skip
+        with point(f"4 the true limit of {name(form)} at {baud:.0f} baud"):
+            need(min(-ends[0], ends[1]) >= want - 0.0025, f"right only from {100 * ends[0]:+.2f} to {100 * ends[1]:+.2f} %")
+        if case == 0 and form == N81:
+            with point("note: the first errors of 8N1 at 3 Mbaud are at -4.5 and +5 %"):
+                need(ends[0] <= -0.04 and ends[1] >= 0.045, f"right only from {100 * ends[0]:+.2f} to {100 * ends[1]:+.2f} %")
+    point.end()
+
+
+@cocotb.test()
+async def uart_duplex(dut):
+    """Points 5 and 6 with more bytes than the ring has, while the host reads it."""
+    point, rng = Points(dut), draw("duplex")
+    port = Port(dut, rng)
+    for form, baud in ((N81, 3e6), (Format(5, "none", 1), 3e6), (rng.choice(FORMS), 3e6), (rng.choice(FORMS), rng.uniform(5e5, 3e6))):
+        await port.change(form, baud)
+        for _ in range(2):
+            error = rng.uniform(-1, 1) * model.tolerance(form)
+            await both(port, point, f"6 {name(form)} at {baud:.0f} baud, 512 each way without a gap, far end {100 * error:+.2f} %",
+                       [some(rng, form, 512)], given(some(rng, form, 700)), tight=True, error=error, tape="duplex")  # fmt: skip
+    point.end()
+
+
+@cocotb.test()
+async def uart_gaps(dut):
+    """Point 5 and the second half of 6: blocks and bytes at any moment."""
+    point, rng = Points(dut), draw("gaps")
+    port = Port(dut, rng)
+    for baud in (3e6, 3e6, 3e6, 1e6, rng.uniform(2e5, 3e6), 115200):
+        form = rng.choice(FORMS)
+        await port.change(form, baud)
+        count = 60 if baud < 2e5 else 200
+        blocks = []
+        while sum(map(len, blocks)) < count:
+            blocks.append(some(rng, form, 6)[rng.randrange(6) :] + [rng.randrange(1 << form.bits) for _ in range(rng.choice((0, 0, 1, 5, 30)))])
+        items = [item._replace(gap=rng.choice((0, rng.uniform(0, 1), rng.uniform(0, 3), rng.uniform(0, 40)))) for item in given(some(rng, form, count))]
+        error = rng.uniform(-1, 1) * model.tolerance(form)
+        await both(port, point, f"5 {name(form)} at {baud:.0f} baud, {len(blocks)} blocks and {count} bytes at any moment, far end {100 * error:+.2f} %",
+                   blocks, items, error=error, pause=20, tape="gaps")  # fmt: skip
+    point.end()
+
+
+# ---- Damages, breaks, glitches -----------------------------------------------------------------------
+
+@cocotb.test()
+@cocotb.parametrize(bits=[5, 6, 7, 8, 9])
+async def uart_damage(dut, bits):
+    """Point 7 in every format, at 3 Mbaud and at another rate."""
+    point, rng = Points(dut), draw(f"damage {bits}")
+    port = Port(dut, rng)
+    for form in [f for f in FORMS if f.bits == bits]:
+        for baud in (3e6, 3e6 * 0.03 ** rng.random()):
+            await port.change(form, baud)
+            items = hurt(rng, form, 12)
+            text = f"7 {name(form)} at {baud:.0f} baud, damages"
+            await both(port, point, text, [some(rng, form, 6)], items, error=rng.uniform(-1, 1) * model.tolerance(form))
+            plain = [item for item in hurt(rng, form, 6) if item.kind != "glitch"]
+            await both(port, point, text + " for sigrok", [], plain, tape=text)
+    point.end()
+
+
+@cocotb.test()
+async def uart_break_length(dut):
+    """7 c: told once, however long it is. A zero with a low stop bit and nothing more is a break too, as the sheet has it."""
+    point, rng = Points(dut), draw("long break")
+    port = Port(dut, rng)
+    for form, baud in ((N81, 3e6), (Format(9, "odd", 2), 1e6), (rng.choice(FORMS), 115200)):
+        await port.change(form, baud)
+        for long in (model.before(form) + 1.1, 100, 1000 if baud > 5e5 else 200, 5000 if baud > 5e5 else 300):
+            items = [*given(some(rng, form, 2)), Item("break", long, 1), *given(some(rng, form, 3))]
+            await both(port, point, f"7 c {name(form)} at {baud:.0f} baud, a break of {long:.1f} bits", [], items)
+    await port.change(Format(8, "even", 1), 3e6)
+    items = [Item("parity", rng.randrange(256)) if k & 1 else Item("byte", rng.randrange(256)) for k in range(20)]
+    await both(port, point, "beyond: the next byte directly after the stop bit of a parity error", [], items, soft=True)
+    point.end()
+
+
+@cocotb.test()
+async def uart_glitch(dut):
+    """Point 8, and the widest low pulse that is no start."""
+    point, rng = Points(dut), draw("glitch")
+    port = Port(dut, rng)
+    for baud in (3e6, 1e6, 115200, rng.uniform(2e4, 3e6), 9600):
+        form = rng.choice(FORMS)
+        await port.change(form, baud)
+        items = given(some(rng, form, 1))
+        for k in range(12 if baud < 2e4 else 60):
+            items[-1] = items[-1]._replace(gap=rng.choice((0, 1, rng.uniform(0, 5))))
+            items += [Item("glitch", rng.choice((0.25, 0.24, rng.uniform(0.01, 0.25))), rng.choice((1, rng.uniform(1, 12)))), *given([rng.randrange(1 << form.bits)])]
+        await both(port, point, f"8 {name(form)} at {baud:.0f} baud, pulses of up to 1/4 bit", [some(rng, form, 6)], items)
+    for baud in (3e6, 1e6, 115200):
+        await port.change(N81, baud)
+        width = 0
+        for k in range(26, 100, 2):
+            items = [i for v in some(rng, N81, 8) for i in (Item("byte", v, 2), Item("glitch", k / 100, 12))] + given([0x5A])
+            try:
+                heard = await port.duplex([], items)
+                same(heard.got, heard.want)
+            except Wrong:
+                break
+            width = k
+        dut._log.info(f"MEASURED at {baud:.0f} baud a low pulse of up to {width or 25} % of a bit is no start")
+        port.sick = True
+    point.end()
+
+
+@cocotb.test()
+async def uart_break_out(dut):
+    """Point 9."""
+    point, rng = Points(dut), draw("break out")
+    port = Port(dut, rng)
+    for form, baud in ((N81, 3e6), (Format(5, "none", 1.5), 1e6), (Format(9, "odd", 2), 3e6), (rng.choice(FORMS), rng.uniform(3e4, 3e6)), (N81, 9600)):
+        await port.change(form, baud)
+        n, first, frames = model.before(form), some(rng, form, 3), None
+        lengths = [1, n + 1, n + 2, n + 3, 33, rng.randrange(1, 100), *([300, 1000] if baud > 1e5 else [])]
+        values = [*first]
+        for long in lengths:
+            values += [("break", long), rng.randrange(1 << form.bits)]
+        heard = await both(port, point, f"9 {name(form)} at {baud:.0f} baud, breaks between bytes", [values], given(some(rng, form, 5)), tape="break")
+        if heard:
+            with point(f"9 {name(form)} at {baud:.0f} baud, the length of each break"):
+                frames = port.sent(heard)
+                real = [frame.bits for frame in frames if frame.kind == "break"]
+                dut._log.info(f"MEASURED breaks at {baud:.0f} baud, as (asked, sent) in bits: {[(a, round(b, 2)) for a, b in zip(lengths, real)]}")
+                for long, bits in zip(lengths, real):
+                    need(bits >= 0.99 * max(long, n + 2), f"a break of {bits:.2f} bits, {long} were asked and a frame and one bit are {n + 2}")
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(bits=[5, 6, 7, 8, 9])
+async def uart_values(dut, bits):
+    """Point 10: every value there is, both ways."""
+    point, rng = Points(dut), draw(f"values {bits}")
+    port = Port(dut, rng)
+    for form in rng.sample([f for f in FORMS if f.bits == bits], 3):
+        await port.change(form, 3e6)
+        ways = [rng.sample(range(1 << bits), 1 << bits) for _ in range(2)]
+        await both(port, point, f"10 {name(form)}, all {1 << bits} values", [ways[0]], given(ways[1]), tape="values")
+    point.end()
+
+
+# ---- The host ----------------------------------------------------------------------------------------
+
+@cocotb.test()
+async def uart_late(dut):
+    """Point 11: 256 words may wait. With more, the host finds out, and after that all goes on."""
+    point, rng = Points(dut), draw("late")
+    port = Port(dut, rng)
+    await port.open(N81, 3e6)
+    for turn in range(2):
+        with point(f"11 the ring keeps 256 words, turn {turn}"):
+            heard = await port.duplex([], given(some(rng, N81, 256)), read=False)
+            same(heard.got, heard.want)
+        for count in (257, 300, 511, 512, 513, 700):
+            with point(f"11 {count} words without a read, turn {turn}"):
+                try:
+                    await port.duplex([], given(some(rng, N81, count)), read=False)
+                except Overrun as why:
+                    need(f" {count} words" in str(why), f"the count is wrong: {why}")
+                else:
+                    raise Wrong("the host did not find out")
+            port.consumer = (await port.chip.read(DATA, RX + 61))[0]        # the host starts again at the end of the ring
+            port.sick = False
+            with point(f"11 the bytes after {count} words without a read, turn {turn}"):
+                heard = await port.duplex([], given(some(rng, N81, 40)))
+                same(heard.got, heard.want)
+    point.end()
+
+
+@cocotb.test()
+async def uart_change(dut):
+    """Point 12. The wire has to stay high while the host changes the rate, or the far end hears a start."""
+    point, rng = Points(dut), draw("change")
+    port = Port(dut, rng)
+    await port.open(N81, 115200)
+    for turn in range(16):
+        form, baud = rng.choice(FORMS), rng.choice((9600, 115200, 3e6, 3e6 * 0.01 ** rng.random()))
+        record = Record((dut.uo_out,), lambda: port.out(2))
+        await port.change(form, baud)
+        wire = record.stop()
+        text = f"12 change {turn} to {name(form)} at {baud:.0f} baud"
+        with point(f"{text}, the wire"):
+            same([level for _, level in wire], [1])
+        count = 6 if baud < 2e4 else 30
+        await both(port, point, text, [some(rng, form, count)], given(some(rng, form, count)))
+    point.end()
+
+
+@cocotb.test()
+async def uart_note(dut):
+    """What the host note says in numbers."""
+    point, rng = Points(dut), draw("note")
+    port = Port(dut, rng)
+    await port.open(N81, 3e6)
+    with point("note: 55, 79 and 7 words of program"):
+        same([*port.size, port.chip.top - sum(port.size)], [55, 79, 7])
+    for error in (0.03289, -0.03289):
+        await both(port, point, f"note: 256 frames of 8N1 both ways, far end {100 * error:+.3f} %", [some(rng, N81, 256)], given(some(rng, N81, 256)),
+                   tight=True, error=error)  # fmt: skip
+    zero = [*given([1, 2]), Item("break", 10, 2), *given([3])]
+    with point("note: a zero with a low stop bit is told as a break"):
+        trace = [(t, v) for t, v in model.wave(N81, 3e6, [*given([1, 2]), Item("break", 10.01, 2), *given([3])], 0, 0)]
+        start = ps() + US
+        await port.play([(start + t, v) for t, v in trace])
+        await port.rest(ps() + 30 * US)
+        same(port.told(), model.told(zero))
+    for form in (Format(5, "none", 1), Format(9, "odd", 1)):
+        await port.change(form, 4.5e6)
+        for error in (model.tolerance(form, 3 / 16), -model.tolerance(form, 3 / 16)):
+            await both(port, point, f"note: {name(form)} at 4.5 Mbaud, far end {100 * error:+.2f} %", [some(rng, form, 100)], given(some(rng, form, 100)), error=error)
+    await port.open(N81, 3e6, flow=True)
+    with point("note: with flow control 74, 88 and 7 words of program"):
+        same([*port.size, port.chip.top - sum(port.size)], [74, 88, 7])
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(baud=[3_250_000, 3_500_000, 4_000_000, 4_500_000, 5_000_000, 5_500_000, 6_000_000])
+async def uart_ceiling(dut, baud):
+    """The highest rate of point 2. Above 3 Mbaud the sheet asks for 3/16 bit. No test fails here, the numbers are told."""
+    point, rng = Points(dut), draw(f"ceiling {baud}")
+    await everything(Port(dut, rng), point, f"beyond: {baud} baud", rng, baud, 100, 40, eye=3 / 16, soft=True)
+    point.end()
+
+
+# ---- Flow control ------------------------------------------------------------------------------------
+
+def held(frames, cts, form, baud):
+    """Point 14 as the sheet has it: CTS# that went high before the middle of the last stop bit of a frame, and is high still,
+    keeps the next frame back. After a longer silence a whole frame of CTS# high does it. Gives the longest time, in bits,
+    that a frame began after CTS# went high."""
+    bit, longest = 1e12 / baud, 0.0
+    for last, frame in zip([None, *frames], frames):
+        k = bisect_right(cts, (frame.ps, 9)) - 1
+        if k < 0 or not cts[k][1]:
+            continue
+        rose = cts[k][0]
+        need(last is None or rose >= last.ps + (last.bits - 0.5) * bit, f"a frame begins, and CTS# went high {(frame.ps - rose) / bit:.2f} bits "
+             "before it, before the middle of the last stop bit")  # fmt: skip
+        need(frame.ps - rose < frame.bits * bit, f"a frame begins {(frame.ps - rose) / bit:.2f} bits after CTS# went high")
+        longest = max(longest, (frame.ps - rose) / bit)
+    return longest
+
+
+@cocotb.test()
+@cocotb.parametrize(baud=[115_200, 1_000_000, 3_000_000])
+async def uart_cts(dut, baud):
+    point, rng = Points(dut), draw(f"cts {baud}")
+    port = Port(dut, rng)
+    for form in (N81, rng.choice(FORMS)):
+        await port.open(form, baud, flow=True)
+        bit, cts, count = port.bit, [(ps(), 0)], 40 if baud < 2e5 else 200
+
+        def turn(level):
+            port.drive(1, level)
+            cts.append((ps(), level))
+
+        async def far():
+            turn(1)
+            await Timer(round(100 * bit), "ps")
+            turn(0)
+            while True:
+                for level in (1, 0):
+                    await Timer(round(rng.choice((rng.uniform(0.1, 3), rng.uniform(1, 30), rng.uniform(1, 90))) * bit), "ps")
+                    turn(level)
+
+        hand = cocotb.start_soon(far())
+        await Timer(1, "us")
+        with point(f"14 {name(form)} at {baud} baud, {count} bytes while CTS# goes up and down"):
+            try:
+                heard = await cts_run(port, some(rng, form, count), given(some(rng, form, count)))
+            finally:
+                hand.cancel()
+                turn(0)
+            frames = port.sent(heard)
+            longest = held(frames, cts, form, baud)
+            lows = [(a, b) for (a, level), (b, _) in zip(cts, cts[1:]) if not level]
+            waits = [next((f.ps - a for f in frames if a < f.ps < b), 0) for a, b in lows]
+            dut._log.info(f"MEASURED at {baud} baud a frame began at most {longest:.2f} bits after CTS# went high, and at most {max(waits) / bit:.2f} bits after it went low")
+            same(heard.got, heard.want)
+    point.end()
+
+
+async def cts_run(port, values, items):
+    """A block may take much longer here."""
+    port.length = 0
+    ask = port.ask
+
+    async def patient(address, count, read=True):
+        port.length = 20 * count
+        await ask(address, count, read)
+
+    port.ask = patient
+    try:
+        return await port.duplex([values], items, tape=None)
+    finally:
+        port.ask = ask
+
+
+class Far:
+    """A far end that obeys RTS# of the chip. `extra` frames follow the one that has begun."""
+
+    def __init__(self, port, items, error, extra):
+        self.port, self.dut = port, port.dut
+        self.talker = model.Talker(port.form, port.baud, items, error, ps() + round(3 * port.bit), extra)
+        self.rts = Record((self.dut.uo_out,), lambda: port.out(3))
+        self.task = cocotb.start_soon(self.run())
+
+    async def run(self):
+        while not self.talker.done:
+            self.port.drive(0, self.talker.step(ps(), self.port.out(3)))
+            due = self.talker.due
+            if due is None:
+                if self.talker.done:
+                    return
+                await self.dut.uo_out.value_change
+            elif due > ps():
+                await First(self.dut.uo_out.value_change, Timer(due - ps(), "ps"))
+
+    def stop(self):
+        self.task.cancel()
+        self.port.drive(0, 1)
+        return self.rts.stop()
+
+
+async def credit(port):
+    """Tells the chip that the host has read. TX is idle, as the host note asks."""
+    await port.chip.write(DATA, RX + 63, [port.consumer + 254 & 0xFFFF])
+    await port.chip.send(0, 0xFFFF)
+
+
+@cocotb.test()
+@cocotb.parametrize(baud=[115_200, 1_000_000, 3_000_000], extra=[0, 1])
+async def uart_rts(dut, baud, extra):
+    """The host does not read for any time, up to several rings. Between that it sends blocks, when the sender is idle."""
+    point, rng = Points(dut), draw(f"rts {baud} {extra}")
+    port = Port(dut, rng)
+    form = N81 if baud == 3e6 else rng.choice(FORMS)
+    await port.open(form, baud, flow=True)
+    count = 600 if baud < 2e5 else 1200
+    with point(f"15 RTS# is low when the chip can take bytes, {baud} baud"):
+        same(port.out(3), 0)
+    items = given(some(rng, form, count))
+    far = Far(port, items, rng.uniform(-1, 1) * model.tolerance(form), extra)
+    record, asked, stops = Record((dut.uo_out,), lambda: port.out(2)), [], 0
+    with point(f"15 {name(form)} at {baud} baud, {count} bytes to a host that stops, {extra} more after RTS#"):
+        try:
+            end = ps() + 6 * (count + 600) * port.frame
+            while len(port.old) < count:
+                need(ps() < end, f"{len(port.old)} of {count} bytes came, RTS# is {port.out(3)}")
+                if rng.random() < 0.4:
+                    await Timer(round(rng.uniform(0, 600) * port.frame), "ps")
+                    stops += 1
+                else:
+                    await Timer(round(port.frame), "ps")
+                if await port.drain():
+                    await credit(port)
+                if rng.random() < 0.3:
+                    values = some(rng, form, 6)
+                    port.length = 30
+                    await port.chip.write(DATA, WORDS, [program.frame(v, form.bits, form.parity, form.stop) for v in values])
+                    await port.ask(WORDS, 6, read=False)
+                    asked += [("byte", v) for v in values]
+            await Timer(round(3 * port.frame + 20 * US), "ps")
+            await port.drain()
+        finally:
+            rts, wire, end = far.stop(), record.stop(), ps()
+        ups = sum(level for _, level in rts)
+        dut._log.info(f"MEASURED the host stopped {stops} times and RTS# went high {ups} times")
+        same(port.told(), model.told(items))
+        need(ups, "RTS# never went high")
+        same(rts[-1][1], 0)
+        port.sent(Heard(wire, end, asked, None, None))
+    point.end()
+
+
+@cocotb.test()
+async def uart_rts_full(dut):
+    """RTS# in single steps: it goes high in time, stays high while nobody reads, and goes low when there is room, also while
+    CTS# holds a block of the sender."""
+    point, rng = Points(dut), draw("rts full")
+    port = Port(dut, rng)
+    await port.open(N81, 3e6, flow=True)
+    items = given(some(rng, N81, 700))
+    far, waiting, more = Far(port, items, 0.0, 1), 0, 0
+    with point("15 RTS# goes high while the host does not read, and stays high"):
+        await Timer(round(400 * port.frame), "ps")
+        up = [t for t, level in far.rts.trace if level]
+        same(len(up), 1)
+        same(port.out(3), 1)
+    with point("15 what came until then is not lost"):
+        waiting = await port.drain()
+        dut._log.info(f"MEASURED {waiting} bytes were in the ring when the far end had stopped")
+        same(port.told(), model.told(items[:waiting]))
+    with point("15 RTS# goes low again when there is room"):
+        await credit(port)
+        await Timer(20, "us")
+        same(port.out(3), 0)
+    with point("15 RTS# goes low again when there is room, while CTS# holds the sender"):
+        port.drive(1, 1)
+        await Timer(10, "us")
+        await port.chip.write(DATA, WORDS, [program.frame(v, 8, "none", 1) for v in range(8)])
+        await port.chip.write(MAILBOX, 0, [WORDS, 8])
+        await Timer(round(400 * port.frame), "ps")
+        same(port.out(3), 1)
+        more = await port.drain()
+        same(port.told(), model.told(items[waiting : waiting + more]))
+        end = ps() + 2 * MS
+        while ps() < end and port.out(3) and not (await port.chip.status())["out"] & 1:      # the host note: only when TX is idle
+            await Timer(20, "us")
+        need(not port.out(3), "2 ms after the host read all, RTS# is still high: the host note lets the host tell it only when the sender is idle")
+    with point("15 nothing is lost after CTS# goes low again"):
+        port.drive(1, 0)
+        same(await answer(port.chip, 0, 2 * MS), WORDS + 8)
+        got = waiting + more
+        end = ps() + 10 * MS
+        while got < len(items) and ps() < end:
+            if port.out(3):
+                await credit(port)
+            got += await port.drain()
+        same(port.told(), model.told(items[waiting + more :]))
+    far.stop()
+    point.end()
+
+
+# ---- Long and short ----------------------------------------------------------------------------------
+
+@long_test()
+@cocotb.parametrize(baud=[1200, 300])
+async def uart_long(dut, baud):
+    """Point 6 at the slowest rates: 300 baud are 9 s of the wire."""
+    point, rng = Points(dut), draw(f"long {baud}")
+    port = Port(dut, rng)
+    await port.open(N81, baud)
+    error = rng.choice((-1, 1)) * model.tolerance(N81)
+    await both(port, point, f"6 {baud} baud, 256 bytes without a gap, far end {100 * error:+.2f} %", [some(rng, N81, 256)], given(some(rng, N81, 256)),
+               tight=True, error=error)  # fmt: skip
+    point.end()
+
+
+@long_test()
+async def uart_long_count(dut):
+    """More than 65536 bytes each way: the count of the ring goes over its end."""
+    point, rng = Points(dut), draw("long count")
+    port = Port(dut, rng)
+    await port.open(N81, 3e6)
+    await both(port, point, "6 66 000 bytes each way", [some(rng, N81, 512)], given(some(rng, N81, 66_000)), error=0.02, repeat=129)
+    point.end()
+
+
+@cocotb.test()
+async def uart_gates(dut):
+    """The short version for the gates: a little of all points without flow control."""
+    point, rng = Points(dut), draw("gates")
+    port = Port(dut, rng)
+    for form, baud, count in ((N81, 3e6, 24), (rng.choice([f for f in FORMS if f.parity in ("even", "odd") and f.stop > 1]), 3e6, 10),
+                              (Format(9, "none", 1), 1e6, 6), (Format(5, "mark", 1), 115200, 3)):  # fmt: skip
+        await port.change(form, baud)
+        off = rng.choice((-1, 1)) * model.tolerance(form)
+        await both(port, point, f"2 {name(form)} at {baud:.0f} baud, far end {100 * off:+.2f} %", [some(rng, form, count)], given(some(rng, form, count)),
+                   tight=True, error=off, tape="gates")  # fmt: skip
+        if baud == 3e6:
+            values = some(rng, form, 4)
+            values[2:2] = [("break", 15)]
+            await both(port, point, f"7 {name(form)} at {baud:.0f} baud, damages and breaks", [values], hurt(rng, form, 5))
+    point.end()
+
+
+@cocotb.test()
+async def uart_gates_flow(dut):
+    """The short version for the gates with CTS# and RTS#."""
+    point, rng = Points(dut), draw("gates flow")
+    port = Port(dut, rng)
+    await port.open(N81, 3e6, flow=True)
+    items = given(some(rng, N81, 300))
+    far = Far(port, items, -0.03, 1)
+    record, cts = Record((dut.uo_out,), lambda: port.out(2)), [(ps(), 0)]
+    values = some(rng, N81, 24)
+    await port.chip.write(DATA, WORDS, [program.frame(v, 8, "none", 1) for v in values])
+    await port.chip.write(MAILBOX, 0, [WORDS, 24])
+    for level in (1, 0, 1, 0):
+        await Timer(rng.randrange(5 * US, 30 * US), "ps")
+        port.drive(1, level)
+        cts.append((ps(), level))
+    with point("14 24 bytes while CTS# goes up and down"):
+        same(await answer(port.chip, 0, MS), WORDS + 24)
+        await Timer(10, "us")
+        end = ps()
+        held(port.sent(Heard(record.stop(), end, [("byte", v) for v in values], None, None)), cts, N81, 3e6)
+    with point("15 300 bytes to a host that begins to read when RTS# is high"):
+        end = ps() + 2 * MS
+        while not port.out(3):
+            need(ps() < end, "RTS# does not go high")
+            await Timer(5, "us")
+        await Timer(20, "us")
+        await port.drain()
+        await credit(port)
+        await Timer(20, "us")
+        same(port.out(3), 0)
+        while len(port.old) < 300 and ps() < end + MS:
+            await port.drain()
+        same(port.told(), model.told(items))
+    far.stop()
+    point.end()
