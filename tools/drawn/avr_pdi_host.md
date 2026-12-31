@@ -33,13 +33,17 @@ Both voices use the same drawings. Thread 1 clocks continuously during
 the script. Thread 0 drives, checks echoes and receives replies.
 Allow 50 us (150 us below 25 kHz), then send any word to box 0.
 Enable and 16 high bits are automatic. The programmer releases DATA
-after each frame or BREAK.
+after each frame. After 12 zeros of BREAK it drives one high bit
+before releasing, so even a keeper holding zero sees the end.
 Allow extra idle clocks between outgoing bytes. Read box 0 after
-completion (0 normal, 1 echo mismatch and abort).
+completion (0 normal, 1 echo mismatch and abort, 2 missing reply and
+abort).
 Each RX token at index i becomes the reply byte at DATA 256+i, with
-bit 8 set on bad parity or either bad stop. Clock continues through
-arbitrary target idle bits. No timeout if there is no reply. A malformed
-reply does not cancel the rest of the script. Restart after completion.
+bit 8 set on bad parity or either bad stop. The clock continues while waiting.
+The first reply gets up to 8.53 ms waiting for DATA low, then 8.53 ms
+to finish, enough for a guard of 128 at 10 kHz. A subsequent byte
+gets one 8.53 ms window. Ignore unfinished RX words after abort.
+A malformed reply does not cancel the rest of the script. Restart after completion.
 p.programmer(script, broken=True) should violate frame parity.
 
 ## Target
@@ -62,6 +66,7 @@ No NVM access protection, flash timing, actual MCU reset, invalid opcode
 handling or slow-clock disable. RESET reads back the reset status, CTRL
 holds only the guard field, KEY can set STATUS bit 1. Control and memory
 state survive BREAK. Reset the chip and reload to begin again.
+p.target(memory, broken=True) should violate reply parity.
 
 ## Clock limits
 

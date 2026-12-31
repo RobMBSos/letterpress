@@ -8,7 +8,6 @@ RAM window. No actual flash, fuses, processor reset or JTAG.
 
 from alphabet import PLAIN, rate, voice
 from programs import BEGIN
-from programs import BEGIN
 
 RX, BREAK, END = 256, 257, 258
 KEY = 0x1289AB45CDD888FF
@@ -136,12 +135,12 @@ next:   ld r0 r3
         shr r1 8
         br nonzero token
         ld r1 r0
-emit:   putl r1
+        putl r1
         wait pin 1 1
         wait pin 1 0
         spell 12 x
         say 2
-        addi r3 1
+sent:   addi r3 1
         ld r2 r3
         addi r2 -128
         addi r2 -128
@@ -159,7 +158,12 @@ token:  ldih r0 0
         addi r0 -1
         br nonzero finish
         ldi r1 0
-        jmp emit
+        putl r1
+        wait pin 1 1
+        wait pin 1 0
+        spell 12 x
+        say 3 2         ; drive the keeper high before release
+        jmp sent
 
 answer: wait voice
         ldi r0 1
@@ -169,8 +173,19 @@ answer: wait voice
         cfg r0 49
         hunt 1 0
         read 11
-listen: hunt 1 0
+; The first guard can take 12.8 ms at 10 kHz. Give it a timed
+; wait of 32000 ticks, then a second window for the voice.
+        ldi r0 0
+        ldih r0 125
+        timer set r0
+        wait pin 0 0 timer
+listen: ldi r0 0
+        ldih r0 125
+        timer set r0 watch
+        hunt 1 0
         geth r1 pop
+        br bad timeout
+        timer set r0
         read 11         ; may be back to back, cancel on a change of direction
         shr r1 5
         mov r0 r1
@@ -197,6 +212,8 @@ falling:ldi r0 2
         cfg r0 49
         ret
 
+timeout:ldi r0 2
+        jmp report
 finish: ldi r0 0
         jmp report
 clash:  ldi r0 1
@@ -214,8 +231,14 @@ def target(memory, broken=False, hz=125_000):
     state[24:32] = KEY.to_bytes(8, "little")
     receiver = voice(1, [("0", "x"), ("1", "x")], PLAIN, ticks="rise",
                      tick_pin=1, track=False, most=0, hear=(0, 15))
-    image = frames(broken) + state + receiver
-    return image + [0] * (512 - len(image)) + list(memory), "BASE = 320\n" + BEGIN + TARGET + WIRE
+    image = frames(False) + state + receiver
+    wire = WIRE
+    if broken:
+        wire = wire.replace("send:   ld r1 r0", """send:   ld r1 r0
+        ldi r2 0
+        ldih r2 2
+        xor r1 r2""")
+    return image + [0] * (512 - len(image)) + list(memory), "BASE = 320\n" + BEGIN + TARGET + wire
 
 
 # r3 points to DATA 256. Offsets 0..3 pointer, 4..6 control registers,

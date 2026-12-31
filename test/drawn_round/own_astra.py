@@ -574,6 +574,11 @@ async def pdi_programmer(dut):
     wire.append((pdi.BREAK, None))
     script.extend([0xc2, 5])
     wire += [(0xc2, None), (5, None)]
+    if os.getenv("PDI_GUARD"):
+        cases = cases[:1]
+        script = [0x82, pdi.RX]
+        wire = [(0x82, None), (None, 128), (None, pdi_frame(0)), (None, 1)]
+        replies = {1: 0}
     chip = await start(dut)
     image, clock, programs = pdi.programmer(script, hz=hz)
     await chip.write(DATA, 0, image)
@@ -581,7 +586,7 @@ async def pdi_programmer(dut):
     for i, source in enumerate(programs):
         await chip.load(i, source)
     await chip.run(3)
-    await delay(50 * US)
+    await delay((150 if hz < 25_000 else 50) * US)
     monitoring = cocotb.start_soon(stable_high(dut))
     armed = []
     monitor = cocotb.start_soon(observe(dut.uio_oe, 1, armed))
@@ -622,19 +627,38 @@ async def pdi_programmer(dut):
             for i, b in enumerate([0] * 12 if value == pdi.BREAK else pdi_frame(value)):
                 await bit(b, start=i == 0)
             if value == pdi.BREAK:
-                await bit(None)
+                # A bus keeper holds the last zero until driven high.
+                dut.pull.value = 254
+                await bit(1)
+                dut.pull.value = 255
         elif isinstance(response, int):
             for _ in range(response):
                 await bit(None)
         else:
             for b in response:
                 await bit(None, b)
-    assert await chip.receive(0, 10) == 0
+    assert await chip.receive(0, 100 if hz < 25_000 else 10) == 0
     monitoring.cancel()
     got = await chip.read(DATA, 256, len(script))
     assert all(got[i] == b for i, b in replies.items()), [(i, got[i], b) for i, b in replies.items() if got[i] != b]
     dut._log.info(f"PDI programmer {hz} Hz, {chip.top} words, {len(cases)} instructions, {len(replies)} reply bytes, "
-                  f"{len(last)} clocks, parity and both stops, single/double BREAK")
+                  f"{len(last)} clocks")
+
+
+@cocotb.test()
+async def pdi_silent(dut):
+    chip = await start(dut)
+    image, clock, programs = pdi.programmer([0x82, pdi.RX])
+    await chip.write(DATA, 0, image)
+    await chip.write(DATA, 960, clock)
+    for i, program in enumerate(programs):
+        await chip.load(i, program)
+    await chip.run(3)
+    await delay(50 * US)
+    await chip.send(0, 0)
+    await delay(18_000 * US)
+    assert await chip.receive(0, 5) == 2
+    assert not int(dut.uio_oe.value) & 1
 
 
 @cocotb.test()
