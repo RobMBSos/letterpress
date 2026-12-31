@@ -577,6 +577,7 @@ class Sigrok(Case):
         for mode in (0, 3):
             flash = Flash(rng=rng, hurry=40)
             orders, *_ = flash_orders(rng, mode, flash, 200 * NS)
+            orders += [orders[0]._replace(words=words) for words in ([0xFF, 0x95, 0x06], [0x11, 0x06, 0x04], [0xA5, 0x9F, 1, 2], [0xFF, 0x04], [0xA5, 0x11, 0xFF])]
             wires = spi.play(orders)
             miso = spi.meet(flash, wires)
             answers = [spi.words_of([bit or 0 for bit in bits], Shape(0)) for bits in spi.listen(wires, miso, orders)]
@@ -615,7 +616,7 @@ class Sigrok(Case):
     def test_flash(self):
         for mode, want in self.flash.items():
             self.assertEqual(spi.shown(self.lines(f"flash_{mode}")), want)
-            self.assertEqual(len(want), 19)
+            self.assertEqual(len(want), 19 + 6)                     # 6 from the orders with unknown commands
 
 
 if __name__ == "__main__":

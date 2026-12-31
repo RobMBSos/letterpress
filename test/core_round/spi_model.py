@@ -466,15 +466,24 @@ def spi_options(shape):
 
 
 
+KNOWN = bytes.fromhex("01 02 03 04 05 06 0b 20 2b 2f 35 60 70 80 82 85 90 9f ab ad b1 b9 bb c1 c7 d7 d8 ef")     # of the decoder `spiflash`
+
+
 def printed(orders, answers):
     """What the decoder `spiflash` prints for 8 bit words, without the lines that only name a byte. answers: the words on MISO.
-    It names the maker but not the device after 9Fh, and shows a zero where nobody drives."""
+    It names the maker but not the device after 9Fh, and shows a zero where nobody drives. After a command that it does not know it takes
+    the next byte for a command, inside of the same select, which a memory does not. And it tells 06h and 04h again for each byte after them."""
     out = []
     for order, back in zip(orders, answers):
-        words, back = order.words, [word or 0 for word in back]
+        first = next((k for k, word in enumerate(order.words) if word in KNOWN), None)
+        if first is None:
+            continue
+        words, back = order.words[first:], [word or 0 for word in back[first:]]
         name, address = words[0], sum(w << 16 - 8 * k for k, w in enumerate(words[1:4]))
-        if name in (0x06, 0x04) and len(words) == 1:
-            out.append("Command: Write enable (WREN)" if name == 6 else "Command: Write disable (WRDI)")
+        if name in (0x06, 0x04):
+            out += ["Command: Write enable (WREN)" if name == 6 else "Command: Write disable (WRDI)"] * len(words)
+        elif name == 0x9F and len(words) < 4:
+            out += [f"{what}: 0x{word:02x}" for what, word in zip(("Manufacturer ID", "Memory type"), back[1 : len(words)])]
         elif name in (0x9F, 0x90) and len(words) >= (4 if name == 0x9F else 6):
             out.append(f"Manufacturer ID: 0x{back[1 if name == 0x9F else 4]:02x}")
             out += [f"Memory type: 0x{back[2]:02x}"] * (name == 0x9F) + [f"Device ID: 0x{back[3 if name == 0x9F else 5]:02x}"]
