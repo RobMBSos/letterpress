@@ -164,14 +164,20 @@ Earlier improvements sometimes reported a good frame where there was only a spik
 
 ### Two alphabets on the same bad wire
 
-[The article](ARTICLE.md) begins with the page: with 5 of 100 ticks turned over, letters that the page finds bring more bytes through than those of Manchester code. The page shows one throw of the dice. These are the first 200, in the order in which its button gives them. `node web/dice.mjs` repeats them in about 20 seconds, with the chip of the page and nothing to install but Node.
+The [page](https://robmbsos.github.io/letterpress/play.html) has a button that looks for stronger letters. This test starts it with the 0 and 1 of Manchester code and a flat start, and flips 5 of 100 ticks. **The start is ours.** Real 10BASE-T has no such letter.
+
+![The same text over the same bad wire with two sets of letters. 14 of 18 bytes arrive with the first set, all 18 with the second](stronger.svg)
+
+The page shows one throw of the dice. These are the first 200, in the order in which its button gives them. `node web/dice.mjs` repeats them in about 20 seconds, with the chip of the page and nothing to install but Node.
 
 | Letters | 0 and 1 differ in | Bytes right, of 3,600 | Refused | Accepted but wrong |
 |---|---|---|---|---|
-| Manchester | 12 ticks | 3,109 | 491 | 0 |
+| Manchester, with our start | 12 ticks | 3,109 | 491 | 0 |
 | Found by the page | 8 ticks | 3,523 | 74 | 3 |
 
-The page makes the two closest letters as different as it can. In Manchester code these are the start and a bit, with 6 ticks. The new letters all differ in 8, but 0 and 1 came closer. In each of the 3 wrong bytes one bit was taken for the other one, with 3 wrong ticks. A check sum would find that.
+A letter has 12 ticks here, six on each wire. The nearest letter is surely the right one while fewer than half of the ticks are wrong in which two letters differ. The 0 and 1 of Manchester differ in all 12, so alone they allow 5 wrong ticks. Our flat start is only 6 ticks from both, and that brings the limit for the three down to 2. The search makes the two closest letters as different as it can. The new letters all differ in 8, so the limit is 3, but 0 and 1 came closer. In each of the 3 wrong bytes one bit was taken for the other one, with 3 wrong ticks. A check sum would find that.
+
+**This does not say that the new letters are better than 10BASE-T.** The search counts ticks and knows nothing else. Its letters have pulses of one tick, and their high and low do not balance, so they could not pass the transformer of an Ethernet port. The test shows one thing: for these three letters the page finds a set with a larger smallest distance, and the chip takes it without a new gate. The 10BASE-T program for the chip has no such start. It compares 8 of the 12 ticks and allows 3 wrong ones.
 
 ### The picture of a wire
 
