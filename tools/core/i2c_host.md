@@ -78,7 +78,7 @@ The first byte of a write is the register, the others go to it and the ones afte
 - It answers to its own address only: no general call, no ten bit address.
 - It never holds SCL low for its own work. SDA moves at most 0.71 us after SCL fell. SCL has to be low for at least 575 ns when it is written and 725 ns when it is read, so 400 kHz is well inside and 1 MHz with its 500 ns is not.
 
-A second controller may hold SDA low where the chip lets it go. The chip looks at it in every one that it sends, in the acknowledge after the last byte of a read, before a repeated START, and in a STOP. In all of them it answers `LOST` and does not touch the wires again. For a STOP or a repeated START the number is that of the byte after the last one that was sent, for a read it is the last byte.
+A second controller may hold SDA low where the chip lets it go. The chip looks at it in every one that it sends, in the acknowledge after the last byte of a read, before a repeated START, and in a STOP. In the first three it answers `LOST` and does not touch the wires again. In a STOP it does so if SCL falls again while SDA is still low. If SDA rises late but SCL is still high, that is a complete STOP, and the answer is `OK`. For a STOP or a repeated START the number is that of the byte after the last one that was sent, for a read it is the last byte.
 
 ## What is not done
 
