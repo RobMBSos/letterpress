@@ -59,10 +59,7 @@ def config(baud, bits=8, kind="none", stops=1, tx=8, rx=8, broken=False):
     n = 1 + bits + (kind != "none")
     # Repeat each bit with non-consuming table rows. Longer periods give
     # fine resolution down to 300 baud. Half a bit is an integer of letters.
-    # A SAY fits three letters. At low rates keep the finer divider
-    # choice and send the fourth half-stop letter separately.
-    copies = (2, 4, 6) if stops == 1.5 and baud >= 19200 else (2, 4, 6, 8)
-    length, k, rate = divider(baud, copies, range(1, 17))
+    length, k, rate = divider(baud, (2, 4, 6, 8), range(1, 17))
     table = [(0, 1, 1, k, 1)]
     for bit in (0, 1):
         for i in range(k - 1):
@@ -90,12 +87,71 @@ def config(baud, bits=8, kind="none", stops=1, tx=8, rx=8, broken=False):
     return tx_words, rx_words
 
 
+def order(address, count):
+    """Write these two words to DATA, then send their address as one mailbox word."""
+    if not 0 <= address < 1024 or not 1 <= count <= 1024-address:
+        raise ValueError("frame block outside DATA")
+    return [address, count]
+
+
 def sender(cts=None, rts=None, rx_base=64):
-    """Serve one pending pair during transmission, including the final frame."""
-    resume = "" if rts is None else f"""
-        ; Signed distance to the stop threshold, including counter wrap.
-        ; Read the producer last. RX publishes it before raising RTS.
-        ldi r3 {rx_base & 255}
+    """One mailbox word addresses an order. The plain voice queues gapless frames."""
+    gate = "" if cts is None else f"wait voice\nwait pin {cts} 0\n"
+    wake = "block"
+    drain = "wait voice"
+    finish = "jmp block"
+    if rts is not None:
+        # PUTL has copied the frame. r0 and r3 are scratch until SPELL.
+        # Distinguish a wake in the idle loop (r1 negative) from one
+        # while working. A zero remaining count means wait to post OUT.
+        gate = "call check\n"
+        wake = "ready"
+        drain = "call check"
+        pause = "" if cts is None else f"""
+        pins r0
+        shl r0 {15-cts}
+        br negative check"""
+        finish = f"""
+        ldi r3 BASE&255
+        ldih r3 BASE>>8
+        ld r1 r3 61
+        mov r1 r1
+        br zero block
+        st r2 r3 61
+        addi r1 -1
+        jmp send
+
+check:  br in service
+        br busy check
+        mov r2 r2
+        br zero posting
+        {pause}
+        ret
+posting: br out free
+        jmp check
+free:   ret
+
+        ; A third order never overwrites the pending one. Record its
+        ; descriptor address plus one at BASE+62 until the host clears it.
+service: ldi r0 BASE&255
+        ldih r0 BASE>>8
+        ld r3 r0 61
+        mov r3 r3
+        in r3
+        br nonzero full
+        addi r3 1
+        br zero ready
+        st r3 r0 61
+        jmp check
+full:   addi r3 1
+        br zero ready
+        st r3 r0 62
+        jmp check
+
+        ; Read the producer last. RX publishes it five slots before
+        ; raising RTS. A wake using the old count can only lower it
+        ; four slots after the read, before that raise.
+ready:  ldi r3 {rx_base & 255}
         ldih r3 {rx_base >> 8}
         ld r0 r3 63
         ld r3 r3 61
@@ -103,119 +159,49 @@ def sender(cts=None, rts=None, rx_base=64):
         br negative held
         br zero held
         pin {rts} low
+held:   mov r1 r1
+        br negative block
+        jmp check
 """
-    # Never wait on a full voice queue. Preload the *next* data word
-    # before queuing the previous frame's optional half stop.
     source = BEGIN + f"""
         state 0
         say 1
-        jmp block
-poll:   br in service
-        ret
-service: in r0
-        mov r0 r0
-        br negative resume
-        ldi r3 BASE&255
-        ldih r3 BASE>>8
-        st r0 r3 61
-        in r0
-        st r0 r3 62
-        ret
-resume: {resume}
-        ; An idle wake has no active block (r1 is ffff). Otherwise
-        ; poll again now in case a pair immediately followed the wake.
-held:   mov r1 r1
-        br negative block
-        br in service
-        ret
-
 block:  in r1
         mov r1 r1
-        br negative resume
-        in r2
-first:  ld r0 r1 +
-        putl r0
-prepare: mov r0 r0
+        br negative {wake}
+send:   ld r2 r1 1
+        ld r1 r1
+next_tx: ld r0 r1 +
+        mov r3 r0
         br zero low
-        call poll
         ldi r3 BASE&255
         ldih r3 BASE>>8
         ld r3 r3 59
 """
     for n in range(7, 14):
-        # Keep the no-CTS idle test right beside SPELL for the shortest
-        # frames. Each trip around this loop takes two thread slots.
-        gate = f"""wait{n}: call poll
-        br busy wait{n}
-        pins r0
-        shl r0 {15-cts}
-        br negative wait{n}""" if cts is not None else f"""wait{n}: br in more{n}
-        br busy wait{n}"""
-        more = "" if cts is not None else f"""
-more{n}: call service
-        jmp wait{n}"""
         source += f"""
         dbnz r3 size{n}
-        {gate}
-        spell {n}
-        jmp sent{more}
+        putl r0
+        {gate}spell {n}
+        jmp sent
 size{n}:
 """
-    return source + """
-low:    call poll
-        br busy low
+    return source + f"""
+low:    putl r0
         spell 16
-        dbnz r2 first
-        jmp finish
-sent:   call poll
-        ldi r3 BASE&255
+        jmp next_word
+sent:   ldi r3 BASE&255
         ldih r3 BASE>>8
         ld r3 r3 60
-        dbnz r2 preload
-        call extra
-        jmp finish
-preload: ld r0 r1 +
-        putl r0
-        call extra
-        jmp prepare
-extra:  mov r3 r3
-        br zero ended
-        dbnz r3 two
-        say 1
-        ret
-two:    dbnz r3 three
-        say 1 1
-        ret
-three:  dbnz r3 four
-        say 1 1 1
-ended:  ret
-finish: call poll
-        br busy finish
-        br out reply
-        jmp finish
-reply:  out r1
-        ldi r3 BASE&255
-        ldih r3 BASE>>8
-        ld r2 r3 62
-        mov r2 r2
-        br nonzero queued
-        jmp block
-queued: ld r1 r3 61
-        ldi r0 0
-        st r0 r3 62
-        jmp first
-
-        ; A fourth letter only occurs at low rates. POLL takes the
-        ; return address and may use r0, so restore the preloaded value.
-four:   say 1 1 1
-drain:  call poll
-        br busy drain
-        say 1
-        mov r2 r2
-        br zero finish
-        addi r1 -1
-        ld r0 r1 +
-        jmp prepare
+        mov r3 r3
+        br zero next_word
+extra:  say 1
+        dbnz r3 extra
+next_word:
+        dbnz r2 next_tx
+        {drain}
+        out r1
+        {finish}
 """
 
 

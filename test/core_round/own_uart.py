@@ -36,6 +36,10 @@ async def start(dut, cts=None, rts=None):
     return chip
 
 
+async def orders(chip, *blocks):
+    await chip.write(DATA, 768, [word for pair in blocks for word in uart.order(*pair)])
+
+
 async def observe(dut, trace):
     while True:
         await ReadOnly()
@@ -101,13 +105,14 @@ async def case(dut, chip, baud, count, bits, kind, stops, err, error=None):
     values = [rng.randrange(1 << bits) for _ in range(count)]
     far = [rng.randrange(1 << bits) for _ in range(count)]
     await chip.write(DATA, 0, tx + rx)
+    await orders(chip, (512, count))
     await chip.write(DATA, 512, [uart.frame(x, bits, kind, stops) for x in values])
     await chip.run(3)
     period = 1e12 / baud
     await delay(24e6 + 2 * period)
     trace = []
     capture = cocotb.start_soon(observe(dut, trace))
-    await chip.write(MAILBOX, 0, [512, count])
+    await chip.write(MAILBOX, 0, [768])
     await delay(37892)
     n = 1 + bits + (kind != "none")
     offset = err / (n + .5)
@@ -122,6 +127,8 @@ async def case(dut, chip, baud, count, bits, kind, stops, err, error=None):
     assert not wrong and num == count, (baud, bits, kind, stops, err, num, wrong[:5])
     assert trace[0][1] == 1
     spacing = check_tx(trace[1:], values, period, bits, kind, stops)
+    if baud == 3000000 and count == 256 and bits == 8 and kind == "none" and stops == 1:
+        assert abs(spacing-10) < .003, spacing
     print(f"PASS {baud} {bits} {kind} {stops} n={num} offset={offset:+.5%} TX bits/frame={spacing:.5f}")
 
 
@@ -162,12 +169,13 @@ async def faults(dut):
     tx, rx = uart.config(3000000)
     await chip.write(DATA, 0, tx + rx)
     brk = [uart.frame(0x55)] + uart.send_break(29) + [uart.frame(0x42)]
+    await orders(chip, (512, len(brk)))
     await chip.write(DATA, 512, brk)
     await chip.run(3)
     await delay(25e6)
     trace = []
     capture = cocotb.start_soon(observe(dut, trace))
-    await chip.write(MAILBOX, 0, [512, len(brk)])
+    await chip.write(MAILBOX, 0, [768])
     pin = getattr(dut, "in")
     bit = 1e12 / 3000000
     pin.value = 0
@@ -196,6 +204,7 @@ async def flow(dut):
     chip = await start(dut, 9, 9)
     tx, rx = uart.config(3000000)
     await chip.write(DATA, 0, tx + rx)
+    await orders(chip, (512, 4), (513, 2))
     await chip.write(DATA, 512, [uart.frame(0x55)] * 4)
     pin = getattr(dut, "in")
     pin.value = 3
@@ -203,7 +212,7 @@ async def flow(dut):
     await delay(25e6)
     trace = []
     capture = cocotb.start_soon(observe(dut, trace))
-    await chip.write(MAILBOX, 0, [512, 4])
+    await chip.write(MAILBOX, 0, [768])
     await delay(5e6)
     assert len(trace) == 1
     pin.value = 1
@@ -236,9 +245,9 @@ async def flow(dut):
     pin.value = 3
     trace = []
     capture = cocotb.start_soon(observe(dut, trace))
-    await chip.write(MAILBOX, 0, [512, 4])
+    await chip.write(MAILBOX, 0, [768])
     await delay(5e6)
-    await chip.write(MAILBOX, 0, [513, 2])
+    await chip.write(MAILBOX, 0, [770])
     await drive(dut, range(256), bit, 8, "none", 1, cts=1)
     assert int(dut.uo_out.value) & 8
     assert (await chip.read(DATA, 125))[0] == 513
@@ -410,7 +419,7 @@ def verify_blocks(trace, expected, period, bits, kind, stops):
 
 @cocotb.test()
 async def pairs(dut):
-    """Time the first word of the pending pair against each part of a frame."""
+    """Time the single word of the pending order against each part of a frame."""
     use_flow = int(os.getenv("FLOW", "1"))
     pin = 9 if use_flow else None
     chip = await start(dut, pin, pin)
@@ -426,37 +435,64 @@ async def pairs(dut):
         await chip.run(0)
         tx, rx = uart.config(baud, width, kind, stops)
         await chip.write(DATA, 0, tx + rx)
+        await orders(chip, (512, count), (518, 2), (520, 1))
         await chip.write(DATA, 512, [uart.frame(x, width, kind, stops) for x in values])
         await chip.run(3)
         await delay(25e6+2*period)
-        trace = []
-        capture = cocotb.start_soon(observe(dut, trace))
-        epoch = now()
-        await chip.write(MAILBOX, 0, [512, count])
-        await delay(frame*count)
-        assert await chip.receive(0) == 518
-        capture.cancel()
-        base = verify_blocks(trace, values[:count], period, width, kind, stops)
-        for index in (2, 5):
-            for phase in range(phases):
-                trace = []
-                capture = cocotb.start_soon(observe(dut, trace))
-                start_at = now()
-                await chip.write(MAILBOX, 0, [512, count])
-                # The header and first word take 3.2 us. The second follows 1.6 us later.
-                at = start_at + base[index] - epoch + (phase+.5)*frame/phases
-                await delay(at - now() - 3200000)
-                await chip.write(MAILBOX, 0, [518, 2])
-                err = (await chip.read(CONTROL, 3))[0]
-                assert not err, (baud, index, phase, "overflow", err)
-                assert await chip.receive(0) == 518
-                await chip.write(MAILBOX, 0, [520, 1])
+        for early in (False, True):
+            first = [768, 770] if early else [768]
+            trace = []
+            capture = cocotb.start_soon(observe(dut, trace))
+            epoch = now()
+            await chip.write(MAILBOX, 0, first)
+            await delay(frame*count)
+            assert await chip.receive(0) == 518
+            if early:
                 assert await chip.receive(0) == 520
-                assert await chip.receive(0) == 521
-                capture.cancel()
-                assert not (await chip.read(CONTROL, 3))[0], (baud, index, phase)
-                verify_blocks(trace, values, period, width, kind, stops)
-            print("pairs", use_flow, baud, width, kind, stops, "frame", index+1, phases, "phases OK", flush=True)
+            capture.cancel()
+            base = verify_blocks(trace, values[:8 if early else 6], period, width, kind, stops)
+            for index in (2, 5):
+                refused = 0
+                for phase in range(phases):
+                    trace = []
+                    capture = cocotb.start_soon(observe(dut, trace))
+                    start_at = now()
+                    await chip.write(MAILBOX, 0, first)
+                    # The mailbox header and its one address word take 3.2 us.
+                    at = start_at + base[index] - epoch + (phase+.5)*frame/phases
+                    await delay(at - now() - 3200000)
+                    await chip.write(MAILBOX, 0, [772 if early else 770])
+                    err = (await chip.read(CONTROL, 3))[0]
+                    # An order at the boundary can be accepted after the
+                    # first reply. Retry only on an explicit refusal.
+                    assert await chip.receive(0) == 518
+                    if not early:
+                        await chip.write(MAILBOX, 0, [772])
+                    assert await chip.receive(0) == 520
+                    # A queued half stop can delay taking an order.
+                    # The software refusal is final after both replies.
+                    rejected = (await chip.read(DATA, 62))[0]
+                    if not early:
+                        assert (err, rejected) == (0, 0), (baud, index, phase, err, rejected)
+                    elif err or rejected:
+                        assert (err, rejected) == ((0, 773) if use_flow else (2, 0))
+                        refused += 1
+                    if err or rejected:
+                        verify_blocks(trace, values[:8], period, width, kind, stops)
+                        if err:
+                            await chip.write(CONTROL, 3, [2])
+                        if rejected:
+                            await chip.write(DATA, 62, [0])
+                        await chip.send(0, 772)
+                    assert await chip.receive(0, 200) == 521
+                    capture.cancel()
+                    assert not (await chip.read(CONTROL, 3))[0], (baud, index, phase)
+                    assert not (await chip.read(DATA, 62))[0], (baud, index, phase, "rejected")
+                    verify_blocks(trace, values, period, width, kind, stops)
+                if early:
+                    assert refused, "no early third order observed"
+                print("orders", use_flow, baud, width, kind, stops, "frame", index+1,
+                      "order", 3 if early else 2, "phases", phases, "refused", refused, flush=True)
 
 
 @cocotb.test()
@@ -467,6 +503,7 @@ async def credits(dut):
     bit = 1e12/3000000
     tx, rx = uart.config(3000000)
     await chip.write(DATA, 0, tx + rx)
+    await orders(chip, (512, 3), (515, 3), (512, 2))
     await chip.write(DATA, 512, [uart.frame(x) for x in range(6)])
     await chip.run(3)
     await delay(25e6)
@@ -492,8 +529,8 @@ async def credits(dut):
     for stage in range(3):
         if stage == 1:
             pin.value = 3
-            await chip.write(MAILBOX, 0, [512, 3])
-            await chip.write(MAILBOX, 0, [515, 3])
+            await chip.write(MAILBOX, 0, [768])
+            await chip.write(MAILBOX, 0, [770])
         if stage == 2:
             pin.value = 1
             await delay(40e6)  # second completion blocked by the first
@@ -519,7 +556,7 @@ async def credits(dut):
     assert await chip.receive(0) == 518
     await drive(dut, [0xa1, 0xb2], bit, 8, "none", 1)
     mark = len(rts)
-    await chip.write(MAILBOX, 0, [0xffff, 0xffff, 512, 2, 0xffff])
+    await chip.write(MAILBOX, 0, [0xffff, 0xffff, 772, 0xffff])
     assert await chip.receive(0) == 514
     assert len(rts) == mark and rts[-1][1] == 1
     await chip.write(DATA, 127, [total+2+254])
@@ -532,23 +569,48 @@ async def credits(dut):
 
 @cocotb.test()
 async def adjacent(dut):
-    """Minimum SPI separation between orders, wakeups and the two words of each pair."""
+    """Both unpolled overflow and the shortest documented sequence of wakes and orders."""
     chip = await start(dut, 9, 9)
     for baud in (115200, 3000000):
         tx, rx = uart.config(baud)
         await chip.run(0)
         await chip.write(DATA, 0, tx + rx)
         words = [uart.frame(x) for x in (4, 17, 0, 0x55)]
+        await orders(chip, (512, 2), (514, 2), (516, 2), (512, 1))
         await chip.write(DATA, 512, words + [0, 0xffff])
         await chip.run(3)
         bit = 1e12/baud
         await delay(25e6+2*bit)
+        # A burst with no status checks can overflow the input box.
+        # If the second pointer is refused, there must be an error and
+        # only the first two bytes. Never accept a partial order.
+        burst = [0xffff, 768, 0xffff, 770, 0xffff]
+        trace = []
+        capture = cocotb.start_soon(observe(dut, trace))
+        await chip.write(MAILBOX, 0, burst)
+        await delay(55*bit)
+        assert await chip.receive(0) == 514
+        err = (await chip.read(CONTROL, 3))[0]
+        if (await chip.status())["out"] & 1:
+            assert await chip.receive(0) == 516
+        else:
+            assert err == 2, (baud, "silent overflow")
+            verify_blocks(trace, [4, 17], bit, 8, "none", 1)
+            await chip.write(CONTROL, 3, [2])
+            await chip.send(0, 770)
+            assert await chip.receive(0) == 516
+        capture.cancel()
+        verify_blocks(trace, [4, 17, 0, 0x55], bit, 8, "none", 1)
+        if err:
+            await chip.write(CONTROL, 3, [2])
         for i in range(24):
             trace = []
             capture = cocotb.start_soon(observe(dut, trace))
-            await chip.write(MAILBOX, 0, [0xffff, 512, 2, 0xffff, 514, 2, 0xffff])
+            for word in burst:
+                await chip.send(0, word)
             await delay((i+.5)/24*10*bit)
-            await chip.write(MAILBOX, 0, [0xffff]*3)
+            for _ in range(3):
+                await chip.send(0, 0xffff)
             assert await chip.receive(0) == 514
             assert await chip.receive(0) == 516
             assert not (await chip.read(CONTROL, 3))[0], (baud, i)
@@ -556,9 +618,10 @@ async def adjacent(dut):
             verify_blocks(trace, [4, 17, 0, 0x55], bit, 8, "none", 1)
             trace = []
             capture = cocotb.start_soon(observe(dut, trace))
-            await chip.write(MAILBOX, 0, [516, 2])
+            await chip.write(MAILBOX, 0, [772])
             await delay((i+.5)/24*16*bit)
-            await chip.write(MAILBOX, 0, [0xffff, 512, 1, 0xffff])
+            for word in (0xffff, 774, 0xffff):
+                await chip.send(0, word)
             assert await chip.receive(0) == 518
             assert await chip.receive(0) == 513
             assert not (await chip.read(CONTROL, 3))[0], (baud, i, "break")
@@ -566,3 +629,42 @@ async def adjacent(dut):
             assert (trace[2][0]-trace[1][0])/bit >= 15.9
             verify_blocks(trace[2:], [4], bit, 8, "none", 1)
         print("Adjacent pairs, wakeups and breaks OK", baud, flush=True)
+
+
+@cocotb.test()
+async def too_early(dut):
+    """Reject the third descriptor with CTS held, and expose raw mailbox overflows."""
+    for flow_pin in (9, None):
+        chip = await start(dut, flow_pin, flow_pin)
+        tx, rx = uart.config(115200)
+        await chip.write(DATA, 0, tx + rx)
+        await orders(chip, (512, 4), (516, 1), (517, 1))
+        values = [0, 1, 2, 3, 0x55, 0x77]
+        await chip.write(DATA, 512, [uart.frame(x) for x in values])
+        pin = getattr(dut, "in")
+        pin.value = 3
+        await chip.run(3)
+        await delay(50e6)
+        trace = []
+        capture = cocotb.start_soon(observe(dut, trace))
+        await chip.send(0, 768)
+        await chip.send(0, 770)
+        await delay(5e6)
+        await chip.write(MAILBOX, 0, [772])
+        await delay(5e6)
+        if flow_pin:
+            assert await chip.read(DATA, 61, 2) == [771, 773]
+            assert not (await chip.read(CONTROL, 3))[0]
+            await chip.write(DATA, 62, [0])
+        else:
+            assert (await chip.read(CONTROL, 3))[0] & 2
+            await chip.write(CONTROL, 3, [2])
+        pin.value = 1
+        assert await chip.receive(0) == 516
+        assert await chip.receive(0) == 517
+        await chip.send(0, 772)
+        assert await chip.receive(0) == 518
+        capture.cancel()
+        verify_blocks(trace, values, 1e12/115200, 8, "none", 1)
+        assert not (await chip.read(CONTROL, 3))[0]
+        print("Third order visibly rejected and retried", flow_pin, flush=True)

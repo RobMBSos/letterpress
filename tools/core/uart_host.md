@@ -21,14 +21,22 @@ await chip.run(3)
   aligned to 256 words. The RX pin in receiver(rx=8) must match config.
 * Use 5..9 bits, kind "none", "even", "odd", "mark" or "space" and
   stops 1, 1.5 or 2. config(..., broken=True) reverses TX polarity.
-* Put a block of uart.frame(value, bits, kind, stops) words in free DATA,
-  for example at 512. Send [512, count] to mailbox 0 in one write.
-  Count is positive. Wait for one reply, the address after the block.
-  Keep continuous traffic in one block. There may be extra idle when
-  processing other orders. Both versions take one active block and one
-  pending pair, even during the last frame. TX BASE+61 and +62 hold
-  the pending address and count. Read the oldest reply before sending
-  a third pair. Never interleave a wake or another order inside a pair.
+* Write uart.frame(value, bits, kind, stops) words in DATA, for example
+  starting at 512. Write uart.order(512, count) at DATA 768. That is two
+  words [first frame address, positive count], all within DATA 0..1023.
+  Send **only 768**, one word, to mailbox 0 with await chip.send(0, 768).
+  A reply is the address after the block. Keep descriptor and frames
+  unchanged until this reply. Use separate storage for a pending order.
+* One active and one pending order. Read the oldest reply before sending
+  a third. Poll the TX input box empty before each word, including wakes.
+  A write to a full box sets CONTROL 3 bit 1. Plain TX leaves a pending
+  order in the mailbox. With RTS, TX BASE+61 caches a pending pointer
+  plus one. If another arrives while this is occupied, TX rejects it and
+  writes its pointer plus one to BASE+62. Check CONTROL 3 first, and
+  BASE+62 at least 1 us after TX takes the pointer. On error stop sending,
+  drain accepted orders, then clear CONTROL 3 bit 1 by writing 2, or
+  BASE+62 by writing 0. Resend the same pointer once cleared. A refused
+  order never changes the wire or generates a completion.
 * In C, put start 0 in bit 0, data in bits 1 up, then optional parity,
   then floor(stops) ones. For a break insert the list returned by
   uart.send_break(bit_times, bits, kind, stops). Each word 0 sends
@@ -49,7 +57,7 @@ await chip.run(3)
   Set rx_base to the receiver's BASE. CTS# gates ordinary frames. RTS#
   rises at 254 received, leaving two places. After draining, write
   (consumer+254) & 65535 to RX BASE+63, then send 0xffff to TX between
-  pairs. A late wake lowers RTS# only if credit remains, even with CTS#
+  orders. A late wake lowers RTS# only if credit remains, even with CTS#
   high or an unread completion. Advance consumer only for actual reads.
   Flow control can add idle between frames.
 * On RP2350 generate or cache the data pages by format. Use SPI DMA
@@ -60,9 +68,9 @@ await chip.run(3)
 
 ## RTL measurements, CORE_SEED=core-1
 
-* TX 133 words, RX 79, shared loader 7. With CTS and RTS, 148 and 90
+* TX 58 words, RX 79, shared loader 7. With CTS and RTS, 108 and 90
   plus the same loader. With SPI and I²C controllers (135 and 120)
-  the four threads and loader use 500 of 512 words.
+  the four threads and loader use 460 of 512 words.
 * Nominal 60 MHz. TX repeats each bit k = 2, 4, 6 or 8 letters. Choose
   1..16 ticks per letter to minimize absolute fractional rate error.
   RX uses a timer below 19200 baud and 16 ticks per bit from there
@@ -75,25 +83,17 @@ await chip.run(3)
   256-frame 8N1 duplex run passed ±3.289% far clock. On a 64-byte
   8N1 sweep first errors were at −4.5% and +5.5%. At slower rates
   the test uses shorter bursts. At 300 baud it checks one frame per sign.
-* Correction 1. At 2938656 baud the old search required 14 samples of
-  low but a fast start could contain only 13. The old abort before
-  waiting for high also cost four clocks after a break. The new RX
-  passed 1536 breaks with one high bit, across six rates and four
-  formats including 6N1. RTS# resumed within 2 us of the command
-  while CTS# held two blocks, then all six frames arrived.
-* Each of these passed 2000 gapless bytes at both clock limits
-  (36,000 total), with the host reading through ring wraps.
-  2938656 baud 8N1 and 8E1, 2795985 8N1 and 8M1, 2531877 7O1,
-  2187629 6N1, 2875001 7N1, 3000000 5N1 and 9O1.
-* Correction 2. TX polls while the final frame drains. The old wait
-  could drop a count. RX publishes its count five slots before raising
-  RTS#, so a wake based on an older count finishes first. Sweep with
-  pairs (FLOW=0 and 1), adjacent and credits. At 3 Mbaud plain 8N1
-  now takes 10.8 bit times per frame. Use up to 3 Mbaud.
+* Correction 1 fixed short starts at the fast limit and break recovery.
+  36,000 gapless bytes passed at both limits across nine cases.
+* Correction 2. A two-word mailbox order could lose its count. The first
+  fix (8b54df0) cost 133 words plain, 148 with flow and 500 combined.
+  Plain 8N1 took 10.8 bits per frame. The single-word order restores
+  gapless TX. RX publishes its count five slots before raising RTS#,
+  so a wake based on an older count finishes first.
 
-From the root replace FILTER with formats, faults, flow, corners, ceiling,
-margin, duplex, recovery, sample_bounds or stream. For stream add CASES
-to the export, for example CASES=2938656:8:none,2795985:8:mark.
+From the root use filters formats, faults, flow, corners, duplex, recovery,
+sample_bounds, stream, adjacent, credits, too_early or pairs (set FLOW=0
+or 1, PHASES=18). For stream export CASES=2938656:8:none,2795985:8:mark.
 By default stream checks 2000 bytes per sign at ±5/16 bit drift.
 ```
 tools/box.sh "cd test && export CORE_SEED=core-1 && make -j1 SIM=verilator COCOTB_TEST_MODULES=core_round.own_uart COCOTB_TEST_FILTER=FILTER"
