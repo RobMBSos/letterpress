@@ -10,9 +10,9 @@ import random
 
 import cocotb
 
-from core import i2c
 from core_round import bench_i2c as bench
 from core_round.i2c_model import Registers
+from core import i2c
 
 
 async def obstruct(b, count):
