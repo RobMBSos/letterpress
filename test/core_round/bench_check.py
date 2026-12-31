@@ -19,6 +19,8 @@ MISTAKES = {                    # broken=True of uart turns TXD over. Tests that
     "spi_(mem_(read|write|busy|random|limits)|gates_mem)(/.*)?": "is None, the part gives|BUSY was never seen",
     # and the flash of the model hears another command and answers nothing, or zeros
     "spi_ctl_flash/.*": r"from number 0 on came \[0, 0(, 0)?\], asked \[(239|2),",
+    # broken=True of tenbase spoils the check sequence of what is sent. All that is only heard stays right
+    "tenbase_(sent|gap|pulses/case=frames|link/case=refused|bursts|turn|many|duplex|defer|collision|sixteen|gates)(/.*)?": "wrong check sequence",
 }
 UNHURT = {                      # points that the mistake must not touch, by the end of their name
     "uart": ", heard",
@@ -54,6 +56,8 @@ def main(path, log, wrong=""):
             must = next((why for test, why in MISTAKES.items() if re.fullmatch(test, name)), None)
             if must and bad is None:
                 faults.append(f"{name} passed, and has to fail with WRONG=yes")
+            elif not must and bad is not None and name.startswith("tenbase_"):
+                faults.append(f"{name} only hears or looks at the link, and fails")
             elif must and not ("AssertionError" in text and re.search(must, text)):
                 faults.append(f"{name} failed, but not by the judge it was made for")
     if not ran:

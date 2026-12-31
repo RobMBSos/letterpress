@@ -259,13 +259,14 @@ def collisions(trace, heard, half=HALF):
         start, stop = part[0][0], part[-1][0]
         met = [max(start, a) for _, a, b in others if a < stop and b > start]
         if end is not None:
-            clear = max([end] + [b for _, a, b in others if a < start])
+            clear = max([own] + [b for _, a, b in others if a < start])
             need(start - clear >= GAP - 1, f"a new try {(start - clear) / US:.1f} us after the wire was silent")
             if tries:
                 wait = start - end
                 need(start - clear <= GAP + (2 ** min(tries, 10) - 1) * SLOT + 20 * US, f"a new try after {wait / US:.0f} us, that is too late for try {tries}")
                 out[-1] = out[-1][:2] + (wait,)
-        end = stop
+        end, last = stop, part[-2][0]                       # own: the end of the last bit, from there point 3 counts the gap. If
+        own = last + half * (round((last - start) / half) % 2)       # that is a one, the wire is high from its middle on
         if not met:
             read_frame(part, half)
             tries = 0
