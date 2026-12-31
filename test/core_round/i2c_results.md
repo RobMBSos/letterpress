@@ -1,9 +1,87 @@
 # Crossed I²C results
 
-**Points 1 through 6 passed the digital tests. Point 7 passed ten-bit
+**First program 378dd31. Points 1 through 6 passed the digital tests. Point 7 passed ten-bit
 addressing and arbitration on the address and write data. Arbitration
 on the ACK of a read failed.** The supplemental tests below show that
 failure separately from the original suite.
+
+## Program correction 1
+
+**Points 1 through 7 passed the digital tests.** The 1 MHz goal covers
+the controller. The target was tested at 100 and 400 kHz.
+
+Program bdb0b42, staged unchanged in 9b38b3c. The original model, main
+bench, rival tests, runner and sigrok reader match 81f745f. Each row
+covers core-1 through core-3 at 100, 400 and 1000 kHz unless specified.
+Counts are passes / failures. The first results for 378dd31 and the
+original bench errors appear after the extra checks.
+
+| Check | 378dd31 | Correction 1 | Correction 1 sigrok transfers / annotations |
+|---|---:|---:|---:|
+| Main RTL | 102 / 0 | 102 / 0 | 2205 / 27486 |
+| Rival on write data | 9 / 0 | 9 / 0 | 9 / 81 |
+| Rival on read ACK | 0 / 9 | 9 / 0 | 9 / 81 |
+| Short gate run at 400 kHz, core-1 | 1 / 0 | 1 / 0 | 3 / 37 |
+
+The main per-seed counts match the seed table below. At the shared read
+ACK the controller now reports LOST and leaves SDA released. The winner
+reads 73 FF hex and supplies the only STOP. At 400 kHz the chip still
+pulls SCL low from 1133.424 to 1816.812 ns after the ACK rise. It releases
+SCL before the winner's next rising edge. This test checks the winner's
+whole transfer and SDA release from the losing bit.
+
+On core-1 the 4626-period means were 98.55, 378.02 and 872.03 kHz.
+The fastest rates and ACK holds matched the table below. STUCK came
+after 564.3 us at each rate. The short Icarus run took 498.39 s.
+
+Both broken roles failed as intended at 400 kHz. With core-1 the
+controller interrupted the address at 15629.288 ns and sigrok decoded
+00 instead of 59 hex. The target missed 0x59. With core-3 the target
+also ACKed 0x29 for a setting of 0x28. Sigrok found the extra ACK at
+field 208. The commands under Repeating the checks still apply. Add
+RIVAL=yes to the nine normal combinations for the two rival tests.
+
+### Separate checks at STOP and repeated START
+
+The first bench for these cases, 2827f97, failed to import the host
+package before any pin activity. Commit c6c4680 corrected the import
+order. It then gave **9 passes and 9 failures**. Holding SDA low before
+a repeated START yielded LOST at the expected byte in all nine runs.
+During STOP, all nine replies were OK where this bench expected LOST.
+Sigrok matched 18 transfers and 162 annotations.
+
+**Bench error.** I released SDA while SCL was still high. Under
+UM10204 §3.1.4 that transition completes a STOP. At 1 MHz with core-1
+SCL rose at 67482.924 ns and SDA at 70482.924 ns. The chip released
+SDA 483.372 ns after SCL rose. The only other driver let go at 3000 ns.
+There was no additional clock. The returned 0x0187 was correct.
+Commit c69b0f9 checks for OK and those two resolved edges, including
+the three-period delay, and retains LOST before repeated START.
+All 18 corrected checks passed. The nine pairs of pin captures were
+byte-for-byte identical. Sigrok again matched all 162 annotations.
+
+**Continuing rival.** Commit eac4390 was frozen before its first run.
+Both controllers write the same register pointer. The chip intends
+STOP or repeated START and the other controller sends a zero, pulls
+SCL low while SDA stays low and finishes three more bytes. This tests
+the host note's additional guarantee. UM10204 §3.1.8 leaves a STOP or
+repeated START against a data bit undefined.
+
+| kHz | Chip SDA release on intended STOP, ns | Rival SCL falling edge, ns |
+|---:|---:|---:|
+| 100 | 4417.020 | 5300 |
+| 400 | 1133.424 | 1200 |
+| 1000 | 483.372 | 500 |
+
+Times are relative to the rising SCL of the rival's first zero with
+core-1. The rival wrote 63 40 14 hex. For both intended transitions
+the checks require LOST at (0, 2), no further drive of either line
+once released, intact data at the target, and one final STOP.
+All 18 passed. Sigrok matched 18 transfers and 234 annotations.
+
+Run `test/core_round/bench_i2c_boundary.sh` with each CORE_SEED and
+I2C_KHZ combination above, then repeat with WINNER=yes for the
+continuing rival. These cases are separate from RIVAL=yes.
 
 ## First and corrected runs
 
