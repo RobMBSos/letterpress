@@ -69,7 +69,7 @@ class Port:
     """The chip with both programs, and the host that uses it as the host note says."""
 
     def __init__(self, dut, rng):
-        self.dut, self.rng, self.level, self.chip = dut, rng, 0x1F, None
+        self.dut, self.rng, self.level, self.chip, self.sick = dut, rng, 0x1F, None, False
 
     def drive(self, bit, level):
         self.level = self.level & ~(1 << bit) | level << bit
@@ -695,10 +695,11 @@ class Far:
         self.port, self.dut = port, port.dut
         self.talker = model.Talker(port.form, port.baud, items, error, ps() + round(3 * port.bit), extra)
         self.rts = Record((self.dut.uo_out,), lambda: port.out(3))
-        self.task = cocotb.start_soon(self.run())
+        self.over = False
+        cocotb.start_soon(self.run())
 
     async def run(self):
-        while not self.talker.done:
+        while not (self.talker.done or self.over):
             self.port.drive(0, self.talker.step(ps(), self.port.out(3)))
             due = self.talker.due
             if due is None:
@@ -709,7 +710,7 @@ class Far:
                 await First(self.dut.uo_out.value_change, Timer(due - ps(), "ps"))
 
     def stop(self):
-        self.task.cancel()
+        self.over = True
         self.port.drive(0, 1)
         return self.rts.stop()
 

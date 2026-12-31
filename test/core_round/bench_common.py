@@ -75,18 +75,21 @@ class Record:
     def __init__(self, signals, read):
         self.signals, self.read = signals, read
         self.trace = [(ps(), read())]
-        self.task = cocotb.start_soon(self.run())
+        self.over = False                       # and no cancel(): cocotb 2.1 does not allow it inside of First
+        cocotb.start_soon(self.run())
 
     async def run(self):
-        while True:
+        while not self.over:
             await First(*(signal.value_change for signal in self.signals))
             await ReadOnly()
+            if self.over:
+                return
             now = self.read()
             if now != self.trace[-1][1]:
                 self.trace.append((ps(), now))
 
     def stop(self):
-        self.task.cancel()
+        self.over = True
         return self.trace
 
 
