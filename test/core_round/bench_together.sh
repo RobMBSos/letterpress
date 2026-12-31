@@ -16,7 +16,7 @@ for part in ${*:-tape mixed change edges rates limit slow_host pair pair_at}; do
   case $part in
     tape) TAPES=yes test/core_round/bench.sh together "together_tape.*" ;;
     gates) GATES=yes test/core_round/bench.sh together "together_gates.*" ;;
-    *) test/core_round/bench.sh together "together_$part(/.*)?$" ;;
+    *) test/core_round/bench.sh together "together_$part/.*" ;;
   esac > "$log" 2>&1 || bad=1
   if [ "$part" = tape ]; then
     docker run --rm -v "$PWD":/w -w /w letterpress-sigrok python3 test/core_round/bench_together_sigrok.py test/tapes/60000000 >> "$log" 2>&1 || bad=1
