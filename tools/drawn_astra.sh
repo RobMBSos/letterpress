@@ -3,7 +3,7 @@
 # WRONG=yes selects the faulty program. GATES=yes runs a short test.
 set -eu
 cd "$(dirname "$0")/.."
-names="stepper_motor"
+names="stepper_motor em4100"
 if [ $# -eq 0 ]; then
     failed=0
     for name in $names; do "$0" "$name" || failed=1; done
@@ -19,11 +19,13 @@ if [ "${GATES:-}" = yes ]; then
     sim=icarus
 fi
 root=build/drawn_astra/$name/$sim
+simdir=$root/sim
+[ "${WRONG:-}" != yes ] || root=$root/wrong
 mkdir -p "$root"
 rm -f "$root"/{results.xml,pins.jsonl}
 seed=$(printf %q "${SEED:-draw}")
 run="cd test && export SEED=$seed SEEDS=${SEEDS:-1} WRONG=${WRONG:-no} TAPES=${TAPES:-no} DRAW_ROOT=$w/$root GATES=${GATES:-no}"
-run="$run && timeout ${LIMIT:-3600} make -j1 SIM=$sim SIM_BUILD=$w/$root/sim COCOTB_TEST_MODULES=drawn_round.bench_astra COCOTB_TEST_FILTER=$name COCOTB_RESULTS_FILE=$w/$root/results.xml"
+run="$run && timeout ${LIMIT:-3600} make -j1 SIM=$sim SIM_BUILD=$w/$simdir COCOTB_TEST_MODULES=drawn_round.bench_astra COCOTB_TEST_FILTER=$name COCOTB_RESULTS_FILE=$w/$root/results.xml"
 status=0
 tools/box.sh "$run" >"$root/run.log" 2>&1 || status=1
 grep -E 'cocotb.tb |TESTS=|Error:|^%Error|WARNING  cocotb.regression' "$root/run.log" | cut -c1-300 || true

@@ -19,15 +19,23 @@ def decode(root):
     from check_models_astra import Checks
     checks = Checks(root, False)
     errors = 0
-    for line in (root / "pins.jsonl").read_text().splitlines():
+    path = root / "pins.jsonl"
+    if not path.is_file():
+        print("NO recorded decoder input")
+        return 1
+    for line in path.read_text().splitlines():
         name, *args = json.loads(line)
+        before = checks.faults
         try:
             checks.decode(*args)
         except AssertionError as error:
             print(f"NO sigrok {name}: {str(error)[:350]}")
             errors += 1
         else:
-            print(f"YES sigrok {name}, {len(args[4])} annotations")
+            if checks.faults != before:
+                print(f"NO sigrok {name}, known decoder fault")
+            else:
+                print(f"YES sigrok {name}, {len(args[4])} annotations")
     print(f"sigrok {checks.decoded} matches, {checks.faults} known faults, {errors} errors")
     return int(errors > 0 or checks.decoded == 0)
 
@@ -47,6 +55,8 @@ import stepper_motor_model as motor
 
 sys.path.insert(0, str(HERE.parents[1] / "tools" / "drawn"))
 import stepper_motor as step
+import em4100_model as em
+import em4100 as tag_program
 
 CLK = 16_668
 US = 1_000_000
@@ -132,6 +142,12 @@ class Bench:
                 self.dut._log.error(f"NO {label}: {error}")
                 self.failed += 1
                 return
+        except AssertionError as error:
+            if WRONG or not str(error).endswith("sent nothing"):
+                raise
+            self.dut._log.error(f"NO {label}: {error}")
+            self.failed += 1
+            return
         else:
             if WRONG:
                 self.dut._log.error(f"NO {label} accepted wrong program")
@@ -206,4 +222,114 @@ async def stepper_motor(dut):
         await bench.case("1,2 reversals", moves, plan, fault="DIR setup")
         if not SHORT:
             await bench.case("1,2 long interval", moves, [(1, 15, 0), (-1, 32767, 0), (2, 15, 0)])
+    bench.finish()
+
+
+def reader(label, trace, start, hz, div, tag):
+    # The reader counts field edges, not chip clocks. Check propagation
+    # at each raw transition before assigning it to its triggering edge.
+    after = [(t, v) for t, v in trace if t >= start]
+    need(len(after) >= 3, "missing field transitions")
+    counted = []
+    lag = []
+    for t, bit in after:
+        k = round((t - start) * hz / 1e12)
+        lag.append(t - start - round(k * 1e12 / hz))
+        counted.append((k, bit))
+    need(50_000 <= min(lag) <= max(lag) <= 90_000, f"field lag {min(lag)}..{max(lag)} ps")
+    # The first rising transition is the centre of the priming stop.
+    need(any(b for k, b in counted), "no rising edge after stop")
+    stop = next(k for k, b in counted if b)
+    origin = stop + div // 2
+    if GATES and not WRONG:
+        # A partial gate capture covers the header and first row.
+        # Compare every switch transition against the model prefix.
+        end = origin + 14 * div
+        expected = em.wave(tag, 1, hz, div)
+        prefix = [(round(t * hz / 1e12), v) for t, v in expected if 0 < t < round(14 * div * 1e12 / hz)]
+        observed = [(k - origin, b) for k, b in counted if origin <= k < end]
+        need(prefix == observed, f"header/row {observed} expected {prefix}")
+        tape(label + " prefix", trace, 3_000_000,
+             f"em4100:data=0:polarity=active-high:coilfreq={hz}:datarate={div}",
+             "tag:rowparity-err:colparity-err", [])
+        return min(lag), max(lag)
+    end = origin + div * 128
+    need(counted[-1][0] >= end + div // 2, "short capture")
+    edges = [(0, 1)] + [(round((k - origin) * 1e12 / hz), b)
+                        for k, b in counted if origin < k < end]
+    need(not any(k in (origin, end) for k, b in counted), "edge at frame boundary")
+    edges.append((round(128 * div * 1e12 / hz), edges[-1][1]))
+    need(em.read(edges, hz, div) == [tag, tag], "different tag on wire")
+    need(em.device(edges, field=hz, divider=div) == tag, "reader got a different identifier")
+    # Save the pins, including the stop and following header for lock.
+    left = start + round((stop - div // 4) * 1e12 / hz)
+    right = start + round((end + div) * 1e12 / hz)
+    clip = [(left, next(v for t, v in reversed(trace) if t <= left))]
+    clip.extend((t, v) for t, v in trace if left < t < right)
+    clip.append((right, clip[-1][1]))
+    tape(label, clip, 3_000_000, f"em4100:data=0:polarity=active-high:coilfreq={hz}:datarate={div}",
+         "tag:rowparity-err:colparity-err", [f"Tag: {tag:010X}"] * 2)
+    for i, why in [(4, "header"), (13, "row parity"), (62, "column parity")]:
+        a, b = [round(j * div * 1e12 / hz) for j in (i, i + 1)]
+        reject(why, em.read, flip(edges, a, b), hz, div)
+    return min(lag), max(lag)
+
+
+async def check_tag(dut, label, trace, start, hz, div, tag):
+    lo, hi = reader(label, trace, start, hz, div, tag)
+    extent = "header and row" if GATES else "twice, 3 damages refused"
+    dut._log.info(f"EM {tag:010X} {extent}, lag {lo}..{hi} ps")
+
+
+async def tags(bench, rng, div, fields):
+    # Independent tags on separate threads, each driven by its own
+    # field. They share only the host port and the time of observation.
+    dut = bench.dut
+    chip = await start(dut)
+    ids = [rng.getrandbits(40) for hz in fields]
+    mask = 0
+    for i, tag in enumerate(ids):
+        mask |= await load(chip, tag_program.parts(thread=i, field=8 + i, out=i, cycles=div, wrong=WRONG))
+        await chip.write(DATA, 256 + 3 * i, tag_program.identifier(tag >> 32, tag & 0xffffffff))
+    await chip.run(mask)
+    await delay(25 * US)
+    trace = []
+    task = cocotb.start_soon(observe(trace, lambda: int(dut.bus.value) & mask, dut.bus))
+    for i in range(len(ids)):
+        await chip.send(i, 256 + 3 * i)
+    await delay(10 * US)
+    phases = [rng.randrange(1, CLK) for hz in fields]
+    events = {}
+    for i, hz in enumerate(fields):
+        high = 50_000 if hz == 150_000 else round(5e11 / hz)
+        for k in range((16 if GATES and not WRONG else 131) * div):
+            rise = phases[i] + round(k * 1e12 / hz)
+            for t in (rise, rise + high):
+                events[t] = events.get(t, 0) | 1 << i
+    anchor = now()
+    lines = getattr(dut, "in")
+    pins = 0
+    for t, change in sorted(events.items()):
+        await delay(anchor + t - now())
+        pins ^= change
+        lines.value = pins
+    await delay(US)
+    task.cancel()
+    await delay(1)
+    for i, hz in enumerate(fields):
+        wire = []
+        for t, v in trace:
+            level = v >> i & 1
+            if not wire or wire[-1][1] != level:
+                wire.append((t, level))
+        await bench.case(f"1,2 {hz}/{div}", check_tag, wire, anchor + phases[i], hz, div, ids[i],
+                         fault="row parity")
+
+
+@cocotb.test()
+async def em4100(dut):
+    bench = Bench(dut)
+    for rng in bench.seeds():
+        for div in ([32] if SHORT else [32, 64]):
+            await tags(bench, rng, div, [150_000] if SHORT else [100_000, 125_000, 150_000])
     bench.finish()
