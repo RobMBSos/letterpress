@@ -162,6 +162,17 @@ python3 tools/relay.py check              # normal wires, wrong drawings, and wi
 
 Earlier improvements sometimes reported a good frame where there was only a spike, noise or a cut frame. None was kept, and `check` now looks for that. This program passes. The [sealed round](SEALED.md) ran with the listener in `test/sealed.py`, not with this one.
 
+### Two alphabets on the same bad wire
+
+[The article](ARTICLE.md) begins with the page: with 5 of 100 ticks turned over, letters that the page finds bring more bytes through than those of Manchester code. The page shows one throw of the dice. These are the first 200, in the order in which its button gives them. `node web/dice.mjs` repeats them in about 20 seconds, with the chip of the page and nothing to install but Node.
+
+| Letters | 0 and 1 differ in | Bytes right, of 3,600 | Refused | Accepted but wrong |
+|---|---|---|---|---|
+| Manchester | 12 ticks | 3,109 | 491 | 0 |
+| Found by the page | 8 ticks | 3,523 | 74 | 3 |
+
+The page makes the two closest letters as different as it can. In Manchester code these are the start and a bit, with 6 ticks. The new letters all differ in 8, but 0 and 1 came closer. In each of the 3 wrong bytes one bit was taken for the other one, with 3 wrong ticks. A check sum would find that.
+
 ### The picture of a wire
 
 The recorder program keeps 14,080 samples of a pin, one every 33.3 ns. `tools/picture.py` reads from them the time of a bit and how much the edges shake. The chip records and the host counts.

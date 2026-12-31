@@ -6,7 +6,7 @@ Now set **Wrong ticks** to 5 of 100. The page turns over random ticks on the wir
 
 ![Two alphabets with 5 of 100 ticks turned over. With the Manchester letters 14 of 18 bytes arrive, with the letters that the page found all 18](stronger.svg)
 
-The chip is the same. It got other drawings, and may now accept three wrong ticks in a letter, not two. **Another throw of the dice** loses other bytes, also with the new letters, but usually fewer. Both ends of a real link would have to learn them.
+The chip is the same. It got other drawings, and may now accept three wrong ticks in a letter, not two. This has a price: a 0 and a 1 now differ in 8 ticks, before in 12. In [200 throws of the dice](VERIFICATION.md#two-alphabets-on-the-same-bad-wire) the new letters brought 3,523 of 3,600 bytes through, and Manchester 3,109. But with the new ones the chip accepted 3 wrong bytes, and with Manchester none. Both ends of a real link would have to learn the new letters.
 
 That is the idea of Letterpress: **the shape of a signal is data.**
 
@@ -58,9 +58,9 @@ In CAN, whoever receives a good frame pulls the bus low during one bit, the ackn
 
 Then we gave the recorded pins to [sigrok](https://sigrok.org), the free decoders that engineers use with logic analysers. In one frame at 1 Mb/s it saw no acknowledge.
 
-Our chip was late. It began to pull 0.53 to 0.62 of a bit into the slot. Our own nodes look at 81 % of the bit and had never noticed. The decoder looks at 70 % if you do not change it. The thread that listens has to wake the thread that speaks, and that takes about 18 clocks, 0.3 of a bit.
+Our chip was late: its pin moved up to 0.62 of a bit after the slot began. Our own nodes look at 81 % of the bit and had never noticed. The decoder looks at 70 % if you do not change it, and it reads the wire behind the transceiver. In our test that adds 60 ns each way, 0.12 of a bit, so the acknowledge came just after the look. The thread that listens has to wake the thread that speaks, and that takes about 18 clocks, 0.3 of a bit.
 
-We moved that signal two instructions earlier. Now the acknowledge begins at 0.32 to 0.50 of a bit. That is better, not perfect. A sender that looks before 75 % of a bit, or a bus with slow transceivers, may still miss it.
+We moved that signal two instructions earlier. Now the pin moves at 0.50 of a bit at the latest. That is better, not perfect. A sender that looks before 75 % of a bit, or a bus with slow transceivers, may still miss it.
 
 A test shares the blind spots of its author. So for 12 of our 18 later protocols, and for the ten drawn ones, one AI model wrote the judge from the standard, and another one wrote the program after that. Sigrok now reads 19 of our protocols. And one thing is proved for every program, not tested: no thread can change what another thread does, or when, unless they share data on purpose. [What each check found](VERIFICATION.md#what-each-judge-found).
 
