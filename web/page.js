@@ -175,10 +175,10 @@ function better() {
     const s = size(next)
     if (!beats(score, s)) { best = next; score = s }
   }
-  const after = study(best, length)
+  const after = study(best, length), apart = set => distance(set[0], set[1], length)
   if (beats(size(best), size(letters))) {
+    about = `Found by changing a few ticks at a time and keeping what made the letters more different. Wrong ticks that every letter survives: ${before.most} before, ${after.most} now. Zero and one alone differed in ${apart(letters)} ticks and now differ in ${apart(best)}.`
     letters = best
-    about = `Found by changing a few ticks at a time and keeping what made the letters more different. Wrong ticks that every letter survives: ${before.most} before, ${after.most} now.`
   } else about = "No stronger alphabet found for this many ticks and wires. More ticks, or the second wire, give more room."
   draw()
 }
