@@ -48,15 +48,15 @@ class Device:
         start = now()
         # A powered function enters Default on reset (§9.1.1). On gates
         # only, shorten both phases to exercise recognition (§7.1.7.5).
-        duration = 50000 if short else 10 * MS
+        duration = 100000 if short else 10 * MS
         edges = await self.b.drive([(start, m.SE0), (start + duration, None)])
         record(self.b.name, "peer", edges, "reset")
         self.b.last = None
         self.mouse.reset()
         self.address = 0
         if short:
-            await self.b.quiet(50000)
-            print("USB abbreviated gate reset 50 us, recovery 50 us")
+            await self.b.quiet(duration)
+            print("USB abbreviated gate reset 100 us, recovery 100 us")
         else:
             await self.idle(10)
             # Subtract at simulator resolution. At 266 ms subtracting
