@@ -87,55 +87,90 @@ def config(baud, bits=8, kind="none", stops=1, tx=8, rx=8, broken=False):
     return tx_words, rx_words
 
 
-def sender(cts=None, rts=None):
-    """One block per pair of mailbox words. Select SPELL size before waiting to queue it."""
+def order(address, count):
+    """Write these two words to DATA, then send their address as one mailbox word."""
+    if not 0 <= address < 1024 or not 1 <= count <= 1024-address:
+        raise ValueError("frame block outside DATA")
+    return [address, count]
+
+
+def sender(cts=None, rts=None, rx_base=64):
+    """One mailbox word addresses an order. The plain voice queues gapless frames."""
     gate = "" if cts is None else f"wait voice\nwait pin {cts} 0\n"
+    wake = "block"
+    drain = "wait voice"
     finish = "jmp block"
-    if cts is not None and rts is not None:
-        # PUTL has already copied the frame. r0 and r3 are scratch here.
-        # While stopped, service the RTS command or save one queued block.
+    if rts is not None:
+        # PUTL has copied the frame. r0 and r3 are scratch until SPELL.
+        # Distinguish a wake in the idle loop (r1 negative) from one
+        # while working. A zero remaining count means wait to post OUT.
         gate = "call check\n"
+        wake = "ready"
+        drain = "call check"
+        pause = "" if cts is None else f"""
+        pins r0
+        shl r0 {15-cts}
+        br negative check"""
         finish = f"""
         ldi r3 BASE&255
         ldih r3 BASE>>8
-        ld r2 r3 62
-        mov r2 r2
-        br zero block
         ld r1 r3 61
-        ldi r0 0
-        st r0 r3 62
-        jmp next_tx
+        mov r1 r1
+        br zero block
+        st r2 r3 61
+        addi r1 -1
+        jmp send
+
 check:  br in service
         br busy check
-        pins r0
-        shl r0 {15-cts}
-        br negative check
+        mov r2 r2
+        br zero posting
+        {pause}
         ret
-service: in r0
-        mov r0 r0
-        br negative ready
-        ldi r3 BASE&255
-        ldih r3 BASE>>8
-        st r0 r3 61
-        in r0
-        st r0 r3 62
+posting: br out free
         jmp check
-ready:  pin {rts} low
+free:   ret
+
+        ; A third order never overwrites the pending one. Record its
+        ; descriptor address plus one at BASE+62 until the host clears it.
+service: ldi r0 BASE&255
+        ldih r0 BASE>>8
+        ld r3 r0 61
+        mov r3 r3
+        in r3
+        br nonzero full
+        addi r3 1
+        br zero ready
+        st r3 r0 61
         jmp check
-"""
-    resume = "" if rts is None else f"""
-        mov r2 r1
-        br negative resume
-        jmp send
-resume: pin {rts} low
-        jmp block
+full:   addi r3 1
+        br zero ready
+        st r3 r0 62
+        jmp check
+
+        ; Read the producer last. RX publishes it five slots before
+        ; raising RTS. A wake using the old count can only lower it
+        ; four slots after the read, before that raise.
+ready:  ldi r3 {rx_base & 255}
+        ldih r3 {rx_base >> 8}
+        ld r0 r3 63
+        ld r3 r3 61
+        sub r0 r3
+        br negative held
+        br zero held
+        pin {rts} low
+held:   mov r1 r1
+        br negative block
+        jmp check
 """
     source = BEGIN + f"""
         state 0
         say 1
 block:  in r1
-{resume}
-send:   in r2
+        mov r1 r1
+        br negative {wake}
+send:   ld r2 r1 1
+        ld r1 r1
 next_tx: ld r0 r1 +
         mov r3 r0
         br zero low
@@ -164,7 +199,7 @@ extra:  say 1
         dbnz r3 extra
 next_word:
         dbnz r2 next_tx
-        wait voice
+        {drain}
         out r1
         {finish}
 """
@@ -181,6 +216,9 @@ def receiver(rx=8, rts=None):
         ld r3 r2 63
         cmp r1 r3
         br nonzero {label}
+        ; A stale TX credit read can lower RTS at most four slots after
+        ; that read. Raise it five slots after publishing the producer.
+        mov r3 r3
         pin {rts} high
 {label}:
 """
