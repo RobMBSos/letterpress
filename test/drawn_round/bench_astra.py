@@ -15,6 +15,35 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 
+def replay_read(root):
+    """The first draw-1 controller read, saved in ps with its drive bit.
+    In letterpress-sigrok run python3 test/drawn_round/bench_astra.py
+    --sda-read build/replay to compare the two sample rates.
+    """
+    from check_models_astra import Checks, sda
+    edges = [
+        (0, 6), (8857024, 12), (12073948, 13), (15274204, 12), (24874972, 13),
+        (28075228, 12), (34475740, 6), (37675996, 7), (40876252, 6), (47276764, 12),
+        (50477020, 13), (53677276, 12), (60077788, 6), (63278044, 7), (66478300, 6),
+        (76079068, 7), (79295992, 6), (85696504, 12), (88896760, 13), (92097016, 12),
+        (101697784, 13), (104898040, 12), (111298552, 6), (124332928, 2), (134217052, 3),
+        (137417308, 2), (147018076, 3), (150218332, 2), (152718332, 0), (159819100, 1),
+        (163019356, 0), (172620124, 1), (175820380, 0), (178320380, 2), (185421148, 3),
+        (188621404, 2), (198222172, 3), (201439096, 2), (203939096, 0), (211039864, 1),
+        (214240120, 0), (223840888, 1), (227041144, 0), (240142192, 6), (318200000, 6),
+    ]
+    root.mkdir(exist_ok=True, parents=True)
+    memory = bytearray(128)
+    memory[0x34] = 0x19
+    assert sda.read(edges, memory) == [("read", 0x34, 0x19)]
+    checks = Checks(root, False)
+    fields = ["addr: 34", "CB: 00", "read: 34", "read"]
+    for rate in (800_000, 60_000_000):
+        checks.decode(edges, rate, "sda2506:clk=0:d=1:ce=2", "cmd:data", fields + ["19"],
+                      fields + ["33"] if rate == 60_000_000 else None)
+    print(f"EEPROM read 19, sigrok {checks.decoded} matches, {checks.faults} known faults")
+
+
 def decode(root):
     from check_models_astra import Checks
     checks = Checks(root, False)
@@ -41,6 +70,8 @@ def decode(root):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--sda-read":
+        sys.exit(replay_read(Path(sys.argv[2])))
     sys.exit(decode(Path(sys.argv[1])))
 
 import cocotb
@@ -55,6 +86,8 @@ import stepper_motor_model as motor
 
 sys.path.insert(0, str(HERE.parents[1] / "tools" / "drawn"))
 import stepper_motor as step
+import sda2506_model as sda
+import sda2506 as memory_program
 import aud_model as aud
 import aud as aud_program
 import em4100_model as em
@@ -413,4 +446,119 @@ async def aud_trace(dut):
     for rng in bench.seeds():
         for mhz in ([15] if SHORT else [10, 15]):
             await bench.case(f"1,2 {mhz} MHz", branches, rng, mhz, fault="wrong address compression")
+    bench.finish()
+
+
+async def memory_bus(dut, model, trace):
+    while True:
+        await ReadWrite()
+        oe = int(dut.uio_oe.value)
+        pins = int(dut.uio_out.value)
+        drive = (pins >> 1) & 1 if oe & 2 else None
+        need(oe & 5 == 5 and drive != 1, "expected clock, CE and open drain D")
+        output = model.step(now(), pins & 1, pins >> 2 & 1, drive)
+        dut.ext_oe.value = 2 if output == 0 else 0
+        await ReadOnly()
+        level = int(dut.bus.value) & 7 | (oe & 2) << 2
+        if not trace or trace[-1][1] != level:
+            trace.append((now(), level))
+        events = [dut.uio_out.value_change, dut.uio_oe.value_change]
+        if model.due is not None:
+            events.append(Timer(model.due - now(), "ps"))
+        await First(*events)
+
+
+def shifts(trace):
+    counts = []
+    n = 0
+    for (_, a), (_, b) in zip(trace, trace[1:]):
+        if a & 4 and not b & 4:
+            counts.append(n)
+            n = 0
+        if b & 5 == 5 and not a & 1:
+            n += 1
+    return counts
+
+
+async def eeprom(dut, label, rng, op):
+    initial = rng.randbytes(128)
+    addr, other = rng.sample(range(128), 2)
+    byte = rng.randrange(256)
+    chip = await start(dut)
+    mask = await load(chip, memory_program.parts(wrong=WRONG))
+    await chip.run(mask)
+    await delay(21 * US + rng.randrange(CLK))
+    model = sda.device(initial)
+    trace, wanted, lines = [], [], []
+    task = cocotb.start_soon(memory_bus(dut, model, trace))
+    shadow = bytearray(initial)
+    first_read = None
+    plan = [(0, addr)]
+    if not GATES or WRONG:
+        if op == 3:
+            plan += [(3, addr), (0, addr), (4, addr)]
+        else:
+            plan += [(op, addr)]
+        plan += [(0, addr), (0, other)]
+    try:
+        for code, a in plan:
+            await chip.send(0, memory_program.request(code, a))
+            if code:
+                await chip.send(0, byte)
+            # Let the active model report electrical faults before a
+            # missing mailbox reply can conceal them.
+            budget = {0: 300, 1: 32_000, 2: 32_000}.get(code, 16_000)
+            await First(task.complete, Timer(budget * US, "ps"))
+            if task.done():
+                await task
+            reply = await chip.receive(0, 10)
+            need(reply == (256 if code else shadow[a]), f"answer {reply} for {code} at {a}")
+            address = f"{a:02X}"
+            if not code:
+                wanted.append(("read", a, shadow[a]))
+                lines.extend(["addr: " + address, "CB: 00", "read: " + address, "read", f"{shadow[a]:02X}"])
+                if first_read is None:
+                    first_read = trace[:] + [(now(), trace[-1][1])]
+            else:
+                if code != 4:
+                    wanted.append(("erase", a, None))
+                    shadow[a] = 255
+                    lines.extend(["addr: " + address, "CB: 01", "Erase: " + address])
+                if code != 3:
+                    wanted.append(("write", a, byte))
+                    shadow[a] &= byte
+                    # sigrok labels the address on both selections,
+                    # even when the EEPROM retained the register.
+                    lines.extend(["addr: " + address, "CB: 01", f"data: {byte:02X}",
+                                  f"Write to {address}: {byte:02X}"])
+    finally:
+        task.cancel()
+        await delay(1)
+    trace.append((now(), trace[-1][1]))
+    need(model.transactions == wanted and model.memory == shadow, f"device observed {model.transactions}")
+    need(sda.read(trace, initial) == wanted, "wire and request disagree")
+    counts = [8] if GATES and not WRONG else {
+        1: [8, 16, 0, 8, 8], 2: [8, 16, 16, 8, 8], 3: [8, 16, 8, 16, 8, 8]}[op]
+    need(shifts(trace) == counts, f"shifted {shifts(trace)} bits before selections, expected {counts}")
+    tape(label, trace, 800_000, "sda2506:clk=0:d=1:ce=2", "cmd:data", lines)
+    # Same pin edges. At 60 MHz sigrok takes the previous bit,
+    # beginning with the externally pulled-up line.
+    early = (initial[addr] * 2 + 1) & 255
+    tape(label + " early read", first_read, 60_000_000, "sda2506:clk=0:d=1:ce=2", "cmd:data",
+         lines[:5], lines[:4] + [f"{early:02X}"])
+    first = next(t for t, v in trace if v & 1)
+    fall = next(t for t, v in trace if t > first and not v & 1)
+    reject("clock high", sda.read, flip(trace, first + US, fall), initial)
+    ce = next(t for t, v in trace if not v & 4)
+    reject("clock to CE", sda.read, flip(trace, ce + US, ce + 2 * US), initial)
+    reject("cut", sda.read, [(t, v) for t, v in trace if t <= ce], initial)
+    dut._log.info(f"EEPROM {wanted}, 3 damages refused")
+
+
+@cocotb.test()
+async def sda2506(dut):
+    bench = Bench(dut)
+    for rng in bench.seeds():
+        for op in ([3] if SHORT else [3, 1, 2]):
+            await bench.case(f"1,2 operation {op}", eeprom, rng, op, fault="program duration")
     bench.finish()

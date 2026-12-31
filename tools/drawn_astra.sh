@@ -3,7 +3,7 @@
 # WRONG=yes selects the faulty program. GATES=yes runs a short test.
 set -eu
 cd "$(dirname "$0")/.."
-names="stepper_motor em4100 aud"
+names="stepper_motor em4100 aud sda2506"
 if [ $# -eq 0 ]; then
     failed=0
     for name in $names; do "$0" "$name" || failed=1; done
