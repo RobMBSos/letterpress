@@ -1,0 +1,255 @@
+# Copyright (c) 2026 The Letterpress authors
+# SPDX-License-Identifier: Apache-2.0
+"""UART pin checks. CORE_SEED, BAUD, COUNT and ERR select the cases."""
+
+import os
+import random
+
+import cocotb
+from cocotb.triggers import Timer, ReadOnly
+from cocotb.utils import get_sim_time
+
+from chip import DATA, MAILBOX
+from test import power_up
+from core import uart
+
+
+def now():
+    return get_sim_time("ps")
+
+
+async def delay(ps):
+    await Timer(round(ps), "ps")
+
+
+async def start(dut, cts=None, rts=None):
+    dut.spi.value = 4
+    dut.pull.value = 255
+    dut.ext_oe.value = 0
+    dut.ext_o.value = 0
+    getattr(dut, "in").value = 1
+    chip, _ = await power_up(dut)
+    dut.peer_rst_n.value = 0
+    tx = await chip.load(0, uart.sender(cts, rts), {"BASE": 0})
+    rx = await chip.load(1, uart.receiver(8, rts), {"BASE": 64, "RING": 256})
+    print(f"UART TX {tx}, RX {rx}, with loader {chip.top}")
+    return chip
+
+
+async def observe(dut, trace):
+    while True:
+        await ReadOnly()
+        level = int(dut.uo_out.value) >> 2 & 1
+        if not trace or level != trace[-1][1]:
+            trace.append((now(), level))
+        await dut.uo_out.value_change
+
+
+def levels(x, bits, parity, stops):
+    data = [(x >> i) & 1 for i in range(bits)]
+    if parity != "none":
+        data.append({"even": sum(data) % 2, "odd": 1 - sum(data) % 2,
+                     "mark": 1, "space": 0}[parity])
+    return [0] + data + [1] * int(stops)
+
+
+async def drive(dut, payload, period, bits, kind, stops, error=None):
+    for i, x in enumerate(payload):
+        bits_out = levels(x, bits, kind, stops)
+        if error and i == 0:
+            bits_out[-2 if error == "parity" else -1] ^= 1
+        for bit in bits_out:
+            getattr(dut, "in").value = bit
+            await delay(period)
+        if error and i == 0:
+            getattr(dut, "in").value = 1
+            await delay(2 * period)
+        if stops == 1.5:
+            await delay(period / 2)
+
+
+def check_tx(trace, values, period, bits, kind, stops):
+    want = []
+    t = 0
+    previous = 1
+    for value in values:
+        for index, bit in enumerate(levels(value, bits, kind, stops)):
+            if bit != previous:
+                want.append((t, bit, index))
+                previous = bit
+            t += 1
+        t += stops % 1
+    assert len(trace) == len(want), (len(trace), len(want), trace[:12], want[:12])
+    starts = []
+    for (time, bit), (position, expected, index) in zip(trace, want):
+        assert bit == expected
+        if index == 0:
+            if starts:
+                span = (time - starts[-1]) / period
+                assert position - last - .2 < span < position - last + 1, span
+            starts.append(time)
+            last = position
+        offset = (time - starts[-1]) / period
+        assert abs(offset - index) <= index * .01 + max(.0625, 16668 / period), (index, offset)
+    return (starts[-1] - starts[0]) / (len(starts) - 1) / period if len(starts) > 1 else 0
+
+
+async def case(dut, chip, baud, count, bits, kind, stops, err, error=None):
+    rng = random.Random(os.getenv("CORE_SEED", "core-1"))
+    await chip.run(0)
+    tx, rx = uart.config(baud, bits, kind, stops)
+    values = [rng.randrange(1 << bits) for _ in range(count)]
+    far = [rng.randrange(1 << bits) for _ in range(count)]
+    await chip.write(DATA, 0, tx + rx)
+    await chip.write(DATA, 512, [uart.frame(x, bits, kind, stops) for x in values])
+    await chip.run(3)
+    period = 1e12 / baud
+    await delay(24e6 + 2 * period)
+    trace = []
+    capture = cocotb.start_soon(observe(dut, trace))
+    await chip.write(MAILBOX, 0, [512, count])
+    await delay(37892)
+    n = 1 + bits + (kind != "none")
+    offset = err / (n + .5)
+    await drive(dut, far, period / (1 + offset), bits, kind, stops, error)
+    await delay(2e6 + (count * (n + stops) * max(offset, 0) + 3) * period)
+    assert await chip.receive(0, 100) == 512 + count
+    capture.cancel()
+    num = (await chip.read(DATA, 64 + 61))[0]
+    got = [uart.received(x, bits, kind) for x in await chip.read(DATA, 256, count)]
+    wrong = [(i, f, g) for i, (f, g) in enumerate(zip(far, got))
+             if (f, error if i == 0 else None) != g]
+    assert not wrong and num == count, (baud, bits, kind, stops, err, num, wrong[:5])
+    assert trace[0][1] == 1
+    spacing = check_tx(trace[1:], values, period, bits, kind, stops)
+    print(f"PASS {baud} {bits} {kind} {stops} n={num} offset={offset:+.5%} TX bits/frame={spacing:.5f}")
+
+
+@cocotb.test()
+async def duplex(dut):
+    chip = await start(dut)
+    baud = int(os.getenv("BAUD", "3000000"))
+    for err in (float(x) for x in os.getenv("ERR", "0,+0.3125,-0.3125").split(",")):
+        await case(dut, chip, baud, int(os.getenv("COUNT", "256")),
+                   int(os.getenv("BITS", "8")), os.getenv("KIND", "none"),
+                   float(os.getenv("STOPS", "1")), err)
+
+
+@cocotb.test()
+async def formats(dut):
+    chip = await start(dut)
+    for bits in range(5, 10):
+        for kind in ("none", "even", "odd", "mark", "space"):
+            for stops in (1, 1.5, 2):
+                await case(dut, chip, 3000000, 10, bits, kind, stops, .3125 if stops != 2 else -.3125)
+
+
+@cocotb.test()
+async def corners(dut):
+    chip = await start(dut)
+    for baud in (3000000, 1000000, 115200, 19200, 9600, 1200, 300):
+        for err in (-.3125, .3125):
+            n = min(256, max(1, baud // 11000))
+            await case(dut, chip, baud, n, 8, "none", 1, err)
+
+
+@cocotb.test()
+async def faults(dut):
+    chip = await start(dut)
+    for problem in ("parity", "framing"):
+        await case(dut, chip, 3000000, 6, 9, "even", 1, 0, problem)
+    await chip.run(0)
+    tx, rx = uart.config(3000000)
+    await chip.write(DATA, 0, tx + rx)
+    brk = [uart.frame(0x55)] + uart.send_break(29) + [uart.frame(0x42)]
+    await chip.write(DATA, 512, brk)
+    await chip.run(3)
+    await delay(25e6)
+    trace = []
+    capture = cocotb.start_soon(observe(dut, trace))
+    await chip.write(MAILBOX, 0, [512, len(brk)])
+    pin = getattr(dut, "in")
+    bit = 1e12 / 3000000
+    pin.value = 0
+    await delay(bit / 4)
+    pin.value = 1
+    await delay(bit * 1.4)
+    await drive(dut, [0x67], bit, 8, "none", 1)
+    pin.value = 0
+    await delay(49 * bit)
+    pin.value = 1
+    await delay(bit)
+    await drive(dut, [0x98], bit, 8, "none", 1)
+    await delay(2e6)
+    capture.cancel()
+    assert await chip.receive(0) == 512 + len(brk)
+    widths = [(b[0] - a[0]) / bit for a, b in zip(trace, trace[1:]) if not a[1]]
+    assert max(widths) >= 29, widths
+    count = (await chip.read(DATA, 125))[0]
+    got = [uart.received(x) for x in await chip.read(DATA, 256, count)]
+    assert got == [(0x67, None), (None, "break"), (0x98, None)], got
+    print("Short start ignored, one break and recovery, sent break bits", max(widths))
+
+
+@cocotb.test()
+async def flow(dut):
+    chip = await start(dut, 9, 9)
+    tx, rx = uart.config(3000000)
+    await chip.write(DATA, 0, tx + rx)
+    await chip.write(DATA, 512, [uart.frame(0x55)] * 4)
+    pin = getattr(dut, "in")
+    pin.value = 3
+    await chip.run(3)
+    await delay(25e6)
+    trace = []
+    capture = cocotb.start_soon(observe(dut, trace))
+    await chip.write(MAILBOX, 0, [512, 4])
+    await delay(5e6)
+    assert len(trace) == 1
+    pin.value = 1
+    bit = 1e12 / 3000000
+    await delay(6 * bit)
+    pin.value = 3
+    await delay(16 * bit)
+    assert len(trace) == 11, trace
+    pin.value = 1
+    assert await chip.receive(0) == 516
+    capture.cancel()
+    assert len(trace) == 41
+    assert int(dut.uo_out.value) & 8 == 0
+    await drive(dut, range(256), bit, 8, "none", 1)
+    assert int(dut.uo_out.value) & 8
+    assert (await chip.read(DATA, 125))[0] == 256
+    assert [uart.received(x)[0] for x in await chip.read(DATA, 256, 256)] == list(range(256))
+    await chip.write(DATA, 127, [510])
+    await chip.send(0, 0xffff)
+    await delay(1e6)
+    assert int(dut.uo_out.value) & 8 == 0
+    await drive(dut, [42], bit, 8, "none", 1)
+    assert (await chip.read(DATA, 125))[0] == 257
+    assert uart.received((await chip.read(DATA, 256))[0]) == (42, None)
+    print("CTS pause and resume, RTS with 256 outstanding, ring wrap OK")
+
+
+@cocotb.test()
+async def ceiling(dut):
+    chip = await start(dut)
+    for baud in map(int, os.getenv("RATES", "4000000,4500000").split(",")):
+        for err in (-.1875, .1875):
+            await case(dut, chip, baud, 64, 5, "none", 1, err)
+            await case(dut, chip, baud, 64, 9, "odd", 1, err)
+
+
+@cocotb.test()
+async def margin(dut):
+    """Sweep both signs until the first wrong sample in this fixed message."""
+    chip = await start(dut)
+    for sign in (-1, 1):
+        for percent in (3.29, 3.5, 4, 4.5, 5, 5.5, 6):
+            try:
+                await case(dut, chip, 3000000, 64, 8, "none", 1, sign * percent * .095)
+            except AssertionError as exc:
+                assert exc.args and str(exc).startswith("(3000000, 8, 'none'"), exc
+                assert percent > 3.29, exc
+                print("First observed 8N1 RX error at", sign * percent, "percent")
+                break
