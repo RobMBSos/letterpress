@@ -173,7 +173,7 @@ In all these cases our model judged alone. It also judges the last step of `gray
 
 - **No real wire and no real device.** All of this is simulation, without noise. The far ends are programs.
 - `avr_pdi`: the protection and the times of a real flash memory. `stepper_motor`: the longest pauses, up to 9.5 minutes. `aud`, `em4100`: clocks other than those in the table.
-- **Gates.** The checks above ran on the Verilog. A much shorter test ran on the gates of the layout, for example only the start of one number for `em4100`. It passed for nine of the ten. The one for `graycode` was stopped before its end. Until then it had no error, with the encoder on 2 to 8 wires and the counter on 2 to 6.
+- **Gates.** The checks above ran on the Verilog. A much shorter test ran on the gates of the layout, for example only the start of one number for `em4100`. It passed for all ten. When this page was first published, on 31 December 2026, it had passed for nine: the one for `graycode` had been stopped before its end. It was run again after that, and all its 22 tests passed, with 2 to 8 wires for the encoder, the counter and the jumps. The jumps ran in a run of their own.
 
 ### What a real wire needs
 

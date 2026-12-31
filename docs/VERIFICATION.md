@@ -310,7 +310,7 @@ GitHub runs all of this with every push, in `drawn.yaml`, on the Verilog with on
 - **Nothing here has run on a chip.** No protocol, old or new, has run on a real board or with a real device. An FPGA board with the design or the finished chip could show that. Neither has been tried.
 - The gate simulation of the twelve later protocols has the same limit as the one of all other tests: 0.1 ns in the storage cells, no delay in other gates and none in the wires. It shows that the logic is right, not that it is fast enough. When two outputs change together, it cannot show whether a very short pulse comes between them. The bench looks at the wires when all changes of an instant are done.
 - The twelve programs speak the parts of their standards that are listed [above](#twelve-more-protocols), and no more. No one certified them.
-- Of the ten drawn protocols five work in part only, and the gates ran a much shorter test of nine. [DRAWN.md](DRAWN.md#the-result) lists what is missing.
+- Of the ten drawn protocols five work in part only, and the gates ran a much shorter test of each. The one of `graycode` was complete only after this list was first published. [DRAWN.md](DRAWN.md#the-result) lists what is missing.
 
 - Metastability is not simulated. Every input passes two flip-flops.
 - Simulation uses no analog levels. The line driver, the pull-ups and the transformer are outside.
