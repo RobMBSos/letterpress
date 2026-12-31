@@ -26,7 +26,7 @@ A host in C takes the words from the same functions once (loader, programs, data
 
 ## Device
 
-The chip answers every packet by itself, in 3.6 to 5.6 bits after its end (6.5 allowed). To a SETUP it says ACK, and then NAK until your reply is there. So you have the time of the standard for a reply (50 ms without data, 500 ms for the first data), not of the wire.
+The chip answers every packet by itself, in 3.6 to 5.7 bits after its end (6.5 allowed). To a SETUP it says ACK, and then NAK until your reply is there. So you have the time of the standard for a reply (50 ms without data, 500 ms for the first data), not of the wire.
 
 A word in the mailbox of either thread means "look": a SETUP, OUT data, a report that was taken, or a reset. Its value means nothing. Then read `block` + 0 to + 71 in one go:
 
@@ -46,9 +46,20 @@ A word in the mailbox of either thread means "look": a SETUP, OUT data, a report
 
 **Address and configuration**: give both tokens (`usb.token(address, endpoint)`) and set REPLY[1] for SET_ADDRESS, SET_CONFIGURATION, SET_INTERFACE and CLEAR_FEATURE(halt). The chip takes them when the status was acknowledged.
 
-**Report**: if READY is 0, write the places 8 to 16 in one go. The chip sends it at each poll until it is acknowledged, then clears READY and tells you. With READY 0 it says NAK.
+**Report**: if READY is 0, write the places 8 to 16 in one go. The chip sends it at each poll until it is acknowledged, then clears READY and tells you. With READY 0 it says NAK. `usb.report(data)` gives the 9 words for 0 to 8 bytes, and for `None` those of STALL.
 
-`usb.Mouse` is an example of the functions behind the device: descriptors, standard requests, GET_REPORT, SET_IDLE for ever, GET and SET_PROTOCOL.
+**In Python**, for one SETUP. `usb.Mouse` is an example of the functions behind the device: descriptors, standard requests, GET_REPORT, SET_IDLE for ever, GET and SET_PROTOCOL. Call `mouse.reset()` when RESETS changed.
+
+```python
+block = await chip.read(DATA, 64, 72)                         # after a word in the mailbox, with base=0
+setup = block[56 if block[usb.SETUPS] & 0x100 else 40 :][:8]  # 80 06 00 01 00 00 12 00: GET_DESCRIPTOR, device, 18 bytes
+data, tokens = mouse.request(setup)                           # here the 18 bytes, and None: no token changes
+for at, words in usb.reply(block, data, tokens, place=256):   # [(256, the bytes), (3, the five words for 3 to 7)]
+    if words:                                                 # 256 is a place in data memory, 3 one in the block
+        await chip.write(DATA, at if at == 256 else 64 + at, words)
+```
+
+`request` gives `(data, tokens)`. `data` is bytes, cut to wLength, `b""` for a request without data, or `None` for STALL. `tokens` is `None`, or `(token0, token1)` for REPLY[1]. `mouse.now` is the 3 bytes that GET_REPORT answers with. Only your program sets it: it does not follow a report that was written to REPORT or taken by the host.
 
 ## Host
 
@@ -69,22 +80,16 @@ Write the order, then one word to the mailbox of the first thread. One word come
 | 11, 12 | TOKEN1, TOGGLE1 | for polls. Write the token and 0xC3 (DATA0) after SET_CONFIGURATION and CLEAR_FEATURE(halt). The chip keeps the toggle after that |
 | 40 and more | DATA | the bytes that go or came |
 
-| Code | Name | Meaning |
-|---|---|---|
-| 0 | `OK` | done |
-| 1 | `NAK` | poll: no report. Control: NAK for more than PATIENCE frames |
-| 2 | `STALL` | refused |
-| 3 | `ERROR` | three times no right answer to one packet |
-| 4 | `LONG` | more data than asked |
+The codes (`usb.answer(word)` gives `(code, bytes)`): 0 `OK`. 1 `NAK`: a poll without a report, or in a control transfer NAK for more than PATIENCE frames. 2 `STALL`: refused. 3 `ERROR`: three times no right answer to one packet. 4 `LONG`: more data than asked.
 
-A poll is one try, so call it every 10 ms or as the endpoint descriptor says. After SET_ADDRESS wait 2 ms. A lost or damaged packet is said again in the next frame, and a repeated report is acknowledged and not given twice. An answer may come up to 16 bits late. The next packet of the chip after no answer is in the next frame.
+A poll ends at the first NAK, so call it every 10 ms or as the endpoint descriptor says. After SET_ADDRESS wait 2 ms. A lost or damaged packet is said again in the next frame, three times in all. If a device repeats a report because the ACK was lost, the chip acknowledges it, gives none of its bytes, and asks again in the next frame within the same order. That counts as one of the three tries. So the order ends with OK and the fresh report, or with NAK, STALL, or ERROR after three. An answer may come up to 16 bits late.
 
 ## Limits, measured
 
 | | Standard | Device | Host |
 |---|---|---|---|
-| answer after the end of a packet | 2 to 6.5 bits, host 7.5 | 3.6 to 5.6 | 3.4 to 5.0 |
-| wait for an answer | device 16 to 18 bits, host 18 or more | 16.9 to 17.5 | next frame |
+| answer after the end of a packet | 2 to 6.5 bits, host 7.5 | 3.6 to 5.7 | 3.4 to 5.0 |
+| wait for an answer | device 16 to 18 bits, host 18 or more | 16.9 to 17.6 | next frame |
 | rate of the other side | host 0.05 %, device 1.5 % | 5 % right, 7 % errors | 5 % right, 7 % errors |
 | every edge off by up to | | 120 ns right, 150 ns errors | 120 ns right, 150 ns errors |
 | frame, with 59.995 MHz | 1 ms, 500 ns off at most | | 1000.080 us |
@@ -92,6 +97,4 @@ A poll is one try, so call it every 10 ms or as the endpoint descriptor says. Af
 
 ## What is not done
 
-- Hubs, full speed, bulk and isochronous transfers, a second interrupt endpoint, interrupt OUT.
-- Suspend, resume and remote wakeup, debouncing at the plug, and everything analog: rise times, levels, crossover.
-- The device counts two SETUPs apart, not three: if you read the block later than two more SETUPs, the older request is gone, which is what the standard wants.
+Hubs, full speed, bulk and isochronous transfers, a second interrupt endpoint, interrupt OUT. Suspend, resume and remote wakeup, debouncing at the plug, and everything analog: rise times, levels, crossover. The device counts two SETUPs apart, not three: if you read the block later than two more SETUPs, the older request is gone, which is what the standard wants.

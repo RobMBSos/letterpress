@@ -81,7 +81,10 @@ class Bus:
         """Says one packet. hurt(wave) may change its edges."""
         wave = s.usb_wave(bits, self.rate, lambda: self.rng.uniform(-self.shake, self.shake))
         wave = hurt(wave) if hurt else wave
-        self.lines.append(line(*s.usb_read(bits)))
+        try:
+            self.lines.append(line(*s.usb_read(bits)))
+        except s.Wrong:                         # damaged on purpose, and never on a tape
+            self.lines.append("damaged")
         self.mine, start = True, ps()
         await self.play(wave, start)
         self.mine, self.trace = False, []
@@ -192,11 +195,14 @@ class Processor:
 
     def __init__(self, chip, slow=0):
         self.chip, self.mouse, self.slow, self.setups, self.resets, self.over = chip, usb.Mouse(), slow, 0x100, 0, False
-        self.requests, self.reports, self.busy = [], [], False
+        self.requests, self.reports, self.words = [], [], []
         cocotb.start_soon(self.run())
 
     async def run(self):
         while not self.over:
+            if self.words:
+                await self.chip.write(DATA, BLOCK + usb.REPORT, self.words[0])
+                self.words.pop()
             box = (await self.chip.status())["out"]
             if not box & 3:
                 if self.reports and self.mouse.configuration:
@@ -225,6 +231,12 @@ class Processor:
             for at, words in usb.reply(block, data, tokens):
                 if words:
                     await self.chip.write(DATA, at if at == 256 else BLOCK + at, words)
+
+    async def put(self, words):
+        """Writes to REPORT. Only one task may use the SPI of the chip."""
+        self.words.append(words)
+        while self.words:
+            await Timer(1, "us")
 
 
 def get(kind, value, index, length):
@@ -448,10 +460,10 @@ async def usb_device_requests(dut):
         got = await host.control(setup)
         assert got == want, f"{bytes(setup).hex(' ')}: {got}, asked was {want}"
     assert await host.control([0, 9, 1, 0, 0, 0, 0, 0]) == b""
-    await chip.write(DATA, BLOCK + usb.REPORT, usb.report(None))
+    await processor.put(usb.report(None))
     assert await host.into(1) == ("STALL", None)
     assert await host.control([2, 1, 0, 0, 0x81, 0, 0, 0]) == b""
-    await chip.write(DATA, BLOCK + usb.REPORT, usb.report(b"abcdefgh"))
+    await processor.put(usb.report(b"abcdefgh"))
     assert await host.into(1) == ("DATA0", b"abcdefgh")
     assert dut.clash.value == 0
     processor.over = True
@@ -575,7 +587,7 @@ class SoftDevice:
     def __init__(self, bus, trouble=lambda kind: ""):
         self.bus, self.trouble, self.mouse, self.gaps, self.log = bus, trouble, usb.Mouse(), [], []
         self.reports, self.over, self.setup, self.taken, self.next, self.wrong = [], False, None, b"", None, []
-        self.address = 0
+        self.address, self.stall = 0, False                 # stall: endpoint 1 says STALL after the next report
         cocotb.start_soon(self.run())
 
     async def run(self):
@@ -665,7 +677,7 @@ class SoftDevice:
             pass                                # the acknowledge does not reach the device
         elif endpoint == 1:
             self.reports.pop(0)
-            self.toggle = 1 - self.toggle
+            self.toggle, self.mouse.halted = 1 - self.toggle, self.stall
         else:
             self.sent, self.into = self.sent + len(data), 1 - self.into
             if self.tokens:
@@ -847,6 +859,38 @@ async def usb_host_tape(dut):
     await Timer(20, "us")
     await keep.stop(dut, reel, "usb_host", readings(bus, asked))
     thin(reel, 4)
+    assert not device.wrong, device.wrong
+    device.over = True
+
+
+@cocotb.test()
+async def usb_host_repeats(dut):
+    """The device repeats a report because so many acknowledges were lost. Each is acknowledged and costs one of the three tries."""
+    rng, deaf = draw("repeats"), [0]
+
+    def trouble(what):
+        if what != "deaf" or not deaf[0]:
+            return ""
+        deaf[0] -= 1
+        return what
+
+    chip, bus, device = await begin(dut, rng, trouble)
+    await enumerate_(chip, rng)
+    for lost, then, want in ((1, "report", 0), (2, "report", 0), (1, "nothing", usb.NAK), (2, "stall", usb.STALL), (3, "report", usb.ERROR)):
+        old, new = (bytes(rng.randrange(256) for _ in range(3)) for _ in range(2))
+        device.reports += [old, new][: 1 + (then == "report")]
+        deaf[0] = lost
+        assert await poll(chip) == (0, old)
+        seen = len(device.log)
+        if then == "stall":                     # as soon as the old report is over
+            device.stall = True
+        got = await poll(chip)
+        assert got == (want, new if not want else b""), (lost, then, got)
+        assert len(device.log) - seen == (lost + 1 if lost < 3 else 3), device.log[seen:]
+        if lost == 3:
+            assert await poll(chip) == (0, new)
+        dut._log.info(f"REPEATS {lost} lost, {old.hex()} once, then the order ends with {got[0]} {got[1].hex()}")
+        device.mouse.halted = device.stall = False
     assert not device.wrong, device.wrong
     device.over = True
 
