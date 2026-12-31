@@ -379,6 +379,7 @@ class SoftController:
         got = self.wires.now[1]
         while ps() < end and self.wires.now[0]:            # the other one may end the high time earlier, 3.1.7
             await self.rest(20)
+            got = got and (self.wires.now[1] or not self.wires.now[0])         # a START in the middle of a one
         self.wires.low(self.name, scl=1)
         return got
 
@@ -395,9 +396,16 @@ class SoftController:
             self.wires.low(self.name, sda=0)
             await self.rest(self.low - self.first)
             self.wires.low(self.name, scl=0)
-            await self.rest(self.again + 40)
+            await self.rest(20)
+            while not self.wires.now[0]:
+                await self.rest(20)
+            end = ps() + (self.again + 40) * NS
+            while ps() < end and self.wires.now[1]:        # the START of the other one counts for both
+                await self.rest(20)
         self.wires.low(self.name, sda=1)
-        await self.rest(self.hold)
+        end = ps() + self.hold * NS
+        while ps() < end and self.wires.now[0]:
+            await self.rest(20)
         self.wires.low(self.name, scl=1)
 
     async def end(self):
@@ -405,6 +413,9 @@ class SoftController:
         self.wires.low(self.name, sda=1)
         await self.rest(self.low - self.first)
         self.wires.low(self.name, scl=0)
+        await self.rest(20)
+        while not self.wires.now[0]:
+            await self.rest(20)
         await self.rest(self.stop + 40)
         self.wires.low(self.name, sda=0)
         await self.rest(self.free)
@@ -421,7 +432,10 @@ class SoftController:
             for j in range(what if ok and isinstance(what, int) else 0):
                 bits = [await self.bit(1) for _ in range(8)]
                 got.append(sum(b << 7 - n for n, b in enumerate(bits)))
-                await self.bit(int(j == what - 1))
+                last = int(j == what - 1)
+                if await self.bit(last) != last:           # another controller acknowledges and reads on
+                    self.wires.low(self.name, 0, 0)
+                    return "lost"
             for value in what if ok and not isinstance(what, int) else ():
                 got.append(await self.byte(value))
                 if got[-1] == "lost":
@@ -450,7 +464,7 @@ async def i2c_rival(dut, speed):
         await chip.send(0, 512)
         while wires.now == (1, 1):                         # as late as two controllers can do it
             await Timer(20, "ns")
-        await Timer(rng.randrange(200), "ns")
+        await Timer(rng.randrange(1, 200), "ns")
         got = await rival.run([(0xA0, theirs)])
         code, where = i2c.answer(await answer(chip, 0), words, 512)
         if got == "lost":
@@ -467,6 +481,88 @@ async def i2c_rival(dut, speed):
         await Timer(20, "us")
     dut._log.info(f"won {won}, lost {lost}")
     assert won and lost
+
+
+@cocotb.test()
+@cocotb.parametrize(speed=[100e3, 400e3, 1e6], case=["read", "stop", "again", "other stop"])
+async def i2c_rival_end(dut, speed, case):
+    """Two controllers whose transfers are the same until one of them ends. What the chip lets go at a NACK, a STOP or a repeated
+    START may be held low by the other one. Then the chip has lost and must not touch the wires any more."""
+    rng = draw(f"rival end {speed} {case}")
+    chip = await fresh(dut, i2c.controller(SCL, SDA, speed=speed, broken=WRONG))
+    wires = Wires(dut)
+    target = SoftTarget(wires, 0x50, delay=200)
+    count = {"lost": 0, "won": 0, "same": 0}
+    for turn in range(16):
+        target.registers = [rng.randrange(256) for _ in range(256)]
+        first, data = rng.randrange(200), [rng.randrange(256) for _ in range(4)]
+        mine = rng.randrange(1, 4)
+        if case == "read":                                  # the longer read wins, two of the same length both end
+            theirs = max(1, mine + (1, 1, 0, -1)[turn % 4])
+            if turn % 2:
+                await ask(chip, [(0x50, [first], 0)])
+                parts, order = [(0x50, None, mine)], [(0xA1, theirs)]
+            else:
+                parts, order = [(0x50, [first], mine)], [(0xA0, [first]), (0xA1, theirs)]
+            want = "won" if mine > theirs else "same" if mine == theirs else "lost"
+        elif case == "other stop":                          # the other one ends where the chip starts again
+            parts, order, want = [(0x50, [first, *data[:mine]], 2)], [(0xA0, [first, *data[:mine]])], "lost"
+        else:                                               # the other one goes on with a zero or with a one
+            one = turn % 2 and case == "stop"               # against a repeated START no one may come, 3.1.8
+            data[mine] = data[mine] & 127 | one << 7
+            parts, order = [(0x50, [first, *data[:mine]], 2 if case == "again" else 0)], [(0xA0, [first, *data])]
+            want = "won" if one else "lost"
+        words = i2c.order(*parts)
+        before = list(target.registers)
+        await chip.write(DATA, 512, words)
+        await chip.send(0, 512)
+        while wires.now == (1, 1):
+            await Timer(20, "ns")
+        await Timer(rng.randrange(1, 120), "ns")
+        other = SoftController(wires, speed)
+        other.again = 1.2e9 / speed                         # a quicker repeated START than that of the chip is in the host note
+        got = await other.run(order)
+        code, where = i2c.answer(await answer(chip, 0), words, 512)
+        await Timer(5, "us")
+        text = f"turn {turn}: chip {parts} gives {code, where}, the other one {order} gives {got}"
+        assert int(dut.uio_oe.value) & 3 == 0, text
+        assert (got == "lost") == (want == "won"), text
+        assert code == (i2c.LOST if want == "lost" else i2c.OK), text
+        count[want] += 1
+        if want != "won":                                   # its transfer is whole
+            registers = list(before)
+            for part, (begin, what) in zip(got, order):
+                if isinstance(what, int):
+                    at = first
+                    assert part == [True, *(before[at + j & 255] for j in range(what))], text
+                else:
+                    assert part == [True] * (1 + len(what)), text
+                    for j, value in enumerate(what[1:]):
+                        registers[first + j & 255] = value
+            assert target.registers == registers, text
+        if want == "lost":
+            number = {"read": mine, "stop": mine + 2, "again": mine + 2, "other stop": mine + 2}[case]
+            assert where == (int(case == "read" and len(parts[0][1] or ()) > 0), number), text
+    dut._log.info(f"{case} at {speed / 1e3:.0f} kHz: {count}")
+
+
+@cocotb.test()
+@cocotb.parametrize(speed=[100e3, 400e3, 1e6])
+async def i2c_time(dut, speed):
+    """How long some orders take, from the mailbox to the answer and from the START to the STOP."""
+    if WRONG:
+        raise AssertionError("there is nothing to break here")
+    chip = await fresh(dut, i2c.controller(SCL, SDA, speed=speed))
+    wires = Wires(dut)
+    SoftTarget(wires, 0x50, delay=300)
+    for name, parts in (("write 1", [(0x50, [1, 2], 0)]), ("read 1", [(0x50, None, 1)]), ("write and read", [(0x50, [1], 8)]), ("write 32", [(0x50, [0, *range(32)], 0)]),
+                        ("read 32", [(0x50, None, 32)])):  # fmt: skip
+        words, at = i2c.order(*parts), len(wires.trace)
+        await chip.write(DATA, 512, words)
+        await chip.send(0, 512)
+        assert await answer(chip, 0) >> 12 == 0
+        trace = wires.trace[at:]
+        dut._log.info(f"TIME {speed / 1e3:.0f} kHz {name}: {(trace[-1][0] - trace[0][0]) / US:.3f} us on the wires")
 
 
 @cocotb.test()

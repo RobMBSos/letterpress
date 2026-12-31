@@ -47,15 +47,20 @@ both:   pins r0
         cmp r0 r3
         ret
 
-again:  say 3           ; repeated START: SDA high, SCL high
+again:  say 3 x         ; repeated START: SDA high, SCL high
+        say 2
+        getl r3 pop
+        bnl 1 lost      ; SDA stays low: another controller goes on with a zero or with its STOP
+        br bad lost
+        jmp begin
 free:   say 2
-        wait voice
-        ldi r3 2        ; hear only ones: a zero on a wire that should be a one is an illegal letter
-        cfg r3 58
-        ld r2 r1 +
+begin:  ld r2 r1 +
         ldi r3 LIMIT&255
         ldih r3 LIMIT>>8
         timer set r3 watch
+        ldi r3 2        ; hear only ones: a zero on a wire that should be a one is an illegal letter
+        wait voice
+        cfg r3 58
 load:   ld r0 r1 +      ; the byte at [14:7] and a one at [6]. That one is the clock for the acknowledge
 calm:   shl r0 1        ; the bit before was a zero, there is nothing to look at
         br negative one
@@ -82,34 +87,50 @@ ack:    ldi r3 LIMIT&255
         dbnz r2 load
 
         ld r2 r1 +      ; how many bytes to read
+        ldi r0 3
         mov r2 r2
         br zero next
         wait voice
-        ldi r0 3
         cfg r0 58
-fetch:  timer set r3 watch
-        spell 8 x
+fetch:  spell 8 x
+        timer set r3 watch
         getl r0 pop
         bl 7 stuck
         st r0 r1 +
         dbnz r2 yes
-        say 1
-        jmp next
+        say 1 x         ; no acknowledge
+        ld r2 r1        ; 0 at the end of the list
+        mov r2 r2
+        getl r0 pop
+        bnl 1 lost      ; SDA is low: another controller reads on
+        br nonzero again
+        jmp stop        ; r2 is 0: OK
 yes:    say 0
         jmp fetch
 
-next:   ld r2 r1        ; 0 at the end of the list
+next:   ld r2 r1
         mov r2 r2
         br nonzero again
-        jmp stop        ; r2 is 0: OK
+        jmp stop
 clear:  ldi r2 9
         say 1
         dbnz r2 clear+1
+        wait voice
         jmp stop
 refuse: ldi r2 NACK
 stop:   say 4 x
-        getl r3 pop
-        bnl 7 tell
+        shl r2 12
+        or r2 r1
+        ldi r3 1<<SCL|1<<SDA
+        wait pin SCL 1 timer
+        wait pin SDA 1 timer    ; if it rises while SCL is high, this was a STOP
+        pins r0
+        and r0 r3
+        cmp r0 r3
+        getl r0 pop
+        bl 7 stuck
+        br zero done
+        jmp lost+2      ; another controller held SDA low and goes on with a zero
 stuck:  ldi r2 STUCK
         jmp tell
 lost:   bl 7 stuck
@@ -117,7 +138,7 @@ lost:   bl 7 stuck
         ldi r2 LOST
 tell:   shl r2 12
         or r2 r1
-        out r2
+done:   out r2
         jmp idle
 """
 )
@@ -224,7 +245,8 @@ def controller(scl=0, sda=1, thread=0, base=None, speed=400e3, limit=0.008, pati
 
 def target(address, scl=0, sda=1, thread=1, base=None, place=256, size=256, registers=(), broken=False):
     """The same for the target. place: a multiple of 256, where the registers are, one in a word. size: a power of two up to 256.
-    broken: it answers to the address above its own one too."""
+    broken: it does not look at the lowest bit of the address that it hears, and takes it as 0. So with an even address of its own it
+    answers to the next one too, and with an odd one it answers to none."""
     base = 64 * thread if base is None else base
     names = {"BASE": base, "SCL": scl, "OWN": base + 59, "MASK": size - 1, "PLACE": place}
     program = TARGET.replace("        shl r0 8\n        xor r0 r2\n", "        shr r0 2\n        shl r0 10\n        xor r0 r2\n") if broken else TARGET
@@ -258,13 +280,18 @@ def order(*parts):
 
 def answer(word, words, place=0):
     """The word from the mailbox as (code, where). `words` is the list, `place` where it is in data memory. where: (number of the
-    START, number of the byte after it) that had no acknowledge or was lost, the address is byte 0. None if all went well."""
+    START, number of the byte after it) that had no acknowledge or was lost, the address is byte 0. If only the STOP or the repeated
+    START was lost, the bytes were all right: after bytes that were sent the number is one more than that of the last byte, after
+    bytes that were read it is the last one. None if all went well."""
     code, at = word >> 12 & 7, (word & 1023) - place - 1
     k = start = 0
     while code in (NACK, LOST) and words[k]:
-        if at <= k + words[k]:
+        send = words[k]
+        if at <= k + send:
             return code, (start, at - k - 1)
-        k += 1 + words[k]
+        k += 1 + send
+        if at <= k + words[k]:
+            return code, (start, send - 1 + max(1, at - k))
         k, start = k + 1 + words[k], start + 1
     return code, None
 
