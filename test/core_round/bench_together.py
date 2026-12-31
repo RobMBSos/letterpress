@@ -19,6 +19,7 @@ next transfer at once. `rest` is a pause after each transfer."""
 
 import json
 from bisect import bisect_left, bisect_right
+import os
 from pathlib import Path
 
 import cocotb
@@ -48,6 +49,8 @@ I2C_LIST, I2C_SIZE = (896, 960), 64                        # two lists of words
 T_TX, T_RX, T_SPI, T_I2C = 0, 1, 2, 3
 SCL, SDA = 6, 7
 TICK = 16.668 * NS
+HOW = Path(__file__).resolve().parent.parent.parent / "build/core_bench/together/pair"
+PAIR = HOW.read_text().strip() if HOW.exists() else "one"   # how the pair for the UART sender goes out, see Uart.pair
 JUDGED = (AssertionError, Wrong, i2c_model.Wrong)
 
 
@@ -62,9 +65,9 @@ class Desk:
         self.lock, self.log, self.running, self.over = Lock(), [], 0, False
         self.boxes, self.news = [[] for _ in range(4)], [Event() for _ in range(4)]
 
-    async def transfer(self, name, words):
+    async def transfer(self, name, words, mhz=10):
         async with self.lock:
-            begin = ps()
+            begin, self.chip.half = ps(), round(500_000 / mhz)
             back = await self.chip.transfer(words)
             if self.rest:
                 await Timer(self.rest, "ps")
@@ -237,7 +240,7 @@ class Uart(User, Port):
         self.chip, self.box, self.most = self.line, Lock(), error
         self.bytes_in, self.bytes_out = draw(f"together uart in {title}"), draw(f"together uart out {title}")
         self.first = (form, baud)
-        self.loose, self.cts, self.fars = False, [], []
+        self.loose, self.cts, self.fars, self.how, self.quiet = False, [], [], PAIR, False
 
     async def load(self, chip):
         self.drive(1, 0)
@@ -263,8 +266,18 @@ class Uart(User, Port):
         await self.line.write(DATA, slot, [uart.frame(v, self.form.bits, self.form.parity, self.form.stop) for v in values])
         self.asked += [("byte", v) for v in values]
         async with self.box:                                # the word for RTS# may come only between whole pairs
-            await self.line.send(T_TX, slot, len(values))
+            await self.pair(slot, len(values))
         return slot + len(values)
+
+    async def pair(self, *words):
+        """"one" is what the host note says: both words in one write. The others were added after the first run. "slow" is one write at
+        5 MHz, and "two" waits until the first word is taken."""
+        await self.line.free(T_TX)
+        if self.how == "two":
+            await self.line.write(MAILBOX, T_TX, words[:1])
+            await self.line.send(T_TX, words[1])
+        else:
+            await self.desk.transfer(self.name, [MAILBOX << 14 | T_TX, *words], 5 if self.how == "slow" else 10)
 
     async def done(self, want):
         most = 5 * MS + (200 if self.cts else 3) * UART_SIZE * self.frame
@@ -349,6 +362,11 @@ class Uart(User, Port):
     async def units(self, count, pauses):
         async def unit():
             await self.done(await self.block(UART_OUT[0], [self.bytes_out.randrange(256) for _ in range(24)]))
+        if self.quiet:                                      # the far end is still, so no word for RTS# comes into a block
+            await self.safe(self.repeat(count, pauses, unit))
+            await Timer(round(3 * self.frame), "ps")
+            self.sessions.append((self.since, ps(), self.form, self.baud, self.asked, [], []))
+            return
         self.until = ps() + 60 * MS
         await self.stream(self.repeat(count, pauses, unit))
 
@@ -882,22 +900,23 @@ def moved(first, other):
 
 
 @cocotb.test()
-@cocotb.parametrize(rates=[(3_000_000, 15e6, 400), (1_000_000, 1e6, 400), (115_200, 5e6, 100)])
-async def together_edges(dut, rates):
+@cocotb.parametrize(rates=[(3_000_000, 15e6, 400), (1_000_000, 1e6, 400), (115_200, 5e6, 100)], quiet=[False, True])
+async def together_edges(dut, rates, quiet):
     """Point 3. A unit is a block of 24 frames, a select or a list. Each run has the same units and other pauses between them. How far
     the edges of a unit move from run to run is measured alone first: a pause moves the start against the divider of the voice. Together
-    they may move by one clock more than that."""
+    they may move by one clock more than that. `quiet`, added after the first run: RXD of the chip is still, so RTS# needs no words."""
     point, runs = Points(dut), {}
     for only, number in [(name, k) for name in ("uart", "spi", "i2c") for k in range(4)] + [("", 4), ("", 5)]:
         scene = await Scene(dut).open("edges", *rates, only=only)
+        scene.uart.quiet = quiet
         await scene.together(*(user.units(UNITS, draw(f"pauses {user.name} {number}")) for user in scene.users))
         await scene.judge(point, f"3 {'together' if not only else 'alone'}, run {number} at {rates}", await scene.close())
         for user in scene.users:
             runs.setdefault(user.name, []).append(user.edges()[:UNITS])
     for name, (first, *others) in runs.items():
-        with point(f"3 {name}: the edges together are where they are alone, at {rates}"):
+        with point(f"3 {name}: the edges together are where they are alone, at {rates}{', RXD is still' if quiet else ''}"):
             far = [moved(first, other) for other in others]
-            dut._log.info(f"MEASURED at {rates} the edges of {name} move by up to {far[:3]} clocks from run to run alone, and by {far[3:]} together. "
+            dut._log.info(f"MEASURED at {rates}{', RXD still,' if quiet else ''} the edges of {name} move by up to {far[:3]} clocks from run to run alone, and by {far[3:]} together. "
                           f"{sum(len(unit) for unit in first)} edges in {len(first)} units")  # fmt: skip
             need(max(far[3:]) <= max(far[:3]) + 1, f"{max(far[3:])} clocks together, {max(far[:3])} alone")
     point.end()
@@ -948,6 +967,36 @@ async def together_change(dut, victim):
         same(len(changes), 5)
         need(all(still) and all(len(user.sessions) == 1 for user in others), "one of the others had stopped before")
     await scene.judge(point, f"4 {victim} changes", errors)
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(how=["one", "slow", "two"], baud=[115_200, 500_000, 1_000_000, 2_000_000, 3_000_000])
+async def together_pair(dut, how, baud):
+    """Added after the first run, in which the count of a pair was lost: how often that is. Only the sender works, with blocks of 6
+    frames. After each pair the host reads the error bits. A lost word ends a try, because after it the sender is out of step."""
+    point, rng, sent, tries = Points(dut), draw(f"pair {baud}"), 0, []
+    for number in range(8 if baud > 2e5 else 2):
+        scene = await Scene(dut).open(f"pair {number}", baud, 15e6, 400, only="uart")
+        one, waiting, turn = scene.uart, [], 0
+        one.how = how
+        for _ in range(60):
+            await Timer(rng.randrange(1, 20 * US), "ps")
+            if len(waiting) == 2:
+                await one.done(waiting.pop(0))
+            waiting.append(await one.block(UART_OUT[turn], [rng.randrange(256) for _ in range(6)]))
+            taken = scene.desk.log[-1]
+            turn, sent = turn ^ 1, sent + 1
+            if (await one.line.read(CONTROL, 3))[0]:
+                falls = [when for when, level in uart_model.squeeze([(w, v & 1) for w, v in scene.outs.trace]) if not level and when < taken[1]]
+                starts = [when for k, when in enumerate(falls) if not k or when > falls[k - 1]]
+                first = taken[1] - 1.75 * US if how == "one" else taken[0]
+                tries.append(f"try {number}, pair {sent}: the first word was in the box at about {first / US:.3f} us, the last falls of TXD before the second one {[round(w / US, 3) for w in starts[-3:]]} us")
+                break
+        await scene.close()
+    dut._log.info(f"MEASURED pairs as '{how}' at {baud / 1e3:g} kbaud: {len(tries)} of {sent} lost their count. {' | '.join(tries[:2])}")
+    with point(f"1 no word of a pair is lost, '{how}' at {baud / 1e3:g} kbaud"):
+        need(not tries, f"{len(tries)} of {sent} lost")
     point.end()
 
 
