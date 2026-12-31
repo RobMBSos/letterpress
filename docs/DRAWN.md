@@ -88,4 +88,126 @@ If a decoder has a fault that stops it from reading a signal made from the stand
 
 ## The result
 
-Not drawn yet.
+**Of the ten, five work, five work in part, and none is left out.** That is after one round of corrections. When the judges ran for the first time, four worked, five worked in part and one did not fit.
+
+The seed is `drand 6774086 36860afc1604418e78cf671d0481deccf5f0aa6e55fcdc62e0c87703da048162`. These are the ten, in the order of the draw:
+
+| | Protocol | First | Now | What works | What is missing |
+|---|---|---|---|---|---|
+| 1 | `em4100`, RFID tag | Works | **Works** | The tag. Random numbers, repeated without a gap, at 32 and 64 cycles of the field for a bit, in fields of 100, 125 and 150 kHz | Nothing that we asked for. Tags with biphase or PSK, which the decoder does not read, are outside |
+| 2 | `dcf77`, radio clock | In part | **Works** | The station and the clock. Every field, changes of the hour, day, month, year and time zone, the leap second. Damaged minutes are refused | Nothing that we asked for. The chip clock is 1600 Hz here, see below |
+| 3 | `sda2506`, EEPROM | In part | In part | The controller. Read, erase and write, with both sequences of the data sheet | The decoder reads a right signal wrongly at some sample rates |
+| 4 | `lpc`, bus of PC boards | **Does not fit** | In part | Host and peripheral. I/O, memory and firmware cycles, waits, errors, a cycle that is given up | The speed: 1.5 MHz as host and 1.2 MHz as peripheral instead of 33. More below |
+| 5 | `stepper_motor` | Works | **Works** | STEP and DIR for a real driver chip, up to 250,000 steps a second, with turns and pauses | Nothing that we asked for |
+| 6 | `avr_pdi`, debug port of AVR XMEGA | In part | In part | Programmer and target. All eight instructions, guard times, BREAK, faults on the line | The decoder stops at a BREAK |
+| 7 | `aud`, branch trace of Renesas | Works | **Works** | The processor side at 10 and 15 MHz, all four widths, interrupted addresses | Nothing that we asked for. 20 MHz is allowed too and does not work |
+| 8 | `tdm_audio` | In part | In part | Sender and receiver, each as master and as slave, 8 slots of 32 bits, 16 of 16 and others | The decoder cannot read one of the two formats. As a slave that sends, the chip is too slow for 8 slots at 48 kHz |
+| 9 | `flexray` | In part | In part | Frames up to 254 bytes and symbols, both channels, both directions, at 2.5, 5 and 10 Mbit/s. One time slot that follows another node | A whole node: startup, wakeup, common time, schedule |
+| 10 | `graycode`, rotary encoder | Works | **Works** | Encoder and counter with 2 to 8 wires, up to 400,000 steps a second. A jump is reported | Nothing that we asked for |
+
+"What we asked for" is a sheet for each protocol, `test/drawn_round/<name>_scope.md`. It says what "works" means, and was written from the standard or data sheet before the program existed. "Works" is about that sheet. It does not mean that every option of the standard is there. `graycode` and `stepper_motor` are closer to signals than to protocols, as said above. They were easy.
+
+### The corrections
+
+**The rules do not say whether a program may be corrected after its judge has seen it.** We should have written that down before the draw. The coordinator allowed one round, after the first results were known. If you do not accept that, take the column "First".
+
+The first run found five faults, in four of the ten programs:
+
+| Protocol | Fault | How it was found |
+|---|---|---|
+| `dcf77` | A clock that starts in second 58, just after the mark, lost the first whole minute | 38 of 39 checks held |
+| `tdm_audio` | A receiver that takes the frame signal with the bit clock missed the first frame of the chip as master | 182 of 219 |
+| `avr_pdi` | The programmer left no 1 between a BREAK and the next byte. The target never answered and the chip waited for ever | 62 of 68 |
+| `lpc` | Inputs were taken too late. The other side may change them 2 ns after the clock, and the chip needed up to about 17 | 85 to 91 of 228, with this and the next |
+| `lpc` | The peripheral answered one clock early | |
+
+As host, `lpc` also worked only if the clock of the bus stood still at the start. The bench told this but did not count it: none of 12 checks with a running clock held. The programs of the other six did not change what they do after the first run.
+
+After the corrections the bench got more checks, and none was made easier. Some checks are only told: they are printed, but they do not decide. These are the counts now:
+
+| Protocol | Checks that decide | Hold | Only told | Of these, fail |
+|---|---|---|---|---|
+| `dcf77` | 42 | 42 | 0 | 0 |
+| `tdm_audio` | 219 | 218 | 0 | 0 |
+| `avr_pdi` | 78 | 78 | 7 | 0 |
+| `lpc` | 452 | 452 | 276 | **50** |
+| `graycode` | 77 | 77 | 0 | 0 |
+
+The one of `tdm_audio` is the 192,292 frames a second at 192 kHz, see the next list. The 50 of `lpc` are **all 48 checks of the times of its outputs**, and 2 of 12 with a clock or a sender outside of what we asked for. The other 216 use a friendlier other side, which moves its signals at the falling edge, and they hold.
+
+In the bench of the other five every check that decides holds: 6 for `em4100`, 3 for `sda2506`, 2 for `stepper_motor`, 2 for `aud` and 34 for `flexray` with one seed. These checks are larger, one is often a whole program run. It also prints a `NO` that does not decide in three cases, and all three are in the lists below: the decoder of `sda2506`, the wrong end of a frame at 10 Mbit/s, and the whole node of `flexray`.
+
+### What the coordinator decided before the programs
+
+Where the rules left a choice, the stricter reading was taken.
+
+- `sda2506`, `avr_pdi`, `tdm_audio` and `lpc` can be "works in part" at best, because the decoder cannot read one right signal of each.
+- `lpc` with a slower clock still has to keep the set-up and hold times of the receiver, and two sides may never drive the bus at once. If an output is late, that is named and does not decide.
+- `dcf77` may still count as "works": at a leap second the decoder prints a warning and reads every field right.
+
+### What the chip does not do
+
+- **`lpc`, speed:** At 33 MHz four bits last 1.8 clocks of the chip, and a letter needs two.
+- **`lpc`, late outputs:** An output has to change 2 to 11 ns after the clock rises, and to let go of the bus within 28. None of the 48 checks of this holds. In a regular cycle the four data wires change after 50 to 83 ns and let go after 50 to 67, and `LFRAME#` of the host changes after 101 to 167. It takes longer when a cycle is given up. The host then moves `LFRAME#` after up to 427 ns. The peripheral lets go after up to 799 ns at 1.2 MHz, and up to 1551 at slower clocks, because it looks at `LFRAME#` only while the clock is low and then needs about 360 ns more. That is still before the clock rises again. The bus works only because the clock is slow.
+- **`lpc`, a late sender:** The peripheral fails if the other side is ready only 7 ns before the clock rises, which is all the set-up time that a receiver may ask for. Those are the 2 of 12. Table 18 of the data sheet SST49LF080A does not allow such a sender at a slow clock: outputs are valid 2 to 11 ns after the rise, whatever the period is. We did not have the PCI specification, from which LPC takes its times.
+- **`lpc`, functions:** There is no DMA and no bus master. A firmware peripheral cannot wait on a write or report an error. The chip needs a reset after each cycle.
+- **`tdm_audio`:** As a slave it sends up to a bit clock of 5.4 MHz, and 8 slots of 32 bits at 48 kHz need 12.288. It receives up to 12.5 MHz as slave and 10 as master, and sends up to 15 as master. One source goes to 24.576. At 192 kHz as master it makes 192,292 frames a second, which is over the limit. That is the check that does not hold.
+- **`flexray`:** This is not a node. It cannot start or wake a network, correct its clock by several others, or keep a schedule. It has one slot for each channel. **At 10 Mbit/s it takes a frame with a wrong end as a good one**, if both check sums are right.
+- **`avr_pdi`:** The programmer runs up to 2 MHz and the target from 10 to 375 kHz. The sources name no highest speed. The target is a memory of 256 bytes, not a real microcontroller.
+- **`aud`:** Only 10 and 15 MHz. The standard allows 10 to 20.
+
+**The clock of the chip** is 60 MHz, but 1600 Hz for `dcf77`, as rule 3 allows, because one message lasts a minute.
+
+### What the decoder cannot read
+
+These signals follow the standard. They are kept in the self-checks of the models, or made by the bench.
+
+- **`sda2506`:** The decoder waits the wrong time before it takes a bit of an answer. At 800 kHz it reads every byte. At 60 MHz it gets the bit before.
+- **`lpc`:** It reads only reads without waits, and only if the data change after the falling edge. It does not read writes, waits, firmware cycles, or data that change after the rising edge, as the standard has it.
+- **`avr_pdi`:** It stops with an error at the end of a BREAK.
+- **`tdm_audio`:** It has no option for the left-justified format and reads it one bit late.
+
+In all these cases our model judged alone. It also judges the last step of `graycode` and `stepper_motor`, which the decoders never print.
+
+### What was not tried
+
+- **No real wire and no real device.** All of this is simulation, without noise. The far ends are programs.
+- `avr_pdi`: the protection and the times of a real flash memory. `stepper_motor`: the longest pauses, up to 9.5 minutes. `aud`, `em4100`: clocks other than those in the table.
+- **Gates.** The checks above ran on the Verilog. A much shorter test ran on the gates of the layout, for example only the start of one number for `em4100`. It passed for nine of the ten. The one for `graycode` was stopped before its end. Until then it had no error, with the encoder on 2 to 8 wires and the counter on 2 to 6.
+
+### What a real wire needs
+
+| Protocol | Outside the chip |
+|---|---|
+| `em4100` | Coil, rectifier, a clock taken from the field, a switch that loads the coil |
+| `dcf77` | A receiver module for 77.5 kHz. A station needs a transmitter |
+| `sda2506` | A pull-up on the data wire, and levels of 5 V |
+| `lpc` | Pull-ups, drivers for PCI levels, the clock of the board, and a board that runs this slowly |
+| `stepper_motor` | A driver chip such as the DRV8825, its supply and the motor |
+| `avr_pdi` | Level shifting and a pull-up on the data wire |
+| `aud` | Level shifting and the probe |
+| `tdm_audio` | The converters and their system clock |
+| `flexray` | A bus driver for each channel, termination and cable |
+| `graycode` | Disc, light, sensors and pull-ups. Mechanical contacts also need a filter |
+
+### What we had expected
+
+`lpc` was expected not to fit, with a part at a slower clock. That is what came out, after the corrections. `flexray` was expected to be a part at best, and it is.
+
+For the other eight we saw no limit of pins or speed. **That was wrong for two:** `tdm_audio` is too slow for the usual 8 slots at 48 kHz when it sends as a slave, and `aud` does not reach its 20 MHz. We also did not foresee that four of the ten decoders cannot read a right signal.
+
+### Who did what, and how to repeat it
+
+Two AI models from different companies crossed the work. Claude Opus 5.6 wrote the programs for `em4100`, `sda2506`, `stepper_motor`, `aud` and `flexray`, and GPT-6.3 Astra wrote their models and judged them. For the other five it was the other way round. The models came first and did not change afterwards. The coordinator repeated both benches with seeds that the authors did not know. The author of this text wrote none of the programs, models or benches, and ran both benches again with a new seed.
+
+The programs are in [tools/drawn](../tools/drawn), each with a note for its host. The sheets, models and benches are in [test/drawn_round](../test/drawn_round).
+
+```sh
+SEED="any words" TAPES=yes tools/drawn_astra.sh             # the programs of Opus, with the sigrok decoders
+for name in graycode tdm_audio avr_pdi lpc dcf77_sender dcf77_clock dcf77_damage; do
+  SEED="any words" TAPES=yes tools/drawn_opus.sh $name      # the programs of Astra
+done
+WRONG=yes tools/drawn_astra.sh em4100                       # a program with a mistake, which has to be noticed
+```
+
+All contents come from the seed (rule 8). The seeds of the authors were `draw-1` to `draw-5` for the first line, which is `SEED=draw SEEDS=5`, and `letterpress`, `b` and `second` for the others. Ours was `publish 2026-12-31`. The decoders need the image `letterpress-sigrok`, which `tools/judge.sh` builds.
