@@ -87,6 +87,35 @@ class Uart(Case):
             for error in (0.0095, -0.0095):
                 self.assertEqual(len(uart.read(uart.wave(form, 1e6, items, error), form, 1e6)), 40)
 
+    def test_silence_is_no_rate(self):
+        """0.26 bit of silence after each frame is no slow rate, but slow bits are, and so are fast ones, and frames without edges prove
+        nothing."""
+        rng, bit = random.Random(5), 2 * US
+
+        def spaced(values, silence, error=0.0):
+            trace, at = [(0, 1)], 4 * US
+            for value in values:
+                one = uart.wave(N81, 5e5, [Item("byte", value)], error, start=at, rest=0)
+                trace += one[1:] if one[0][0] < at + 1 and one[0][1] else one
+                at += (10 / (1 + error) + silence) * bit
+            return [(round(ps), level) for ps, level in trace]
+
+        values = [rng.randrange(256) for _ in range(60)]
+        for clock in (False, True):
+            trace = spaced(values, 0.26)
+            got = uart.read(grid(trace) if clock else trace, N81, 5e5)
+            self.assertEqual([frame.value for frame in got], values)
+            self.assertAlmostEqual(uart.speed(got, 5e5) / 5e5, 1, 2)
+            self.assertAlmostEqual(max(uart.gaps(got, 5e5)), 0.26, 1)
+        for error in (0.013, -0.013):
+            for silence in (0, 0.1, 0.26):
+                self.refuse("too long|the rate|early|edge", uart.read, spaced(values, silence, error), N81, 5e5)
+                frames = [uart.Frame(round(k * (10 / (1 + error) + silence) * bit), "byte", 0x55, 10,
+                                     tuple((j * bit, j * bit * (1 / (1 + error) - 1)) for j in range(1, 10))) for k in range(30)]  # fmt: skip
+                if silence < 0.2 if error < 0 else not silence:            # more than that is no row of frames
+                    self.refuse("too long|the rate", uart.speed, frames, 5e5)
+        self.refuse("the rate", uart.read, spaced([255] * 60, 0.26), N81, 5e5)
+
     def test_break_is_read(self):
         items = [Item("byte", 0x55), Item("break", 11, 1), Item("byte", 0), Item("break", 200, 1), Item("byte", 0xFF)]
         got = uart.read(uart.wave(N81, 1e6, items), N81, 1e6)

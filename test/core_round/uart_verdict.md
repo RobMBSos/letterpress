@@ -145,3 +145,11 @@ All 19 lists of tests fail as they should, for the reason that TXD is turned ove
 ## On the gates
 
 `uart_gates.*`, Icarus, seed `letterpress`: 2 of 2 tests, 16 of 16 checks, in 16 minutes, with the two cases that failed before.
+
+# Change of the judge after correction 1: silence is no rate
+
+`uart_model.speed` took frames that follow each other with less than 0.3 bit between them as frames without a gap, and judged the rate from start to start. With flow control the chip leaves about 0.26 bit of silence after each frame at 500 kbaud, and the judge said "the rate is 486974 baud, 500000 were asked", although every edge inside the frames was right. That was an error of the judge. The wire is high in the stop bit and in idle, and idle may have any length, because each frame is timed from its own start edge, so a later start is no slower bit. Point 3 asks for the rate of the bits, point 6 has its own limit for the silence, one bit.
+
+What it does now: if the starts come more than 1 % too late, the edges inside the same frames have to show that a bit is at most 1 % too long, and their rate is given. If those frames have too few edges to show it, it stays a failure. Starts that come more than 1 % too early stay a failure in any case. The silence is its own number, `gaps()`. The limit of 1 %, the place of each edge and the earliest start of the next frame are as before. `check_models_opus.py` has a test for both sides: 0.26 bit of silence passes, bits that are 1.3 % too long or too short are refused with and without silence.
+
+No result above changes: each of them passed with the stricter reading.
