@@ -44,17 +44,19 @@ if __name__ == "__main__":
     sys.exit(decode(Path(sys.argv[1])))
 
 import cocotb
-from cocotb.triggers import First, ReadOnly, ReadWrite, Timer
+from cocotb.triggers import First, ReadOnly, ReadWrite, RisingEdge, Timer
 from cocotb.utils import get_sim_time
 
 from chip import DATA, GATES
-from test import power_up
+from test import CLOCKS, power_up
 from standards import Wrong, need
 from check_models_astra import flip
 import stepper_motor_model as motor
 
 sys.path.insert(0, str(HERE.parents[1] / "tools" / "drawn"))
 import stepper_motor as step
+import aud_model as aud
+import aud as aud_program
 import em4100_model as em
 import em4100 as tag_program
 
@@ -332,4 +334,83 @@ async def em4100(dut):
     for rng in bench.seeds():
         for div in ([32] if SHORT else [32, 64]):
             await tags(bench, rng, div, [150_000] if SHORT else [100_000, 125_000, 150_000])
+    bench.finish()
+
+
+async def exact_clock(pin):
+    # Three cycles in 50 ns. Rounding each half to 8334 ps would make
+    # a six-cycle AUDCK 100008 ps, outside the standard.
+    while True:
+        for period in (16_667, 16_666, 16_667):
+            await delay(8333)
+            pin.value = 0
+            await delay(period - 8333)
+            pin.value = 1
+
+
+async def branches(dut, label, rng, mhz):
+    base = rng.randrange(1 << 28, 1 << 32)
+    plan = [(base, 0, 0), (base ^ 0xf0000123, 0, 3), (base ^ 5, 0, 0),
+            (base ^ 0xd4, 1, 0), (base ^ 0xa123, 0, 0)]
+    if not SHORT:
+        for i in range(40):
+            width = rng.choice((1, 2, 4, 8))
+            last = plan[-1][0]
+            address = last ^ rng.randrange(1 << (4 * (width - 1)), 1 << (4 * width))
+            plan.append((address, rng.choice((0, 0, 1, 3)), 0))
+    wanted, words, symbols = [], [], []
+    previous = 0
+    for address, pause, cut in plan:
+        words.extend(aud_program.branch(address, pause, cut))
+        n = aud.width(previous, address)
+        symbols.append(2 | (8 + aud.LENGTHS.index(n)) << 2)
+        symbols.extend((address >> (4 * i) & 15) << 2 for i in range(cut or n))
+        if not cut:
+            previous = address
+            wanted.append(address)
+            symbols.extend([aud.IDLE] * pause)
+    chip = await start(dut)
+    mask = await load(chip, aud_program.parts(mhz=mhz, wrong=WRONG))
+    await chip.write(DATA, 576, words)
+    await RisingEdge(dut.clk)
+    CLOCKS.pop().stop()
+    clock = cocotb.start_soon(exact_clock(dut.clk))
+    await chip.run(mask)
+    await delay(45 * US)
+    trace = []
+    task = cocotb.start_soon(observe(trace, lambda: int(dut.bus.value) & 63, dut.bus))
+    try:
+        await chip.send(3, aud_program.start(576, len(plan)))
+        assert await chip.receive(3, 500) == 0
+        await delay(6 * US)
+    finally:
+        task.cancel()
+        clock.cancel()
+        await delay(1)
+    rises = [i for i in range(1, len(trace)) if trace[i][1] & 1 and not trace[i - 1][1] & 1]
+    need(len(rises) > 4, "missing AUD clock")
+    begin = rises[0] - 1
+    end = rises[-1]
+    edges = trace[begin:end] + [(trace[end][0], trace[end - 1][1])]
+    got = aud.device(edges)
+    need(got == wanted, f"addresses {got[:6]} expected {wanted[:6]}")
+    raw = [trace[i - 1][1] for i in rises[:-1]]
+    first = next(i for i, v in enumerate(raw) if v != aud.IDLE)
+    need(raw[first:first + len(symbols)] == symbols and all(v == aud.IDLE for v in raw[first + len(symbols):]),
+         "wrong command, data or pause")
+    tape(label, edges, 200_000_000, "aud:audck=0:naudsync=1:audata3=5:audata2=4:audata1=3:audata0=2",
+         "dest", [f"0x{x:08X}" for x in wanted])
+    t = trace[rises[0]][0]
+    reject("duty", aud.read, flip(edges, t + 2000, trace[rises[0] + 1][0]))
+    reject("glitch", aud.read, flip(edges, t + 2000, t + 4000, 2))
+    reject("delay", aud.read, flip(edges, t + 41_000, t + 42_000, 4))
+    dut._log.info(f"AUD {len(got)} destinations, {len(symbols)} symbols, 3 damages refused")
+
+
+@cocotb.test()
+async def aud_trace(dut):
+    bench = Bench(dut)
+    for rng in bench.seeds():
+        for mhz in ([15] if SHORT else [10, 15]):
+            await bench.case(f"1,2 {mhz} MHz", branches, rng, mhz, fault="wrong address compression")
     bench.finish()
