@@ -377,6 +377,22 @@ async def tenbase_margin(dut, ppm):
 
 
 @cocotb.test()
+@cocotb.parametrize(ppm=[-100, 100])
+async def tenbase_loss(dut, ppm):
+    """Added after the first run: how many of 200 frames are lost near the end of the tolerance. No test fails here."""
+    rng, out = draw(f"loss {ppm}"), []
+    station = Station(dut, rng)
+    await station.open()
+    for shake in (12.5, 13, 13.5):
+        bodies, before = [content(rng, rng.randrange(60, 200), station.own) for _ in range(200)], len(station.told)
+        end = station.talk(schedule(rng, bodies, ps() + 5 * US, gap=30 * US, options=loose(rng, ppm, shake * NS)))
+        await station.serve(end + 500 * US)
+        got = {told.data for told in station.told[before:]}
+        out.append((shake, sum(model.filled(body) not in got for body in bodies)))
+    dut._log.info(f"MEASURED at {ppm:+d} ppm, as (ns that an edge is off at most, frames of 200 that were lost): {out}")
+
+
+@cocotb.test()
 @cocotb.parametrize(part=[0, 1])
 async def tenbase_sizes(dut, part):
     """Point 6: length and contents, from 64 to 1518 bytes, with steady edges."""
@@ -829,6 +845,31 @@ async def tenbase_collision(dut, where):
         met = [any(a < part[-1][0] and b > part[0][0] for _, a, b in model.activity(station.said)) for part in whole]
         same([model.read_frame(part).body for part, hit in zip(whole, met) if not hit], mine)
     point.end()
+
+
+@cocotb.test()
+async def tenbase_late(dut):
+    """Added after the first run: how near to the end of a frame a collision may begin and is still seen. No test fails here."""
+    rng, out = draw("late"), []
+    station = Station(dut, rng)
+    await station.open()
+    host = Host(station)
+    for before in (40, 30, 20, 15, 12, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1.3):
+        seen = 0
+        for _ in range(8):
+            body, since, count = content(rng, rng.randrange(60, 130)), ps(), len(station.replies)
+            station.send(body)
+            start = await begins(station, since)
+            await until(start + (8 + len(body) + 4) * 8 * BIT - (before - rng.random() * 0.3) * US)
+            await station.say(model.wave(content(rng, 60), ps() + 1, rng=rng))
+            while len(station.replies) == count:
+                need(ps() < since + 20 * MS, "no completion")
+                await Timer(5, "us")
+            await Timer(20, "us")
+            seen += sum(len(part) > 2 and part[0][0] >= since for part in model.bursts(station.td.trace[1:])) > 1
+        out.append((before, seen))
+    await host.stop()
+    dut._log.info(f"MEASURED as (us from the start of the collision to the end of the frame, of 8 collisions the chip saw): {out}")
 
 
 @cocotb.test()
