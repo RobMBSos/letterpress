@@ -71,4 +71,17 @@ if __name__ == "__main__":
             for i in range(0, len(group), 128):
                 compare(group[i:i+128], signals)
             print("sigrok", role, "signalling" if signals else "packets", len(group), "matched")
+    # Preserve out-of-tolerance captures. Decoder lock on those is an
+    # observation, separate from comparison of *all* chip transmissions.
+    stress = [r for r in rows if r[1] == "stress"]
+    if stress:
+        differences = 0
+        for row in stress:
+            try:
+                compare([row], False)
+            except AssertionError as error:
+                if not differences:
+                    print("First out-of-spec peer difference", error)
+                differences += 1
+        print("sigrok out-of-spec peer packets", len(stress), "differences", differences)
     print("Deliberately malformed or misaddressed peer stimuli excluded", sum(r[1] == "fault" for r in rows))

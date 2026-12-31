@@ -114,7 +114,8 @@ class Bus:
             edges = [(t + (self.jitter if i % 2 else -self.jitter), v)
                      if 0 < i < len(edges)-3 else (t, v) for i, (t, v) in enumerate(edges)]
         self.last = await self.drive(edges)
-        record(self.name, "fault" if damaged or not stuff else "peer", self.last, raw)
+        source = "stress" if abs(self.rate) > (.015 if self.host else .0005) else "peer"
+        record(self.name, "fault" if damaged or not stuff else source, self.last, raw)
 
     async def take(self, limit, answer=False):
         if not self.pending:

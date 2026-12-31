@@ -38,7 +38,7 @@ class Device:
     async def snapshot(self):
         return await self.chip.read(DATA, BLOCK, 72)
 
-    async def reset(self, interrupt=False):
+    async def reset(self, interrupt=False, short=False):
         before = (await self.snapshot())[2]
         if interrupt:
             await self.b.send(m.token(m.SETUP, self.address))
@@ -46,13 +46,20 @@ class Device:
             await self.b.drive(cut)
             await wait(m.BIT)
         start = now()
-        edges = await self.b.drive([(start, m.SE0), (start + 10 * MS, None)])
+        # A powered function enters Default on reset (§9.1.1). On gates
+        # only, shorten both phases to exercise recognition (§7.1.7.5).
+        duration = 50000 if short else 10 * MS
+        edges = await self.b.drive([(start, m.SE0), (start + duration, None)])
         record(self.b.name, "peer", edges, "reset")
         self.b.last = None
         self.mouse.reset()
         self.address = 0
-        await self.idle(10)
-        m.reset(edges[1][0] - start, now() - edges[1][0])
+        if short:
+            await self.b.quiet(50000)
+            print("USB abbreviated gate reset 50 us, recovery 50 us")
+        else:
+            await self.idle(10)
+            m.reset(edges[1][0] - start, now() - edges[1][0])
         await self.notices(True)
         block = await self.snapshot()
         m.require(block[2] != before, "reset counter unchanged")
@@ -217,6 +224,7 @@ async def device_enumerate(dut):
         await d.notices(True)
         expect(await d.exchange(host.control(0xa1, 1, 0x100, length=3)), payload, "GET_REPORT")
     await d.reset(interrupt=True)
+    host = m.Host()  # the external host must also forget the previous address
     await d.inp(None, 1, address)
     await d.inp(None, 1, 0)
     expect(await d.exchange(host.control(0x80, 8, length=1)), bytes([0]), "reset configuration")
@@ -228,6 +236,7 @@ async def device_enumerate(dut):
 async def device_control(dut):
     b = await load(dut, False, "device-control")
     d = Device(b)
+    await d.reset(short=SHORT)
     addr = b.rng.randrange(1, 128)
     req = setup(0, 5, addr)
     await d.begin(req)
@@ -271,6 +280,7 @@ async def device_control(dut):
 async def device_out(dut):
     b = await load(dut, False, "device-out")
     d = Device(b)
+    await d.reset(short=SHORT)
     payload = b.rng.randbytes(64)
     req = setup(0x40, 31, length=len(payload))
     await d.begin(req)
@@ -295,6 +305,7 @@ async def device_out(dut):
 async def device_damage(dut):
     b = await load(dut, False, "device-damage")
     d = Device(b)
+    await d.reset(short=SHORT)
     req = setup(0xc0, 0xff, 0xffff, 8)
     packet = m.data(0, req)
     if not BROKEN:
@@ -323,6 +334,7 @@ async def device_damage(dut):
 async def device_smoke(dut):
     b = await load(dut, False, "device-smoke")
     d = Device(b)
+    await d.reset(short=SHORT)
     req = setup(0x80, 6, 0x100, 8)
     await d.begin(req)
     await d.inp(m.NAK)
@@ -341,6 +353,7 @@ async def device_wait(dut):
     """Infer the ACK acceptance window from the next data PID and contents."""
     b = await load(dut, False, "device-wait")
     d = Device(b)
+    await d.reset(short=SHORT)
     req = setup(0xc0, 0x55, length=16)
     for delay, accepted in ((2.01, True), (7.49, True), (15.99, True), (18.01, False),
                             (16.8, True), (17.6, False)):
@@ -359,6 +372,7 @@ async def device_wait(dut):
 
 async def receive_margin(d, cases):
     b = d.b
+    await d.reset()
     for rate, jitter in cases:
         b.rate, b.jitter = rate, jitter
         print("USB device peer rate offset", rate, "edge ns", jitter, flush=True)
@@ -375,6 +389,12 @@ async def receive_margin(d, cases):
 @cocotb.test(skip=BROKEN or SHORT)
 async def device_rates(dut):
     await receive_margin(Device(await load(dut, False, "device-rates")),
+                         [(r, 0) for r in (-.00049, .00049)])
+
+
+@cocotb.test(skip=BROKEN or SHORT)
+async def device_claim(dut):
+    await receive_margin(Device(await load(dut, False, "device-claim")),
                          [(r, 0) for r in (-.00049, .00049, -.049, .049)])
 
 

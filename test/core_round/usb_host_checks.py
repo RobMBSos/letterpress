@@ -38,10 +38,15 @@ class Host:
             expect(raw, b'', "unexpected host packet")
 
     async def tx(self, expected, answer=False):
-        for _ in range(10):
-            raw, edges = await self.b.take(3*MS, answer)
+        # During the 10 ms between polls, ten or more frame markers
+        # may already be queued. Keep their timestamps for finish().
+        deadline = now() + 3*MS
+        while now() < deadline:
+            raw, edges = await self.b.take(deadline-now(), answer)
             if raw or answer:
                 break
+        else:
+            raise AssertionError(f"host packet {expected!r} absent before {deadline} ns")
         expect(raw, expected, "host packet")
         if self.unanswered is not None:
             m.timeout((edges[0][0] - self.unanswered)/m.BIT, True)
@@ -193,7 +198,9 @@ async def host_setup(dut):
         request = setup(0x80, 6, 0x100, 8)
         await h.begin(request, patience=2)
         await h.setup_stage(request)
-        for _ in range(3):
+        # PATIENCE counts the NAK ending the order, per the corrected
+        # host contract. USB does not assign a retry count here.
+        for _ in range(2):
             await h.tx(m.token(m.IN, 0))
             await h.reply(m.NAK)
         await h.done(1)
@@ -271,7 +278,12 @@ async def margins(dut, name, cases):
 
 @cocotb.test(skip=BROKEN or SHORT)
 async def host_rates(dut):
-    await margins(dut, "host-rates", [(r, 0, 3) for r in (-.0149, .0149, -.049, .049)])
+    await margins(dut, "host-rates", [(r, 0, 3) for r in (-.0149, .0149)])
+
+
+@cocotb.test(skip=BROKEN or SHORT)
+async def host_claim(dut):
+    await margins(dut, "host-claim", [(r, 0, 3) for r in (-.0149, .0149, -.049, .049)])
 
 
 @cocotb.test(skip=BROKEN or SHORT)

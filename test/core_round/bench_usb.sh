@@ -2,13 +2,19 @@
 # Copyright (c) 2026 The Letterpress authors
 # SPDX-License-Identifier: Apache-2.0
 # Run from the repository root. BROKEN=yes expects CRC16 failures in both roles.
-# SHORT=yes or GATES=yes selects one control read per role without a long bus reset.
+# SHORT=yes or GATES=yes selects one control read per role with a brief device reset.
+# MARGINS=yes samples peer clock tolerance in a separate run.
 set -eu
 cd "$(dirname "$0")/../.."
 export CORE_SEED=${CORE_SEED:-core-1} BROKEN=${BROKEN:-no}
 export GATES=${GATES:-no} SHORT=${SHORT:-no} FILTER=${FILTER:-}
+export MARGINS=${MARGINS:-no}
 export LABEL=${LABEL:-$CORE_SEED-$BROKEN-$GATES-$SHORT}
 export MODULE=core_round.usb_device_checks,core_round.usb_host_checks
+if [ "$MARGINS" = yes ]; then
+  export MODULE=core_round.usb_margins
+  LABEL=$LABEL-margins
+fi
 dir=build/usb-$LABEL
 mkdir -p "$dir"
 : > "$dir/pins.jsonl"
