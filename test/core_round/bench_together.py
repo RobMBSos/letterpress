@@ -50,8 +50,7 @@ I2C_LIST, I2C_SIZE = (896, 960), 64                        # two lists of words
 T_TX, T_RX, T_SPI, T_I2C = 0, 1, 2, 3
 SCL, SDA = 6, 7
 TICK = 16.668 * NS
-HOW = Path(__file__).resolve().parent.parent.parent / "build/core_bench/together/pair"
-PAIR = HOW.read_text().strip() if HOW.exists() else "one"   # how the pair for the UART sender goes out, see Uart.pair
+WORDS = 460, 399                                           # by the notes: with flow control and without
 JUDGED = (AssertionError, Wrong, i2c_model.Wrong)
 
 
@@ -66,23 +65,14 @@ class Desk:
         self.lock, self.log, self.running, self.over = Lock(), [], 0, False
         self.boxes, self.news = [[] for _ in range(4)], [Event() for _ in range(4)]
 
-    async def transfer(self, name, words, mhz=10):
+    async def transfer(self, name, words):
         async with self.lock:
-            return await self.now(name, words, mhz)
-
-    async def now(self, name, words, mhz=10):
-        begin, self.chip.half = ps(), round(500_000 / mhz)
-        back = await self.chip.transfer(words)
-        if self.rest:
-            await Timer(self.rest, "ps")
-        self.log.append((begin, ps(), name))
-        return back
-
-    async def series(self, name, *transfers):
-        """These follow each other, and nobody comes between."""
-        async with self.lock:
-            for words in transfers:
-                await self.now(name, words)
+            begin = ps()
+            back = await self.chip.transfer(words)
+            if self.rest:
+                await Timer(self.rest, "ps")
+            self.log.append((begin, ps(), name))
+            return back
 
     async def turn(self, on=0, off=0):
         """The run bits of all threads are one word, so the host keeps a copy."""
@@ -250,11 +240,11 @@ class Uart(User, Port):
         self.chip, self.box, self.most = self.line, Lock(), error
         self.bytes_in, self.bytes_out = draw(f"together uart in {title}"), draw(f"together uart out {title}")
         self.first = (form, baud)
-        self.loose, self.cts, self.fars, self.how, self.quiet, self.plain = False, [], [], PAIR, False, False
+        self.loose, self.cts, self.fars, self.quiet, self.plain = False, [], [], False, False
 
     async def load(self, chip):
         self.drive(1, 0)
-        tx, rx = (uart.sender(), uart.receiver()) if self.plain else (uart.sender(9, 9), uart.receiver(8, 9))
+        tx, rx = (uart.sender(), uart.receiver()) if self.plain else (uart.sender(9, 9, rx_base=UART_RX), uart.receiver(8, 9))
         size = await chip.load(T_TX, tx, {"BASE": UART_TX}) + await chip.load(T_RX, rx, {"BASE": UART_RX, "RING": RING})
         await self.pages(*self.first)
         return size
@@ -276,28 +266,10 @@ class Uart(User, Port):
     async def block(self, slot, values):
         await self.line.write(DATA, slot, [uart.frame(v, self.form.bits, self.form.parity, self.form.stop) for v in values])
         self.asked += [("byte", v) for v in values]
-        async with self.box:                                # the word for RTS# may come only between whole pairs
-            await self.pair(slot, len(values))
+        await self.line.write(DATA, UART_ORDER[slot], uart.order(slot, len(values)))
+        async with self.box:                                # orders and the words for RTS# go to one box, each after a look at it
+            await self.line.send(T_TX, UART_ORDER[slot])
         return slot + len(values)
-
-    def mail(self, slot, count):
-        """The one transfer to the mailbox that starts a block. The order itself is in data memory before."""
-        return [MAILBOX << 14 | T_TX, UART_ORDER[slot]] if self.how == "order" else [MAILBOX << 14 | T_TX, slot, count]
-
-    async def pair(self, *words):
-        """"one" is what the host note of a3ada6e says: both words in one write. "slow" is one write at 5 MHz, and "two" waits until the
-        first word is taken, both added after the first run. "order" is for correction 2: the pair is in data memory, and one word
-        with its place goes to the mailbox."""
-        if self.how == "order":
-            await self.line.write(DATA, UART_ORDER[words[0]], uart.order(*words))
-            await self.line.send(T_TX, UART_ORDER[words[0]])
-            return
-        await self.line.free(T_TX)
-        if self.how == "two":
-            await self.line.write(MAILBOX, T_TX, words[:1])
-            await self.line.send(T_TX, words[1])
-        else:
-            await self.desk.transfer(self.name, [MAILBOX << 14 | T_TX, *words], 5 if self.how == "slow" else 10)
 
     async def done(self, want):
         most = 5 * MS + (200 if self.cts else 3) * UART_SIZE * self.frame
@@ -311,7 +283,7 @@ class Uart(User, Port):
     async def send(self):
         waiting, turn = [], 0
         while self.goes or waiting and not self.faults:
-            if self.goes and len(waiting) < (1 if self.plain else 2):      # only flow control lets a second one wait
+            if self.goes and len(waiting) < 2:
                 if self.loose:
                     await Timer(round(self.bytes_out.choice((0, 0, 1)) * self.bytes_out.uniform(0, 300) * US) + 1, "ps")
                 waiting.append(await self.block(UART_OUT[turn], self.values()))
@@ -352,16 +324,9 @@ class Uart(User, Port):
             self.want = uart_model.told(items[: talker.sent])
 
     async def collect(self):
-        """The new limit, and then the word for RTS#. The host note names no time between the two. With "two" they follow each other at
-        once, added after the ring had overrun: the ring was at its new limit, RTS# was high, and then the late word made it low."""
+        """What came, and then the new limit and the word for RTS#. Anything may come between these two."""
         if await self.drain() and not self.plain:
-            limit = self.consumer + 254 & 0xFFFF
-            if self.how == "two":
-                async with self.box:
-                    await self.line.free(T_TX)
-                    await self.desk.series(self.name, [DATA << 14 | UART_RX + 63, limit], [MAILBOX << 14 | T_TX, 0xFFFF])
-                return
-            await self.line.write(DATA, UART_RX + 63, [limit])
+            await self.line.write(DATA, UART_RX + 63, [self.consumer + 254 & 0xFFFF])
             async with self.box:
                 await self.line.send(T_TX, 0xFFFF)
 
@@ -410,8 +375,10 @@ class Uart(User, Port):
     def sent_right(self, wire, end, asked):
         frames = Port.sent(self, Heard(wire, end, asked, None, None))
         if self.plain:
-            inside = [gap for k, gap in enumerate(uart_model.gaps(frames, self.baud), 1) if k % self.size]
-            self.dut._log.info(f"MEASURED UART without flow control at {self.baud:.0f} baud: at most {max(inside, default=0):.2f} bits of silence in a block")
+            gaps = uart_model.gaps(frames, self.baud)
+            inside, between = max([gap for k, gap in enumerate(gaps, 1) if k % self.size], default=0), max([gap for k, gap in enumerate(gaps, 1) if not k % self.size], default=0)
+            self.dut._log.info(f"MEASURED UART without flow control at {self.baud:.0f} baud: at most {inside:.2f} bits of silence in a block and {between:.2f} between two")
+            need(inside < 1, f"{inside:.2f} bits of silence in a block")      # point 6 of uart_scope.md, as in bench_uart
         return frames
 
     def edges(self):
@@ -731,8 +698,8 @@ class I2c(User):
 
 
 def lost(errors):
-    """The error bits of docs/ISA.md, control word 3."""
-    names = [text for bit, text in enumerate(("a memory access was lost", "a word was written to a full mailbox and lost")) if errors >> bit & 1]
+    """The error bits of docs/ISA.md, control word 3, and the one that close() adds."""
+    names = ["the UART sender refused an order"] * (errors >> 8) + [text for bit, text in enumerate(("a memory access was lost", "a word was written to a full mailbox and lost")) if errors >> bit & 1]
     need(not names, " and ".join(names))
 
 
@@ -779,8 +746,10 @@ class Scene:
         await self.together(*(user.stream() for user in self.users))
 
     async def close(self):
-        """Gives the error bits of the chip."""
+        """Gives the error bits of the chip, and 256 more if the UART sender has refused an order."""
         errors = (await Line(self.desk, "end").read(CONTROL, 3))[0]
+        if self.uart in self.users and not self.uart.plain:
+            errors |= 256 * bool((await Line(self.desk, "end").read(DATA, UART_TX + 62))[0])
         self.desk.over = self.spi.bus.over = self.wires.dead = True
         self.i2c.task.cancel()
         self.pins.stop(), self.outs.stop()
@@ -907,9 +876,9 @@ async def together_mixed(dut, case):
     for user in scene.users:
         user.loose = True
     scene.uart.cts = [(ps(), 0)]
-    with point("1 one load of the program memory holds all: 442 words by the notes"):
+    with point("1 one load of the program memory holds all: 460 words by the notes"):
         dut._log.info(f"MEASURED the programs have {scene.sizes} words, with the loader {scene.top} of 512")
-        same(scene.top, 442)
+        same([scene.top], [WORDS[0]])
     await scene.play(12 * MS)
     await scene.judge(point, f"2 mixed, UART {bench_uart.name(form)} at {baud:.0f} baud, I2C at {khz} kHz", await scene.close())
     dut._log.info(f"MEASURED mixed {case}: UART {len(scene.uart.asked)} out and {len(scene.uart.want)} in, SPI {len(scene.spi.finished)} selects, "
@@ -932,23 +901,24 @@ def moved(first, other):
 
 
 @cocotb.test()
-@cocotb.parametrize(rates=[(3_000_000, 15e6, 400), (1_000_000, 1e6, 400), (115_200, 5e6, 100)], quiet=[False, True])
-async def together_edges(dut, rates, quiet):
+@cocotb.parametrize(rates=[(3_000_000, 15e6, 400), (1_000_000, 1e6, 400), (115_200, 5e6, 100)], way=["flow", "still", "plain"])
+async def together_edges(dut, rates, way):
     """Point 3. A unit is a block of 24 frames, a select or a list. Each run has the same units and other pauses between them. How far
     the edges of a unit move from run to run is measured alone first: a pause moves the start against the divider of the voice. Together
-    they may move by one clock more than that. `quiet`, added after the first run: RXD of the chip is still, so RTS# needs no words."""
+    they may move by one clock more than that. "still": RXD of the chip is still, so RTS# needs no words. "plain": the UART without flow control."""
     point, runs = Points(dut), {}
+    ways = {"flow": "", "still": ", RXD is still", "plain": ", no flow control"}
     for only, number in [(name, k) for name in ("uart", "spi", "i2c") for k in range(4)] + [("", 4), ("", 5)]:
-        scene = await Scene(dut).open("edges", *rates, only=only)
-        scene.uart.quiet = quiet
+        scene = await Scene(dut).open("edges", *rates, only=only, plain=way == "plain")
+        scene.uart.quiet = way == "still"
         await scene.together(*(user.units(UNITS, draw(f"pauses {user.name} {number}")) for user in scene.users))
         await scene.judge(point, f"3 {'together' if not only else 'alone'}, run {number} at {rates}", await scene.close())
         for user in scene.users:
             runs.setdefault(user.name, []).append(user.edges()[:UNITS])
     for name, (first, *others) in runs.items():
-        with point(f"3 {name}: the edges together are where they are alone, at {rates}{', RXD is still' if quiet else ''}"):
+        with point(f"3 {name}: the edges together are where they are alone, at {rates}{ways[way]}"):
             far = [moved(first, other) for other in others]
-            dut._log.info(f"MEASURED at {rates}{', RXD still,' if quiet else ''} the edges of {name} move by up to {far[:3]} clocks from run to run alone, and by {far[3:]} together. "
+            dut._log.info(f"MEASURED at {rates}{ways[way]}, the edges of {name} move by up to {far[:3]} clocks from run to run alone, and by {far[3:]} together. "
                           f"{sum(len(unit) for unit in first)} edges in {len(first)} units")  # fmt: skip
             need(max(far[3:]) <= max(far[:3]) + 1, f"{max(far[3:])} clocks together, {max(far[:3])} alone")
     point.end()
@@ -1003,84 +973,14 @@ async def together_change(dut, victim):
 
 
 @cocotb.test()
-@cocotb.parametrize(how=["one", "slow", "two"], baud=[115_200, 500_000, 1_000_000, 2_000_000, 3_000_000])
-async def together_pair(dut, how, baud):
-    """Added after the first run, in which the count of a pair was lost: how often that is. Only the sender works, with blocks of 6
-    frames. After each pair the host reads the error bits. A lost word ends a try, because after it the sender is out of step."""
-    point, rng, sent, tries = Points(dut), draw(f"pair {baud}"), 0, []
-    for number in range(8 if baud > 2e5 else 2):
-        scene = await Scene(dut).open(f"pair {number}", baud, 15e6, 400, only="uart")
-        one, waiting, turn = scene.uart, [], 0
-        one.how = how
-        for _ in range(60):
-            await Timer(rng.randrange(1, 20 * US), "ps")
-            if len(waiting) == 2:
-                await one.done(waiting.pop(0))
-            waiting.append(await one.block(UART_OUT[turn], [rng.randrange(256) for _ in range(6)]))
-            taken = scene.desk.log[-1]
-            turn, sent = turn ^ 1, sent + 1
-            if (await one.line.read(CONTROL, 3))[0]:
-                falls = [when for when, level in uart_model.squeeze([(w, v & 1) for w, v in scene.outs.trace]) if not level and when < taken[1]]
-                starts = [when for k, when in enumerate(falls) if not k or when > falls[k - 1]]
-                first = taken[1] - 1.75 * US if how == "one" else taken[0]
-                tries.append(f"try {number}, pair {sent}: the first word was in the box at about {first / US:.3f} us, the last falls of TXD before the second one {[round(w / US, 3) for w in starts[-3:]]} us")
-                break
-        await scene.close()
-    dut._log.info(f"MEASURED pairs as '{how}' at {baud / 1e3:g} kbaud: {len(tries)} of {sent} lost their count. {' | '.join(tries[:2])}")
-    with point(f"1 no word of a pair is lost, '{how}' at {baud / 1e3:g} kbaud"):
-        need(not tries, f"{len(tries)} of {sent} lost")
-    point.end()
-
-
-@cocotb.test()
-@cocotb.parametrize(baud=[115_200, 500_000, 1_000_000, 2_000_000, 3_000_000])
-async def together_pair_at(dut, baud):
-    """Added after together_pair, which lost pairs at 2 Mbaud only. Here the first word of the pair comes into the box at a chosen
-    moment: 0.3 of a frame after the start of frame 3 or of the last one, in a block of 6."""
-    point, rng = Points(dut), draw(f"pair at {baud}")
-    for how in ("one", "slow", "two"):
-        for frame in (3, 6):
-            lost_at, count, tell = 0, 8 if baud > 2e5 else 3, ""
-            for number in range(count):
-                scene = await Scene(dut).open(f"pair at {number}", baud, 15e6, 400, only="uart")
-                one, begin = scene.uart, ps()
-                one.how = "two"
-                await one.block(UART_OUT[0], [rng.randrange(256) for _ in range(6)])
-                await one.line.write(DATA, UART_OUT[1], [uart.frame(0x55)] * 6)
-
-                def starts():
-                    return [when + begin for when in one.progress(begin)["uart out"]]
-
-                while len(starts()) < 2:
-                    await Timer(100, "ns")
-                first = starts()
-                step, word = first[1] - first[0], (3.2 if how == "slow" else 1.6) * US
-                await until(first[0] + (frame - 0.7) * step - (2 * word if how != "two" else 2 * 1.6 * US))
-                one.how = how
-                aim = ps()
-                if how == "two":
-                    await one.line.write(MAILBOX, T_TX, [UART_OUT[1]])
-                    await one.line.send(T_TX, 6)
-                else:
-                    await scene.desk.transfer("uart", [MAILBOX << 14 | T_TX, UART_OUT[1], 6], 5 if how == "slow" else 10)
-                if (await one.line.read(CONTROL, 3))[0]:
-                    lost_at += 1
-                    tell = tell or f"for example frame 1 from {first[0] / US:.3f} us, the first word in the box at {(aim + 2 * word) / US:.3f}, the second at {(aim + 3 * word) / US:.3f}"
-                await scene.close()
-            title = f"'{how}' at {baud / 1e3:g} kbaud, the first word comes in frame {frame} of 6"
-            dut._log.info(f"MEASURED {title}: {lost_at} of {count} lost their count {tell}")
-            with point(f"1 {title}"):
-                need(not lost_at, f"{lost_at} of {count} lost")
-    point.end()
-
-
-@cocotb.test()
 @cocotb.parametrize(baud=[115_200, 1_000_000])
 async def together_plain(dut, baud):
-    """Point 2 with the UART that most will take: no CTS# and RTS#. One block after the other, as the host note allows it then."""
+    """Point 2 with the UART that most will take: no CTS# and RTS#."""
     point = Points(dut)
     scene = await Scene(dut).open("plain", baud, 1e6, 400, plain=True)
     dut._log.info(f"MEASURED with the UART without flow control the programs have {scene.sizes} words, with the loader {scene.top} of 512")
+    with point("1 one load with the plain UART: 399 words by the notes"):
+        same([scene.top], [WORDS[1]])
     await scene.close()
     for hz in (1e6, 15e6):
         for khz in (100, 400):
@@ -1089,32 +989,28 @@ async def together_plain(dut, baud):
 
 
 @cocotb.test()
-@cocotb.parametrize(baud=[115_200, 500_000, 1_000_000, 2_000_000, 3_000_000])
-async def together_order_phase(dut, baud):
+@cocotb.parametrize(baud=[115_200, 500_000, 1_000_000, 2_000_000, 3_000_000], plain=[False, True])
+async def together_order_phase(dut, baud, plain):
     """The first fault of a3ada6e as a case of its own. The word that starts the second block comes to the mailbox at 48 moments, from half
     a frame before the last frame of the first block to one frame after its end. Both blocks have to come, and right."""
     point, rng, bad, scene = Points(dut), draw(f"order phase {baud}"), [], None
     frame, count = 10e12 / baud, 48 if baud > 2e5 else 24
     for number in range(count):
         if scene is None:
-            scene = await Scene(dut).open("order phase", baud, 15e6, 400, only="uart")
+            scene = await Scene(dut).open("order phase", baud, 15e6, 400, only="uart", plain=plain)
         one, phase = scene.uart, -0.5 + 2.5 * number / (count - 1)
         blocks = [[rng.randrange(256) for _ in range(6)] for _ in range(2)]
         begin, before = ps(), len(one.asked)
         try:
             await one.line.write(DATA, UART_OUT[1], [uart.frame(v) for v in blocks[1]])
-            if one.how == "order":
-                await one.line.write(DATA, UART_ORDER[UART_OUT[1]], uart.order(UART_OUT[1], 6))
+            await one.line.write(DATA, UART_ORDER[UART_OUT[1]], uart.order(UART_OUT[1], 6))
             want = await one.block(UART_OUT[0], blocks[0])
             spots = []
             while len(spots) < 2:
                 await Timer(100, "ns")
                 spots = [when + begin for when in one.progress(begin)["uart out"]]
             await until(spots[0] + (5 + phase) * (spots[1] - spots[0]) - 3.2 * US)
-            if one.how == "two":
-                await one.pair(UART_OUT[1], 6)
-            else:
-                await scene.desk.transfer("uart", one.mail(UART_OUT[1], 6))
+            await one.line.write(MAILBOX, T_TX, [UART_ORDER[UART_OUT[1]]])
             one.asked += [("byte", v) for v in blocks[1]]
             for place in (want, UART_OUT[1] + 6):
                 same(await scene.desk.reply(T_TX, 200 * US + 14 * frame), place)
@@ -1126,10 +1022,52 @@ async def together_order_phase(dut, baud):
             bad.append(f"{phase:+.2f}: {str(why).splitlines()[0]}")
             await scene.close()
             scene = None
-    dut._log.info(f"MEASURED a second block at {baud / 1e3:g} kbaud, '{PAIR}': {len(bad)} of {count} moments are wrong. "
+    dut._log.info(f"MEASURED a second block{' without flow control' if plain else ''} at {baud / 1e3:g} kbaud: {len(bad)} of {count} moments are wrong. "
                   f"In frames from the start of the last frame: {' | '.join(bad[:1] + bad[-1:])}")  # fmt: skip
-    with point(f"2 a second block starts at every moment around the last frame, {baud / 1e3:g} kbaud"):
+    with point(f"2 a second block starts at every moment around the last frame, {baud / 1e3:g} kbaud{', no flow control' if plain else ''}"):
         need(not bad, f"{len(bad)} of {count} moments are wrong, the first at {bad and bad[0]}")
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(baud=[115_200, 1_000_000, 3_000_000], plain=[False, True])
+async def together_refused(dut, baud, plain):
+    """One order works, one waits, and one more comes. The host has to see that it is refused, as the note says: in control word 3
+    without flow control, in the word at BASE + 62 with it. The two others come right, and the third after it is sent again."""
+    point, rng = Points(dut), draw(f"refused {baud}")
+    title = f"{baud / 1e3:g} kbaud{', no flow control' if plain else ''}"
+    scene = await Scene(dut).open("refused", baud, 15e6, 400, only="uart", plain=plain)
+    one, begin = scene.uart, ps()
+    line, frame = one.line, one.frame
+    places, orders = (576, 600, 624), (672, 674, 676)
+    blocks = [[rng.randrange(256) for _ in range(20)] for _ in places]
+    for place, order, values in zip(places, orders, blocks):
+        await line.write(DATA, place, [uart.frame(v) for v in values])
+        await line.write(DATA, order, uart.order(place, 20))
+    for order in orders[:2]:
+        await line.send(T_TX, order)
+    if not plain:
+        await line.free(T_TX)
+    await line.write(MAILBOX, T_TX, orders[2:])
+    if not plain:
+        await line.free(T_TX)
+    await Timer(1, "us")
+    with point(f"2 a third order is refused, and the host sees it, {title}"):
+        seen = [(await line.read(CONTROL, 3))[0], (await line.read(DATA, UART_TX + 62))[0]]
+        same(seen[:1] if plain else seen, [2] if plain else [0, orders[2] + 1])
+    with point(f"2 the two orders before it come, and it comes when it is sent again, {title}"):
+        for place in places[:2]:
+            same([await scene.desk.reply(T_TX, 25 * frame + 200 * US)], [place + 20])
+        await Timer(round(25 * frame), "ps")
+        same(scene.desk.boxes[T_TX], [])
+        await (line.write(CONTROL, 3, [2]) if plain else line.write(DATA, UART_TX + 62, [0]))
+        await line.send(T_TX, orders[2])
+        same([await scene.desk.reply(T_TX, 25 * frame + 200 * US)], [places[2] + 20])
+        await Timer(round(2 * frame), "ps")
+        wire = uart_model.squeeze([(when, level & 1) for when, level in cut(scene.outs.trace, begin, ps())])
+        Port.sent(one, Heard(wire, ps(), [("byte", v) for values in blocks for v in values], None, None))
+        lost((await line.read(CONTROL, 3))[0])
+    await scene.close()
     point.end()
 
 
@@ -1151,7 +1089,9 @@ async def together_late_word(dut, baud):
                 await one.drain()
                 limit = one.consumer + 254
                 await one.line.write(DATA, UART_RX + 63, [limit])
+                end = ps() + 600 * frame
                 while far.talker.sent < limit + min(0, int(late)):
+                    need(ps() < end, f"the far end has sent {far.talker.sent} frames and stops, {limit} are allowed")
                     await Timer(round(frame / 4), "ps")
                 await Timer(round((1 + max(0, late)) * frame), "ps")
                 await one.line.send(T_TX, 0xFFFF)
@@ -1182,18 +1122,18 @@ def bring(reel, notes, must):
 
 
 @cocotb.test()
-@cocotb.parametrize(broken=["none", "uart", "spi", "i2c"])
+@cocotb.parametrize(broken=["none", "plain", "uart", "spi", "i2c"])
 async def together_tape(dut, broken):
     """Point 5. With TAPES=yes sigrok reads all from one tape. The mistake in UART is in the sender only, so what the chip hears
     is right also then. The one in SPI is in both ways: the host gets the answers turned over."""
     point = Points(dut)
-    scene = await Scene(dut, broken=broken).open("tape", 1_000_000, 5e6, 400, width=8)
+    scene = await Scene(dut, broken=broken).open("tape", 1_000_000, 5e6, 400, width=8, plain=broken == "plain")      # no mistake in "plain"
     reel = await keep.start(dut)
     await scene.play(4 * MS)
     errors = await scene.close()
     agree, refuse = [], []
     for user in scene.users:
-        with point(f"5 {'all right' if broken == 'none' else f'a mistake in {broken}'}: {user.name} is {'refused' if user.name == broken else 'right'}"):
+        with point(f"5 {f'a mistake in {broken}' if broken in ('uart', 'spi', 'i2c') else 'all right, UART without flow control' if broken == 'plain' else 'all right'}: {user.name} is {'refused' if user.name == broken else 'right'}"):
             try:
                 why = await user.judge()
             except JUDGED as fault:
@@ -1212,12 +1152,13 @@ async def together_tape(dut, broken):
 
 
 @cocotb.test()
-async def together_gates(dut):
+@cocotb.parametrize(plain=[False, True])
+async def together_gates(dut, plain):
     """Point 6: all three at once for a moment, at the highest rates."""
     point = Points(dut)
-    scene = await Scene(dut).open("gates", 3_000_000, 15e6, 400)
-    with point("1 one load of the program memory holds all: 442 words by the notes"):
-        same(scene.top, 442)
+    scene = await Scene(dut).open("gates", 3_000_000, 15e6, 400, plain=plain)
+    with point(f"1 one load of the program memory holds all: {WORDS[plain]} words by the notes"):
+        same([scene.top], [WORDS[plain]])
     scene.i2c.short, scene.uart.size = True, 24
     scene.start = ps()
     for user in scene.users:
