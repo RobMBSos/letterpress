@@ -34,7 +34,8 @@ That is 442 of 512 words.
 | 0 to 63 | page of the UART sender |
 | 64 to 127 | page of the UART receiver |
 | 128 to 191 | first page of SPI |
-| 192 to 250 | page of I2C. 251 to 255 are free |
+| 192 to 250 | page of I2C |
+| 251 to 254 | two orders for the UART sender, two words each, for correction 2 of its program. 255 is free |
 | 256 to 511 | ring of the UART receiver, a multiple of 256 |
 | 512 to 575 | second page of SPI |
 | 576 to 767 | two blocks of 96 words that the UART sends |
