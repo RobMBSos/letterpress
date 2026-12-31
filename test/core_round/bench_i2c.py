@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """UM10204 crossed tests. Use bench_i2c.sh. Time on the pins is in ps."""
 
+from decimal import Decimal
 import json
 import os
 import random
@@ -11,7 +12,7 @@ import cocotb
 from cocotb.triggers import First, ReadOnly, Timer
 from cocotb.utils import get_sim_time
 
-from chip import DATA
+from chip import CONTROL, DATA, MAILBOX
 from test import power_up
 from core import i2c
 from core_round.i2c_model import Monitor, Registers, Result, TIMES, Wrong, controller, open_drain
@@ -86,6 +87,10 @@ class Board:
         step = first or next(master)
         while True:
             self.drive(step.scl, step.sda)
+            if step.ns == 0:
+                # The next drive shares this falling edge (zero data hold).
+                step = master.send(self.levels()[1])
+                continue
             until = now() + step.ns * 1000
             await delay(1)
             if step.scl and not self.levels()[0]:
@@ -143,16 +148,18 @@ class Trace:
             await First(b.dut.bus.value_change, b.dut.uio_oe.value_change,
                         b.dut.uio_out.value_change)
 
-    def stop(self):
+    async def stop(self):
         self.task.cancel()
+        # First has child tasks. Let cancellation settle before test teardown.
+        await delay(1)
         for when, _, _, oe, high in self.samples:
             if high:
                 print(self.name, "active high at ns", when/1000, "mask", high)
                 open_drain(high, oe)
         expect(self.board.enables(), 0, self.name + " final OE")
 
-    def verify(self, wanted, role, stretch=False):
-        self.stop()
+    async def verify(self, wanted, role, stretch=False):
+        await self.stop()
         if TAPES:
             path = Path(TAPES)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -164,7 +171,7 @@ class Trace:
         fall = None
         index = 0
         for t, c, d, oe in self.edges:
-            ns = (t-self.start)/1000
+            ns = Decimal(t-self.start)/1000
             extended = False
             if c != m.scl and not c:
                 fall = ns
@@ -173,6 +180,9 @@ class Trace:
                 # A low exceeding the longest low at the requested rate
                 # is an extension. Table 11 still requires the setup time.
                 extended = low > T.period - T.high or (stretch and low > T.low)
+                if role == "target" and RATE == 100 and stretch and low > T.low:
+                    print("Standard stretched ACK setup ns", ns - m.change)
+                    check(ns - m.change >= 1250, "table 11 note 4, ACK setup below 1250 ns")
                 if index < len(wanted) and isinstance(wanted[index], tuple):
                     ack = len(m.bits) == 8
                     # Check release even when the receiver hides an illegal low.
@@ -211,8 +221,8 @@ def transaction(addr, write=None, data=b''):
 
 
 def rate(label, periods):
-    print(label, "periods", len(periods), "fastest kHz", round(1e6/min(periods), 2),
-          "mean kHz", round(1e6*len(periods)/sum(periods), 2), flush=True)
+    print(label, "periods", len(periods), "fastest kHz", round(1000000/min(periods), 2),
+          "mean kHz", round(1000000*len(periods)/sum(periods), 2), flush=True)
 
 
 async def issue(b, parts, name, wanted, dev=None, code=0, where=None, data=b'', stretch=False):
@@ -223,7 +233,7 @@ async def issue(b, parts, name, wanted, dev=None, code=0, where=None, data=b'', 
     try:
         await b.chip.send(0, ORDER)
         reply = await b.chip.receive(0, tries=15000)
-        periods = tr.verify(wanted, "controller", stretch)
+        periods = await tr.verify(wanted, "controller", stretch)
         expect(reply >> 12, code, name + " reply")
         if where is not None:
             expect(i2c.answer(reply, listing, ORDER), (code, where), name + " byte")
@@ -242,6 +252,7 @@ async def issue(b, parts, name, wanted, dev=None, code=0, where=None, data=b'', 
         if task:
             task.cancel()
         b.drive(1, 1, peer=True)
+        await delay(1)
 
 
 def control(**kw):
@@ -342,7 +353,7 @@ async def timeout_recovery(dut):
         await b.chip.send(0, ORDER)
         start = now()
         reply = await b.chip.receive(0)
-        tr.stop()
+        await tr.stop()
         elapsed = (now()-start)/US
         print("held", c, d, "reply", reply >> 12, "after us", elapsed)
         expect(reply >> 12, 4, "BUSY")
@@ -357,7 +368,7 @@ async def timeout_recovery(dut):
     start = now()
     reply = await b.chip.receive(0)
     elapsed = (now()-start)/US
-    tr.stop()
+    await tr.stop()
     print("SCL stuck in address, reply", reply >> 12, "after us", elapsed)
     expect(reply >> 12, 3, "STUCK")
     check(540 <= elapsed <= 650, "550 us watchdog with START and SPI overhead")
@@ -379,7 +390,7 @@ async def traffic(dut):
     result = await other
     expect(result, Result("write address", b''), "other traffic")
     reply = await b.chip.receive(0)
-    tr.verify(["S", (0xb4, False), "P", "S", (0x70, False), "P"], "controller")
+    await tr.verify(["S", (0xb4, False), "P", "S", (0x70, False), "P"], "controller")
     expect(reply >> 12, 1, "wait for other STOP then NACK")
 
 
@@ -409,12 +420,22 @@ async def arbitration(dut):
     result = await other
     slave.cancel()
     print("arb reply", reply >> 12, "winner", result, "writes", dev.writes)
-    tr.verify(transaction(0x19, b'\x08\x47'), "rival")
+    await tr.verify(transaction(0x19, b'\x08\x47'), "rival")
     expect(result, Result(None, b''), "arbitration winner")
     expect(dev.writes, [(8, 0x47)], "winner data")
     expect(reply >> 12, 2, "LOST")
-    rising = [e for e in tr.edges[1:] if e[1]]
-    check(not any(x[3] for x in tr.samples if x[0] >= rising[1][0]), "drove after loss")
+    rising = [t for (_, old, *_), (t, c, *_) in zip(tr.edges, tr.edges[1:]) if c and not old]
+    falling = [t for (_, old, *_), (t, c, *_) in zip(tr.edges, tr.edges[1:]) if old and not c]
+    lost = rising[0]
+    print("loss SCL rise ns", lost/1000, "pins after loss (ns, SCL, SDA, OE)",
+          [((t-lost)/1000, c, d, oe) for t, c, d, oe, _ in tr.samples if t >= lost][:12])
+    # UM10204 3.1.8 explicitly permits SCL pulses to finish this byte.
+    print("both lines released throughout after loss",
+          not any(x[3] for x in tr.samples if x[0] >= lost))
+    check(not any(x[3] & 2 for x in tr.samples if x[0] >= lost), "drove SDA after loss")
+    check(not any(x[3] for x in tr.samples if x[0] >= rising[8]), "drove into ACK after loss")
+    check(not any(x[3] & 1 for x in tr.samples if falling[8] < x[0] < rising[8]),
+          "clocked into ACK after loss")
 
 
 @cocotb.test(skip=BROKEN or SHORT)
@@ -443,7 +464,7 @@ async def target_order(b, name, addr, write=None, read=b'', missing=False, peer=
         wanted = transaction(addr, write, read)
         if missing:
             wanted = ["S", (addr*2 + int(write is None), False), "P"]
-        periods = tr.verify(wanted, "target" if not peer else "peer", stretch)
+        periods = await tr.verify(wanted, "target" if not peer else "peer", stretch)
         if missing or peer:
             check(not any(x[3] for x in tr.samples), f"{name} interfered with another target")
         pulls = [x for x in tr.samples if x[3] & 1]
@@ -457,6 +478,7 @@ async def target_order(b, name, addr, write=None, read=b'', missing=False, peer=
         if task:
             task.cancel()
         b.drive(1, 1, peer=True)
+        await delay(1)
 
 
 SKIP_TARGET = RATE == 1000 or SHORT
@@ -466,10 +488,15 @@ SKIP_TARGET = RATE == 1000 or SHORT
 async def target_address(dut):
     a = random.Random(SEED).randrange(8, 120)
     b = await load(dut, i2c.target(a, broken=BROKEN))
+    failures = []
     for other in range(128):
-        await target_order(b, f"listen-{other}", other, b'', missing=other != a)
+        try:
+            await target_order(b, f"listen-{other}", other, b'', missing=other != a)
+        except (Wrong, AssertionError) as err:
+            failures.append(str(err))
+    check(not failures, f"address scan, own {a:#04x}, errors {failures}")
     new = a ^ 1
-    await b.chip.write(DATA, 64+59, [i2c.own(new)])
+    await b.chip.write(DATA, 64+59, i2c.own(new))
     await target_order(b, "old", a, b'', missing=True)
     await target_order(b, "new", new, b'')
     print("only own address", a, "ACKed and changed to", new)
@@ -514,6 +541,34 @@ async def target_mail(dut):
         regs = await b.chip.read(DATA, 256, 256)
         expect(bytes(regs[(253+i) % 256] >> 8 for i in range(7)), data, "register writes")
         await target_order(b, f"verify-{slow}", a, b'\xfd', data)
+
+
+@cocotb.test(skip=SKIP_TARGET or BROKEN or RATE != 400, timeout_time=1500, timeout_unit="us")
+async def target_service(dut):
+    # The IRQ interval includes actual consumption over SPI, not just
+    # the time to the start of the host read.
+    a = 0x4b
+    b = await load(dut, i2c.target(a))
+    await b.chip.write(CONTROL, 2, [2])
+    data = random.Random(SEED).randbytes(4)
+
+    async def consume():
+        for i, v in enumerate(data):
+            while not int(dut.uo_out.value) & 2:
+                await dut.uo_out.value_change
+            start = now()
+            await delay(16250000)
+            read = cocotb.start_soon(b.chip.read(MAILBOX, 1))
+            while int(dut.uo_out.value) & 2:
+                await dut.uo_out.value_change
+            elapsed = (now()-start)/US
+            print("IRQ to mailbox consumption us", elapsed)
+            check(19 <= elapsed < 20, "service fixture outside 19..20 us")
+            expect(await read, [v*256+i], "IRQ service")
+
+    service = cocotb.start_soon(consume())
+    await target_order(b, "near-service", a, bytes([0])+data)
+    await service
 
 
 @cocotb.test(skip=not SHORT)
