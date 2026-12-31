@@ -24,7 +24,12 @@ async def follow(board, master):
     while board.levels()[0]:
         await board.dut.bus.value_change
     step = master.send(0)
+    earliest = bench.now()
     while True:
+        # A synchronized falling edge can truncate our high phase. Preserve
+        # Table 11's minimum period when the rival becomes the sole clock.
+        if step.scl and bench.now() < earliest:
+            await bench.delay(earliest - bench.now())
         board.drive(step.scl, step.sda)
         began = bench.now()
         await bench.delay(1)
@@ -32,6 +37,7 @@ async def follow(board, master):
             while not board.levels()[0]:
                 await board.dut.bus.value_change
                 began = bench.now()
+            earliest = began + bench.T.period*1000
         bit = board.levels()[1]
         end = began + step.ns * 1000
         if step.scl:
