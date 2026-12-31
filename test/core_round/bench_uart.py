@@ -22,7 +22,7 @@ from uart_model import FORMS, Format, Item
 
 TX, RX, WORDS, RING = 0, 64, 512, 256                      # where the host note has them
 N81 = Format(8, "none", 1)
-Heard = namedtuple("Heard", "trace end asked got want")    # TXD, when the record ended, and what was sent and heard
+Heard = namedtuple("Heard", "trace end asked got want begin", defaults=(0,))    # TXD, when the record ended, and what was sent and heard
 
 
 class Overrun(Wrong):
@@ -59,7 +59,7 @@ def hurt(rng, form, count):
         elif kind == "framing":
             items.append(Item(kind, value, 2 - (form.stop - 1)))
         elif kind == "break":
-            items.append(Item(kind, model.before(form) + rng.choice((1.1, rng.uniform(1.1, 3), rng.uniform(3, 60))), 1))
+            items.append(Item(kind, model.before(form) + form.stop + rng.choice((0.1, rng.uniform(0.1, 2), rng.uniform(2, 60))), 1))
         else:
             items.append(Item(kind, rng.choice((0.25, rng.uniform(0.02, 0.25))), 1))
     return items + given(some(rng, form, 3))
@@ -203,7 +203,7 @@ class Port:
                 judges = [*self.judges(keep.sent(8), [Item(*pair) for pair in asked] * repeat), *self.judges(keep.heard(8), items)]
             await stop(self.dut, reel, f"uart {tape}", judges, max(1, int(60e6 / self.baud / 40)))
         self.sick = False
-        return Heard(sent, end, asked * repeat, got, model.told(items))
+        return Heard(sent, end, asked * repeat, got, model.told(items), begin)
 
     def judges(self, channel, items):
         """Point 13. Good traffic is read together with all errors, so an error that is not there would be a line too many."""
@@ -241,8 +241,26 @@ async def both(port, point, title, blocks, items, tight=False, soft=False, **opt
         with point(f"{title}, heard", soft):
             if why:
                 raise why
-            same(heard.got, heard.want)
+            try:
+                same(heard.got, heard.want)
+            except Wrong:
+                place(port, heard, items, options.get("error", 0))
+                raise
     return heard
+
+
+def place(port, heard, items, error):
+    """Tells in the log what the far end sent around the first thing that the host got wrong, with its times."""
+    wrong = next((k for k, (a, b) in enumerate(zip(heard.got, heard.want)) if a != b), min(len(heard.got), len(heard.want)))
+    at, count, lines, bit = heard.begin + 2 * 1e12 / port.baud, 0, [], port.bit / (1 + error)
+    for item in items:
+        long = sum(length for _, length in model.steps(port.form, item))
+        if wrong - 2 <= count <= wrong + 1:
+            lines.append(f"{item.kind} {item.value if item.kind in ('glitch', 'break') else hex(item.value)} from {at / US:.4f} us, then high {item.gap:.3f} bits")
+        at += long * bit
+        count += item.kind != "glitch"
+    port.dut._log.info(f"MEASURED {name(port.form)} at {port.baud:.0f} baud, far end {100 * error:+.2f} %, the first wrong is number {wrong}, "
+                       f"got {heard.got[wrong : wrong + 2]}, the wire was: {' | '.join(lines)}")  # fmt: skip
 
 
 async def everything(port, point, title, rng, baud, count, less, eye=5 / 16, soft=False):
@@ -495,6 +513,45 @@ async def uart_glitch(dut):
 
 
 @cocotb.test()
+@cocotb.parametrize(kind=["break", "framing", "parity", "glitch"], baud=[3_000_000, 1_000_000, 115_200])
+async def uart_after(dut, kind, baud):
+    """7 d and 8 for each damage alone, added after the first run. The next byte comes as early as the sheet allows, 40 times
+    with other phases, and at the ends of the tolerance. Then it is measured how early the byte may come."""
+    point, rng = Points(dut), draw(f"after {kind} {baud}")
+    port = Port(dut, rng)
+    forms = [f for f in FORMS if f.stop == 1 and (f.parity != "none" or kind != "parity")]
+    number, silence = ("8", 1) if kind == "glitch" else ("7 d", {"break": 1, "framing": 2, "parity": 1}[kind])
+
+    def items(form, value, gap):
+        out = []
+        for _ in range(40):
+            data = rng.randrange(1, 1 << form.bits) if kind in ("framing", "parity") else value
+            out += [Item(kind, data, gap), Item("byte", rng.randrange(1 << form.bits), 3 + rng.random())]
+        return out
+
+    for form in [Format(8, "even", 1) if kind == "parity" else N81, *rng.sample(forms, 3)]:
+        n = model.before(form)
+        values = {"break": (n + 1.1, n + 1.5, n + 2, 3 * n), "glitch": (0.05, 0.25)}.get(kind, (0,))
+        await port.change(form, baud)
+        off = model.tolerance(form)
+        for value in values:
+            text = f"{kind}{f' of {value:.2f} bits' if value else ''}"
+            for error in (off, 0.0, -off):
+                await both(port, point, f"{number} {name(form)} at {baud} baud, {silence} bit after a {text}, far end {100 * error:+.2f} %", [],
+                           items(form, value, silence), error=error)  # fmt: skip
+        for error in (off, 0.0, -off) if baud > 200_000 else ():
+            least = None
+            for k in range(int(20 * silence) + 8, 2, -1):
+                heard = await port.duplex([], items(form, values[0], k / 20), error)
+                if heard.got != heard.want:
+                    break
+                least = k / 20
+            dut._log.info(f"MEASURED {name(form)} at {baud} baud, far end {100 * error:+.2f} %: the byte after a {kind} is right if the wire was high "
+                          f"for {least} bits or longer, {silence} is allowed")  # fmt: skip
+    point.end()
+
+
+@cocotb.test()
 async def uart_break_out(dut):
     """Point 9."""
     point, rng = Points(dut), draw("break out")
@@ -594,6 +651,7 @@ async def uart_note(dut):
         start = ps() + US
         await port.play([(start + t, v) for t, v in trace])
         await port.rest(ps() + 30 * US)
+        await port.drain()
         same(port.told(), model.told(zero))
     for form in (Format(5, "none", 1), Format(9, "odd", 1)):
         await port.change(form, 4.5e6)
