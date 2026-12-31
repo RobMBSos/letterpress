@@ -477,6 +477,8 @@ def printed(orders, answers):
         elif name in (0x9F, 0x90) and len(words) >= (4 if name == 0x9F else 6):
             out.append(f"Manufacturer ID: 0x{back[1 if name == 0x9F else 4]:02x}")
             out += [f"Memory type: 0x{back[2]:02x}"] * (name == 0x9F) + [f"Device ID: 0x{back[3 if name == 0x9F else 5]:02x}"]
+            if name == 0x90 and address & 1:               # then the device comes first
+                out[-2:] = [f"Device ID: 0x{back[4]:02x}", f"Manufacturer ID: 0x{back[5]:02x}"]
         elif name == 0x20 and len(words) == 4:
             out.append(f"Erase sector {address} (0x{address:06x})")
         elif name in (0x02, 0x03, 0x0B):

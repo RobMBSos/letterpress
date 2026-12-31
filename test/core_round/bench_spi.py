@@ -283,7 +283,11 @@ async def spi_ctl_clocks(dut):
         words = content(rng, shape, 2 if hz < 5e3 else 5)
         await order(host, partner, point, f"9 {note(shape, hz)}", shape, hz, words)
     with point("9 the wires with every clock"):
-        real = [1e12 / t.period for t in await host.end()]
+        seen, sck = await host.end(), lane(host.trace, SCK)
+        real = []
+        for transfer, o in zip(seen, host.asked):           # inside of the first word: the clock may rest between two
+            edges = [when for when, _ in sck if transfer.start < when < transfer.end][: 2 * o.shape.width - 1]
+            real.append(1e12 * (o.shape.width - 1) / (edges[-1] - edges[0]))
         dut._log.info(f"MEASURED clocks as (asked, real) in kHz: {[(round(a / 1e3, 1), round(b / 1e3, 1)) for a, b in zip(asked, real)]}")
         for a, b in zip(asked, real):
             need(b <= a * 1.0002, f"{b:.0f} Hz, asked were {a:.0f}")
@@ -394,7 +398,9 @@ async def spi_ctl_flash(dut, mode, hurry):
             old = flash.peek(at, size)
             await chip.call([0x06])
             await chip.call(chip.place(0x02, at) + values)
-            need((await chip.call([0x05], 1))[0] & 1, "the status is not BUSY after the program")
+            same(flash.log[-1][1:], (0x02, at, size))
+            status = (await chip.call([0x05], 1))[0]        # the host reads the reply back first, 3.2 us for each byte. The part takes 800 us
+            need(hurry > 1 or size > 100 or status & 1, "the status is not BUSY after the program")
             await chip.ready(2 * flash.SLOWEST["program"])
             same(flash.peek(at, size), [a & b for a, b in zip(old, values)])
             same(await chip.call(chip.place(0x03, at), size), [a & b for a, b in zip(old, values)])
@@ -595,6 +601,7 @@ async def spi_tgt_long(dut, style, mode):
     async def serve():
         done = 0
         while not state["over"] or done < count // far.step:
+            over = state["over"]                            # asked before the count is read, not after
             total = (await far.chip.read(DATA, 59))[0]
             ready = total // 128 * 128 if total < count // far.step else total
             if ready > done:
@@ -603,7 +610,7 @@ async def spi_tgt_long(dut, style, mode):
                 if style != "receive":
                     await far.fill(ready - done)
                 done = ready
-            elif state["over"]:
+            elif over:
                 need(total >= count // far.step, f"{total} of {count // far.step} words were counted")
             await Timer(5, "us")
 
@@ -611,6 +618,7 @@ async def spi_tgt_long(dut, style, mode):
         host = cocotb.start_soon(serve())
         try:
             bits = (await far.play([o], 20 * NS))[0]
+            await Timer(5, "us")
             state["over"] = True
             await host
         finally:
@@ -651,6 +659,21 @@ async def spi_tgt_cut(dut, style):
             await Timer(4, "us")
             far.selects = (await far.chip.read(DATA, 60))[0]
             await far.exchange([far.order(5, hz)])
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(style=["receive", "stream", "command", "delayed", "packed"], mode=[0, 1, 2, 3])
+async def spi_tgt_many(dut, style, mode):
+    """Points 10 to 13 at the clock of the host note and just below it, 200 transfers with other phases, some cut. Added after the
+    first run: in modes 1 and 3 the first errors came at the next step of the clock."""
+    point, rng = Points(dut), draw(f"tgt many {style} {mode}")
+    far, named = Generic(dut, rng), Generic.SPEED[style]
+    await far.open(style, mode)
+    for hz in (named, 0.99 * named, 0.96 * named, rng.uniform(0.85, 1) * named, rng.uniform(0.5, 1) * named):
+        with point(f"10 {style}, mode {mode}, 40 transfers at {hz / 1e3:.0f} kHz"):
+            for _ in range(5):
+                await far.exchange([far.order(rng.randrange(1, 20), hz, cut=rng.choice((0, 0, 0, rng.randrange(1, 8)))) for _ in range(8)])
     point.end()
 
 
@@ -800,11 +823,13 @@ async def spi_mem_read(dut, mode):
             pair = [identity[0], identity[3]] if not address else [identity[3], identity[0]]
             with point(f"16a mode {mode}, 90h with address {address}"):
                 same(await memory.call(place(0x90, address), 2), pair)
-            with point(f"16a mode {mode}, 90h with address {address} goes on (WB 8.5.23)"):
-                same(await memory.call(place(0x90, address), 6), pair * 3)
         with point(f"16a mode {mode}, 05h for 20 bytes"):
             same(await memory.call([0x05], 20), [0] * 20)
         await memory.judge(reel)
+        for address in (0, 1):
+            pair = [identity[0], identity[3]] if not address else [identity[3], identity[0]]
+            with point(f"16a mode {mode}, 90h with address {address} goes on (WB 8.5.23)"):
+                same(await memory.call(place(0x90, address), 6), pair * 3)
     reel = await memory.tape()
     for address, count in ((0, 16), (511, 3), (rng.randrange(1 << 24), 20), (rng.randrange(512), 1), (rng.randrange(1 << 24), 1), (500, 40), (rng.randrange(512), 700)):
         for command in (0x03, 0x0B):
