@@ -29,8 +29,7 @@ tools/box.sh "cd test && export SEED='${SEED:-letterpress}' WRONG=$WRONG LONG=$L
   python3 test/core_round/bench_check.py "$root/results.xml" "$root/run.log" "$WRONG" || bad=1
   if [ "$TAPES" = yes ]; then              # a folder of test/tapes is named after its samples a second
     for folder in $(ls -d test/tapes/*/ 2> /dev/null); do
-      docker run --rm -v "$PWD":/w -w /w letterpress-sigrok python3 -c "import sys; sys.path.insert(0, 'test')
-import outside; outside.RATE, outside.CHANNELS = $(basename "$folder"), 32; sys.argv = ['outside.py', '$folder']; outside.main()" >> "$root/sigrok.log" || bad=1
+      docker run --rm -v "$PWD":/w -w /w letterpress-sigrok python3 test/core_round/bench_sigrok.py "${folder%/}" >> "$root/sigrok.log" || bad=1
     done
     grep -v "^ok" "$root/sigrok.log"
   fi
