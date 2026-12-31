@@ -391,7 +391,7 @@ class Uart(User, Port):
             if when >= frame:
                 out.append(when - begin)
                 frame = when + self.frame - 0.6 * self.bit
-        return {"uart out": out, "uart in": [when - begin for when in self.fars[0][1]]}
+        return {"uart out": out, "uart in": [when - begin for when in (self.fars[0][1] if self.fars else [])]}
 
     def stalled(self, a, b):
         """How long RTS# was high from a to b, in %."""
