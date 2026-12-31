@@ -256,6 +256,8 @@ async def audio_case(dut, rng, master, tx, slots, width, delayed, frames, bck,
     bits = [v >> j & 1 for v in values for j in reversed(range(width))]
     if delayed:
         bits.insert(0, 0)
+    if master:
+        bits.insert(0, 0)  # low LRCK seen at a rise before the first frame
     prefix = 1 if tx else rng.randrange(32, 99)
     anchor = now()
     chip = await start(dut, drive=(0 if master else 3) | (0 if tx else 4),
@@ -338,6 +340,9 @@ async def audio_case(dut, rng, master, tx, slots, width, delayed, frames, bck,
     if not master:
         samples = samples[prefix:]
     assert len(samples) == len(bits), (len(samples), len(bits), trace[:12], trace[-6:])
+    if master:
+        assert not samples.pop(0) & 1, "LRCK high at the first rise"
+        bits.pop(0)
     for i, b in enumerate(samples):
         if master:
             assert b & 1 == int(i % size == 0 and (halves > 0 or i < frames * size))

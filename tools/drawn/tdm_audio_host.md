@@ -26,7 +26,9 @@ the burst. No pull needed except in reset. Roles run separately.
   each frame into the next LRCK pulse. Use delayed=False for left-
   justified. No gaps between frames.
 - Allow 50 us after run. As master send any word to box 1 to begin.
-  Monitor before sending. LRCK high for one clock. As slave supply
+  Monitor before sending. The master clocks one period with LRCK low
+  before the first frame, then pulses LRCK high for one clock at the
+  start of every frame. As slave supply
   BCK with equal halves. LRCK rises on a fall of BCK, high 1..size-1
   clocks. A partial frame before the first low then high of LRCK is
   ignored. The burst then runs by length without re-lock.
