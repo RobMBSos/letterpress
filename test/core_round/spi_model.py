@@ -114,7 +114,7 @@ def watch(sck, mosi, selects, orders, until=None):
             need(b - a >= period - CLOCK - 1, f"a period of {(b - a) / NS:.1f} ns, {period / NS:.1f} were asked")
         takes, bits = times[cpha::2], []
         for ps in takes:
-            quiet = period / 4 * 0.999                     # a divider of 65536 / 21845 is not quite 3
+            quiet = period / 4 - 1                          # times are whole ps
             k = after(mosi, ps - quiet)
             need(k == len(mosi) or mosi[k][0] >= ps + quiet, f"MOSI changes {(mosi[min(k, len(mosi) - 1)][0] - ps) / NS:.1f} ns after it is taken, "
                  f"at {ps / US:.3f} us, bit {len(bits)} of transfer {len(out)} in mode {shape.mode}, words of {shape.width}, the period is {period / NS:.1f} ns")
