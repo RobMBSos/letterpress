@@ -171,26 +171,30 @@ async def target_case(dut, style, mode, rate, lsb, lead=None, idle=2000000):
     tx = rng.randbytes(256)
     look = rng.randbytes(256)
     words = await chip.load(0, spi.target(style))
+    await chip.load(3, spi.guard())
     await chip.write(DATA, 0, spi.target_config(mode))
     await chip.write(DATA, 256, spi.answers(look, lsb))
     await chip.write(DATA, 768, spi.outgoing(tx, lsb))
-    await chip.run(1)
+    await chip.run(9)
     await delay(25e6)
     rx = bytearray()
-    for cut in (0, 3, 0):
-        payload = rng.randbytes(10)
+    cuts = list(range(8)) * 3 + [0] if os.getenv("CUTS") else (0, 3, 0)
+    for i, cut in enumerate(cuts):
+        payload = rng.randbytes(1 + i // 8 if os.getenv("CUTS") else 10)
         before = len(rx)
         back = bytearray(tx[before:before+len(payload)])
         if style in ("command", "delayed"):
-            back[1 if style == "command" else 2] = look[payload[0]]
-        got = await clock_in(dut, mode, payload, rate, lsb, lead, cut=cut, idle=idle)
+            pos = 1 if style == "command" else 2
+            if len(back) > pos:
+                back[pos] = look[payload[0]]
+        got = await clock_in(dut, mode, payload, rate, lsb, lead, cut=cut, idle=idle + 12307 * i if os.getenv("CUTS") else idle)
         expected = bits(back, 8, lsb)[:len(got)] if style != "receive" else [None] * len(got)
         mismatch = [(i, u, v) for i, (u, v) in enumerate(zip(got, expected)) if u != v]
         assert not mismatch, (style, mode, rate, cut, mismatch[:5])
         rx.extend(payload[:-1] if cut else payload)
     await delay(3e6)
     counter, selects = await chip.read(DATA, 59, 2)
-    assert (counter, selects) == (len(rx), 3), (style, mode, rate, counter, selects)
+    assert (counter, selects) == (len(rx), len(cuts)), (style, mode, rate, counter, selects)
     heard = spi.incoming(await chip.read(DATA, 512, len(rx)), lsb)
     assert heard == rx, (style, mode, rate, heard.hex(), rx.hex())
     print("SPI target", style, mode, rate, "lsb", lsb, "lead", lead, "idle", idle, "words", words)
@@ -217,13 +221,14 @@ async def flash_case(dut, mode, rate, only=None):
     contents = bytearray(rng.randbytes(512))
     front = await chip.load(0, spi.flash())
     back = await chip.load(1, spi.worker())
+    await chip.load(3, spi.guard())
     await chip.write(DATA, 0, spi.flash_config(mode))
     await chip.write(DATA, 512, contents)
-    await chip.run(3)
+    await chip.run(11)
     await delay(25e6)
 
     async def x(command, n=0, cut=0):
-        sample = await clock_in(dut, mode, bytes(command) + bytes(n), rate, cut=cut, idle=2000000)
+        sample = await clock_in(dut, mode, bytes(command) + bytes(n), rate, lead=2000000, cut=cut, idle=2000000)
         if not n:
             return sample
         return as_bytes(sample[-8*n:])
@@ -308,32 +313,36 @@ async def limits(dut):
 
 @cocotb.test()
 async def ring(dut):
-    """Overlap DMA for a consumed half of each ring with the next 128 bytes."""
+    """Overlap DMA for a consumed half of each ring with the next 256 bytes."""
     rng = random.Random(os.getenv("CORE_SEED", "core-1"))
     mode = int(os.getenv("MODE", 0))
     rate = int(os.getenv("SCK", 500000))
     chip = await start(dut, 11, 8 | (mode >> 1))
     tx, rx = rng.randbytes(1024), rng.randbytes(1024)
-    await chip.load(0, spi.target())
+    def words(payload):
+        return [a << 8 | b for a, b in zip(payload[::2], payload[1::2])]
+
+    await chip.load(0, spi.target("packed"))
+    await chip.load(3, spi.guard())
     await chip.write(DATA, 0, spi.target_config(mode))
-    await chip.write(DATA, 768, spi.outgoing(tx[:256]))
-    await chip.run(1)
+    await chip.write(DATA, 768, words(tx[:512]))
+    await chip.run(9)
     await delay(25e6)
-    transfer_task = cocotb.start_soon(clock_in(dut, mode, rx, rate))
-    for base in range(0, 1024, 128):
+    transfer_task = cocotb.start_soon(clock_in(dut, mode, rx, rate, lead=1000000))
+    for base in range(0, 512, 128):
         while True:
             count = (await chip.read(DATA, 59))[0]
             assert count < base + 256, "host too late"
             if count >= base + 128:
                 break
-            await delay(max(1, base + 126 - count) * 8e12 / rate)
+            await delay(max(1, base + 126 - count) * 16e12 / rate)
         index = base % 256
-        if base + 256 < len(tx):
-            await chip.write(DATA, 768 + index, spi.outgoing(tx[base+256:base+384]))
-        data = spi.incoming(await chip.read(DATA, 512 + index, 128))
-        assert data == rx[base:base+128]
+        if base + 256 < 512:
+            await chip.write(DATA, 768 + index, words(tx[2*base+512:2*base+768]))
+        data = await chip.read(DATA, 512 + index, 128)
+        assert data == words(rx[2*base:2*base+256])
     assert as_bytes(await transfer_task) == tx
-    assert await chip.read(DATA, 59, 2) == [1024, 1]
+    assert await chip.read(DATA, 59, 2) == [512, 1]
     print("SPI target duplex 1024 bytes in one select", mode, rate, "Hz, DMA rings OK")
 
 
@@ -343,6 +352,7 @@ async def selects(dut):
     for style in ("receive", "stream", "command", "delayed"):
         chip = await start(dut, 11, 8)
         await chip.load(0, spi.target(style))
+        await chip.load(3, spi.guard())
         await chip.write(DATA, 0, spi.target_config())
         await chip.write(DATA, 256, [0xa500] * 256)
         await chip.write(DATA, 768, [0xa500] * 256)
@@ -354,7 +364,7 @@ async def selects(dut):
                 if field == "idle" and ns < 200:
                     break
                 await chip.run(0)
-                await chip.run(1)
+                await chip.run(9)
                 await delay(25e6)
                 results = []
                 for i in range(4):
@@ -406,3 +416,34 @@ async def gaps(dut):
     gaps = [(times[i] - times[i-1])/1000 for i in (2, 4)]
     assert gaps[0] >= 33.333 and gaps[1] >= 10000
     print("Three one-byte commands, measured idle ns, minimum and 10 us setting", gaps)
+
+
+@cocotb.test()
+async def packed_ends(dut):
+    """Stop after each bit of a 16-bit pair. Check the odd byte and the next select."""
+    rng = random.Random(os.getenv("CORE_SEED", "core-1"))
+    for mode in range(4):
+        chip = await start(dut, 11, 8 | (mode >> 1))
+        tx = rng.randbytes(512)
+        words = await chip.load(0, spi.target("packed"))
+        guard = await chip.load(3, spi.guard())
+        await chip.write(DATA, 0, spi.target_config(mode))
+        await chip.write(DATA, 768, [a << 8 | b for a, b in zip(tx[::2], tx[1::2])])
+        await chip.run(9)
+        await delay(25e6)
+        expected = []
+        for i in range(16):
+            raw = rng.randbytes(3 + i // 8)
+            start_byte = 2 * len(expected)
+            cut = 7 - i % 8
+            result = await clock_in(dut, mode, raw, 4000000, lead=1000000, cut=cut, idle=3500000)
+            assert result == bits(tx[start_byte:start_byte+len(raw)], 8, False)[:len(result)]
+            complete = raw[:-1] if cut else raw
+            expected.extend(a << 8 | b for a, b in zip(complete[::2], complete[1::2] + b'\x00'))
+            await delay(4e6)
+            state = await chip.read(DATA, 59, 5)
+            assert state[:2] == [len(expected), i+1], (mode, i, state)
+            if len(complete) & 1:
+                assert state[3:5] == state[:2], state
+        assert await chip.read(DATA, 512, len(expected)) == expected
+        print("packed ends OK", mode, words, "words and guard", guard)

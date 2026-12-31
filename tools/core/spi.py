@@ -142,11 +142,53 @@ def answers(table, lsb=False):
     return outgoing([table[reverse(i) if lsb else i] for i in range(256)], lsb)
 
 
+def guard(cs=3, miso=2):
+    """Run on a higher thread number. Mask the output whenever CS is high."""
+    return f"""
+        abort
+        ldi r0 {240 + miso}
+        ldi r1 255
+        cfg r0 50
+enable: wait pin {cs} 0
+        cfg r1 50
+        wait pin {cs} 1
+        cfg r0 50
+        jmp enable
+"""
+
+
 def target(style="stream", cs=3):
-    """Continuous RX and TX rings. Optionally replace byte 2 or 3 by a lookup."""
-    if style not in ("receive", "stream", "command", "delayed"):
+    """Keep the next byte queued while shifting this byte, except for a lookup."""
+    if style not in ("receive", "stream", "command", "delayed", "packed"):
         raise ValueError("target style")
-    first = "read 8" if style == "receive" else "puth r0\n        spell 8 x"
+    receive = style == "receive"
+    issue = {"receive": "read 8", "packed": "spell 16 x"}.get(style, "spell 8 x")
+    preload = "" if receive else """
+        ldih r2 3
+        ld r0 r2
+        puth r0
+"""
+    # Test the sticky CS flag on both sides of each issue. If it raced
+    # a command, abort first and discard any result from a partial byte.
+    queue = f"""
+        mov r2 r1
+        addi r2 1
+        {preload}
+        br break end
+        {issue}
+        br break end
+"""
+    pop = """
+        mov r2 r1
+        ldih r2 2
+        getl r0 pop
+        br bad end
+        st r0 r2
+"""
+    advance = """
+        addi r1 1
+        st r1 r3 59
+"""
     source = f"""
         ldi r1 0
         call teach
@@ -155,43 +197,64 @@ def target(style="stream", cs=3):
         st r1 r3 59
         st r1 r3 60
 select: mov r2 r1
-        ldih r2 3
-        ld r0 r2
+        {preload}
         wait pin {cs} 0
-"""
-    # On a partial last byte the cut flag is set. Only publish complete words.
-    def exchange(label, action):
-        return f"""
-{label}: br break end
-        {action}
-        mov r2 r1
-        ldih r2 2
         br break end
-        getl r0 pop
-        br bad end
-        st r0 r2
-        addi r1 1
-        st r1 r3 59
+        {issue}
+        br break end
 """
-
-    fetch = """
-        mov r2 r1
-        ldih r2 3
-        ld r0 r2
-""" if style != "receive" else ""
     if style in ("command", "delayed"):
-        source += exchange("command", first)
-        source += """
+        if style == "delayed":
+            source += queue
+        source += pop + """
         ldih r0 1
         ld r0 r0
-"""
+        puth r0
+        br break counted
+        spell 8 x
+        br break counted
+""" + advance
         if style == "delayed":
-            source += "        st r0 r3 61\n" + fetch + exchange("dummy", first)
-            source += "        ld r0 r3 61\n"
-    return source + exchange("stream", first) + fetch + """
-        jmp stream
-end:    wait break
+            source += pop + advance
+    cleanup = ""
+    if style in ("command", "delayed"):
+        cleanup = """
+counted:
         abort
+        addi r1 1
+        st r1 r3 59
+        jmp released
+"""
+    if style == "packed":
+        pop = pop.replace("br bad end", "br bad partial")
+        # A cut leaves the number of good bits and the receive shift register.
+        # Each select occupies an integral number of ring words. DATA 62
+        # records the end count of the last odd select, DATA 63 its sequence.
+        cleanup = """
+partial:
+        stat r3
+        shl r3 4
+        shr r3 10
+        addi r3 -8
+        mov r3 r3
+        br negative short
+        br zero odd
+align:  shr r0 1
+        dbnz r3 align
+odd:    shl r0 8
+        st r0 r2
+        addi r1 1
+        st r1 r3 62
+        ld r0 r3 60
+        addi r0 1
+        st r0 r3 63
+        st r1 r3 59
+short:  ldi r3 0
+"""
+    return source + "stream:\n" + queue + pop + advance + "jmp stream\n" + cleanup + """
+end:    abort
+released:
+        wait break
         ld r0 r3 60
         addi r0 1
         st r0 r3 60
@@ -215,73 +278,80 @@ def flash(cs=3, flag=0):
         ldi r1 0
         call teach
         ldi r3 0
-select: wait pin {cs} 0
+select: ldi r1 64
+        ld r0 r1 +
+        puth r0
+        ld r0 r1
+        putl r0
+        wait pin {cs} 0
         read 8
+        br break finish
+        ; Prepare ID and status while the opcode arrives. Start the
+        ; address speculatively so even its first bit cannot be missed.
+        ld r2 r3 59
+        ldi r1 0x9a
+        ldi r0 1
+        cmp r2 r0
+        br nonzero armed
+        ldih r1 255
+armed:  shl r2 8
+        br break finish
+        read 24
         br break finish
         getl r0 pop
         br bad finish
-        ldi r1 255
-        and r0 r1
-        ld r1 r3 59
-        ldi r2 5
-        cmp r0 r2
+        ldih r0 0
+        addi r0 -5
         br zero status
-        ldi r2 1
-        cmp r1 r2
-        br zero finish
-        ldi r2 0x9f
-        cmp r0 r2
+        cmp r0 r1
         br zero jedec
-        ldi r2 0x90
-        cmp r0 r2
+        mov r1 r1
+        br negative finish
+        addi r0 5
+        ldi r1 0x90
+        cmp r0 r1
         br zero device
-        ldi r2 3
-        cmp r0 r2
-        br zero address
-        ldi r2 11
-        cmp r0 r2
-        br zero address
-        ldi r2 6
-        cmp r0 r2
+        ldi r1 3
+        cmp r0 r1
+        br zero normal
+        ldi r1 11
+        cmp r0 r1
+        br zero fast
+        ldi r1 6
+        cmp r0 r1
         br zero enable
-        ldi r2 4
-        cmp r0 r2
+        ldi r1 4
+        cmp r0 r1
         br zero disable
-        ldi r2 2
-        cmp r1 r2
-        br nonzero finish
-        cmp r0 r2
+        mov r2 r2
+        br zero finish
+        ldi r1 2
+        cmp r0 r1
         br zero address
-        ldi r2 32
-        cmp r0 r2
+        ldi r1 32
+        cmp r0 r1
         br zero address
 finish: wait break
         abort
         jmp select
 
-status: shl r1 8
-        puth r1
+jedec:  abort
+        br break finish
+        spell 32
+        jmp finish
+
+status: abort
+again:  puth r2
         br break finish
         spell 8 x
         br break finish
         getl r0 pop
         br bad finish
-        ld r1 r3 59
-        jmp status
+        ld r2 r3 59
+        shl r2 8
+        jmp again
 
-jedec:  ldi r1 64
-        ld r0 r1 +
-        puth r0
-        ld r0 r1
-        putl r0
-        br break finish
-        spell 32
-        jmp finish
-
-device: br break finish
-        read 24
-        br break finish
-        getl r0 pop
+device: getl r0 pop
         br bad finish
         ldi r1 1
         and r0 r1
@@ -293,26 +363,29 @@ device: br break finish
         spell 32
         jmp finish
 
-address:
-        br break finish
-        read 24
-        br break finish
-        getl r1 pop
-        br bad finish
-        shl r1 7
-        shr r1 7
-        ldi r2 0
+        ; A 0B dummy lets us queue the first response during that byte.
+fast:   ldi r2 0
         ldih r2 2
-        or r1 r2
-        addi r0 -3
-        br zero output
-        addi r0 -8
-        br nonzero modify
         br break finish
         read 8
         br break finish
-        getl r0 pop
+        getl r1 pop
         br bad finish
+        or r1 r2
+        jmp output
+
+normal: ldi r2 0
+        ldih r2 2
+        getl r1 pop
+        br bad finish
+        or r1 r2
+        ld r0 r1 +
+        shl r0 8
+        puth r0
+        br break finish
+        spell 8 x
+        br break finish
+        or r1 r2
 output: ld r0 r1 +
         shl r0 8
         puth r0
@@ -324,9 +397,17 @@ output: ld r0 r1 +
         br bad finish
         jmp output
 
-modify: st r1 r3 60
+address:
+        getl r1 pop
+        br bad finish
+        shl r1 7
+        shr r1 7
         ldi r2 0
-        addi r0 9
+        ldih r2 2
+        or r1 r2
+        st r1 r3 60
+        ldi r2 0
+        addi r0 -2
         br nonzero erase
         ldih r1 1
 page:   br break commit
