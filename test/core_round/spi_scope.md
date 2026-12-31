@@ -5,7 +5,7 @@ There is no standard for the bus. Sources: Motorola SPI Block Guide V02.07 (S12S
 - **Wires.** `SCK`, `MOSI`, `MISO` and one `SS#` for each target, active low. The controller drives all but `MISO`. A target drives `MISO` only while it is selected (BG 4.4.2).
 - **Modes** (BG 4.4). CPOL is the level of `SCK` when idle. CPHA = 0: bits are taken at the first and every odd edge and change at the even edges, the first bit is out before the first edge. CPHA = 1: bits change at the odd edges and are taken at the even edges. Mode = 2 x CPOL + CPHA.
 - **Times of the bus** (BG 4.4.2, 4.4.3): tL from select to the first edge, tT from the last edge to the end of select, tI between two selects. Each at least half a period of `SCK`.
-- **Times of the flash** (WB 9.6, in ns): high and low of `SCK` at least 45 % of the shortest period, tSLCH 5, tCHSL 5, tDVCH 2, tCHDX 3, tCHSH 3, tSHCH 3, tSHSL 50. Its output comes 0 to 6 after the falling edge (tCLQX, tCLQV) and is off 7 after the end of select (tSHQZ).
+- **Times of the flash** (WB 9.6, in ns): high and low of `SCK` at least 4, with command 03h at least 6, tSLCH 5, tCHSL 5, tDVCH 2, tCHDX 3, tCHSH 3, tSHCH 3, tSHSL 50. Its output comes 0 to 6 after the falling edge (tCLQX, tCLQV) and is off 7 after the end of select (tSHQZ).
 
 ## Works as a controller means
 
