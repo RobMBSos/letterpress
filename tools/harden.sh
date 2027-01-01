@@ -21,7 +21,7 @@ P
 cp "build/config_$tag.json" "config_$tag.json"
 # The exact tool version of the official Tiny Tapeout action; the process kit it names is fetched once into deps/pdk.
 mkdir -p deps/pdk
-docker run --rm -v "$PWD":/w -w /w -e HOME=/tmp -e PDK_ROOT=/w/deps/pdk ghcr.io/librelane/librelane:3.1.0rc1 \
+docker run --rm -v "$PWD":/w -w /w -e HOME=/tmp -e PDK_ROOT=/w/deps/pdk ghcr.io/librelane/librelane:3.1.0 \
   sh -c 'PATH=/w/tools/bin:$PATH exec python3 -m librelane --pdk ihp-sg13cmos5l --run-tag '"$tag"' --overwrite --hide-progress-bar config_'"$tag"'.json' > "build/harden_$tag.log" 2>&1
 status=$?
 mv "config_$tag.json" build/

@@ -4,7 +4,7 @@
 cd "$(dirname "$0")/.." || exit 1
 tag=$1
 cp "build/config_$tag.json" "config_$tag.json"
-docker run --rm -v "$PWD":/w -w /w -e HOME=/tmp -e PDK_ROOT=/w/deps/pdk ghcr.io/librelane/librelane:3.1.0rc1 \
+docker run --rm -v "$PWD":/w -w /w -e HOME=/tmp -e PDK_ROOT=/w/deps/pdk ghcr.io/librelane/librelane:3.1.0 \
   sh -c 'PATH=/w/tools/bin:$PATH exec python3 -m librelane --pdk ihp-sg13cmos5l --run-tag '"$tag"' --from OpenROAD.IRDropReport --skip OpenROAD.IRDropReport --hide-progress-bar config_'"$tag"'.json' > "build/resume_$tag.log" 2>&1
 status=$?
 mv "config_$tag.json" build/
