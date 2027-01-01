@@ -1,5 +1,5 @@
 #!/bin/bash
-# The programs of the core round against the models of another author (bench_uart.py, bench_spi.py).
+# The programs of the core round against the models of another author (bench_uart.py, bench_spi.py, bench_tenbase.py).
 #
 #   test/core_round/bench.sh uart [name]              SEED="any words" changes all contents. The name is a pattern for tests
 #   TAPES=yes test/core_round/bench.sh uart [name]    then the sigrok decoders read the pins
@@ -9,7 +9,7 @@
 #
 # LIMIT is in seconds. SLOT=2 lets a second one run beside the first, but only one of them with TAPES.
 cd "$(dirname "$0")/../.." && mkdir -p build
-bench=${1:?uart or spi} filter=$2
+bench=${1:?uart, spi or tenbase} filter=$2
 name=${filter:-all} && name=${name//[^a-z0-9_]/_}
 root=build/core_bench/${bench}_$name sim=build/core_bench/sim${SLOT:-1}
 settings="SIM=verilator EXTRA_ARGS='--no-public-flat-rw --public-depth 1 -CFLAGS -O3'"

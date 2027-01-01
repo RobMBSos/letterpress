@@ -59,6 +59,7 @@ jam:    ldi r0 85
         ldih r0 85
         putl r0
         puth r0
+jam_ready:
         spell 32
         say 2 2 2
         say 3
@@ -126,6 +127,36 @@ def transmit(sense=True):
         st r3 r0 4
 """ if sense else ""
     collision = "br flag2 jam" if sense else ""
+    # PUTL waits for the FCS to leave the command queue. At 60 MHz
+    # its 32 bits then span 48 instruction slots. Preload jam, decide
+    # near the end and leave enough time to queue either JAM or TP_IDL.
+    fcs_check = """
+        ldi r0 85
+        ldih r0 85
+        putl r0
+        puth r0
+        ldi r0 41
+tail:   dbnz r0 tail
+        br flag2 jam_ready
+""" if sense else ""
+    # A carrier arriving just before the last FCS bit can be qualified
+    # only after the pair has gone idle. A retry is up to the host then.
+    final_check = """
+        ldi r0 4
+guard:  dbnz r0 guard
+        br flag2 late_hit
+""" if sense else ""
+    late_hit = """
+late_hit:
+        ldi r0 60
+        ld r1 r0
+        addi r1 1
+        st r1 r0
+        ldi r0 1
+        not r0
+        out r0
+        jmp restart
+""" if sense else ""
     return f"""
         ldi r1 0
         call teach
@@ -201,14 +232,17 @@ pad:    {collision}
         dbnz r3 pad
 check:  {collision}
         spell 32 sendcrc
+        {fcs_check}
         say 2 2 2
         say 3
         wait voice
+        {final_check}
         out r1
         jmp restart
 refuse: in r1
         out r0
         jmp poll
+        {late_hit}
 """ + (_collision() if sense else "")
 
 

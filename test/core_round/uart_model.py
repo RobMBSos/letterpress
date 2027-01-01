@@ -29,7 +29,8 @@ PARITIES = ("none", "even", "odd", "mark", "space")
 
 Format = namedtuple("Format", "bits parity stop")
 Item = namedtuple("Item", "kind value gap", defaults=(0,))
-Frame = namedtuple("Frame", "ps kind value bits")          # bits: for a break how long it was, else those of the whole frame
+Frame = namedtuple("Frame", "ps kind value bits edges", defaults=((),))   # bits: for a break how long it was, else those of the whole frame
+                                                           # edges: how far each belongs from the start edge, and how much later it came
 
 FORMS = [Format(b, p, s) for b in range(5, 10) for p in PARITIES for s in (1, 1.5, 2)]
 
@@ -161,6 +162,7 @@ def read(trace, form, baud, until=None):
             frames.append(Frame(start, "break", None, long / bit))
             end, least, k = trace[first][0] + bit, bit, k + 1
             continue
+        edges = []
         for ps, _ in trace[first:]:
             far = (ps - start) / bit
             if far > n + 0.5:
@@ -168,28 +170,40 @@ def read(trace, form, baud, until=None):
             place = round(far)
             off = ps - start - place * bit
             need(place and abs(off) <= 0.01 * place * bit + slack(bit), f"an edge {far:.3f} bits after the start edge")
-            slips.append((place * bit, off))
+            edges.append((place * bit, off))
         got = [level(trace, start + (j + 0.5) * bit) for j in range(n + 1)]
         need(got[0] == 0, "the start bit is too short")
         need(got[n], f"a frame with a low stop bit, {(start - trace[0][0]) / 1e6:.3f} us after the begin")
         value = sum(b << j for j, b in enumerate(got[1 : 1 + form.bits]))
         need(got[:n] == levels(form, value), f"{value:#x} has the wrong parity bit")
-        frames.append(Frame(start, "byte", value, n + form.stop))
+        frames.append(Frame(start, "byte", value, n + form.stop, tuple(edges)))
+        slips += edges
         least, end = (n + form.stop) * bit, start + (n + form.stop) * bit
         while k < len(falls) and falls[k] < start + (n + 0.5) * bit:
             k += 1
     if frames and end is not None:
         need(until >= end - 0.01 * least - CLOCK - 1, "the record ends inside the last stop bit")
-    if len(slips) >= 100:                                  # the slope: how much later an edge comes for each bit that it is away
-        x, y = (sum(pair[k] for pair in slips) / len(slips) for k in (0, 1))
-        slope = sum((a - x) * (b - y) for a, b in slips) / max(1, sum((a - x) ** 2 for a, _ in slips))
+    if len(slips) >= 100:
+        slope = stretch(slips)[0]
         need(abs(slope) <= 0.01, f"a bit is {100 * slope:+.2f} % too long, 1 is allowed")
     speed(frames, baud)
     return frames
 
 
+def stretch(slips):
+    """How much too long a bit is, by the edges inside the frames: how much later an edge comes for each bit that it is away. And how
+    well that is known: the error if one edge alone in the middle of the others is off by 1."""
+    x, y = (sum(pair[k] for pair in slips) / len(slips) for k in (0, 1))
+    wide = max(1, sum((a - x) ** 2 for a, _ in slips))
+    return sum((a - x) * (b - y) for a, b in slips) / wide, wide**-0.5
+
+
 def speed(frames, baud):
-    """The real rate, from frames that follow each other without a gap, or None. Checks the 1 % of point 3."""
+    """The real rate, from frames that follow each other without a gap, or None. Checks the 1 % of point 3.
+
+    The wire is high in the stop bit and in silence, so a little silence after each frame looks like a slow rate from start to start.
+    Idle may have any length, a bit may not. If the starts come more than 1 % too late, the edges inside the same frames have to show
+    that the bits are right, and their rate is given. gaps() tells the silence. Starts that come too early have no such excuse."""
     bit, best = 1e12 / baud, None
     k = 0
     while k < len(frames):
@@ -198,11 +212,18 @@ def speed(frames, baud):
             bits += frames[j].bits
             j += 1
         if bits >= 100 and (best is None or bits > best[0]):
-            best = (bits, 1e12 * bits / (frames[j].ps - frames[k].ps))
+            best = (bits, 1e12 * bits / (frames[j].ps - frames[k].ps), [edge for frame in frames[k:j] for edge in frame.edges])
         k = j + 1
-    if best:
-        need(abs(best[1] / baud - 1) <= 0.01, f"the rate is {best[1]:.0f} baud, {baud:.0f} were asked")
-    return best and best[1]
+    if best is None:
+        return None
+    _, real, slips = best
+    if real < 0.99 * baud and len(slips) >= 20:
+        slope, error = stretch(slips)
+        if error * slack(bit) <= 0.002:                    # else the edges are too few or too close to each other to say it
+            need(abs(slope) <= 0.01, f"a bit is {100 * slope:+.2f} % too long, 1 is allowed")
+            return baud / (1 + slope)
+    need(abs(real / baud - 1) <= 0.01, f"the rate is {real:.0f} baud, {baud:.0f} were asked")
+    return real
 
 
 def gaps(frames, baud):

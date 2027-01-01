@@ -1,8 +1,7 @@
 # 10BASE-T station
 
-Clock 60 MHz. Four threads and 345 program words including the shared
-loader. Use the external differential receiver and driver of the scope
-sheet. P8 and P9 are RD+ and RD- on input and TD+ and TD- on output.
+60 MHz, four threads and 363 words with loader. Use an external
+differential receiver and driver. P8/P9 are RD+/RD- in and TD+/TD- out.
 Equal inputs indicate silence. P10 output is carrier sense.
 
 ```python
@@ -44,23 +43,19 @@ addresses only while idle.
 Write eth.packet(frame) at a contiguous free address A in DATA[224..1023].
 That is a count of 14..1514 octets then the frame from destination
 through payload. The chip adds zero padding to 60, preamble, SFD and FCS.
-Send A in mailbox 0 and keep the packet until completion on mailbox 0.
-A reply of A+1+ceil(count/2) means success, 0 means no link, and 65535
-means 16 collisions. Drain every completion promptly. A full reply
-mailbox can stall the next completion and idle pulse generation.
-
-```python
-await chip.write(DATA, 512, eth.packet(frame))
-await chip.send(0, 512)
-reply = await chip.receive(0, tries=200000)
-```
+Use `await chip.write(DATA, A, eth.packet(frame))` then `await chip.send(0, A)`.
+Keep it until `reply = await chip.receive(0, tries=200000)`.
+A reply of A+1+ceil(count/2) means success, 0 means no link, 65535
+means 16 collisions and 65534 means a late hit (see below). Drain replies
+promptly. A full reply mailbox can stall completions and idle pulses.
 
 In half duplex DATA[60] counts collisions for this request. DATA[63]
 holds the last backoff in 51.2 us slots. The mask grows to 1023.
-Carrier is checked between transmit commands. A collision finishes
-queued bits before 32 jam bits and retry. A late collision after the
-last check before FCS can escape detection. A valid incoming frame can
-still be delivered during a collision.
+Checkpoints between commands and near the end of FCS allow 32 jam bits
+after queued bits, then backoff and retry. A hit first detected after
+idle gives 65534 without jam or retry. This cutoff is independent of
+the 512-bit slot boundary. Resubmit A only if duplicate delivery is safe.
+A valid incoming frame may still be delivered during a collision.
 
 ## Receiving
 
@@ -82,17 +77,23 @@ DATA[201..202]. The host must prevent overwrites, including during reads.
 ## Pin measurements in RTL
 
 Using CORE_SEED=core-1 with the 16,668 ps clock, TX took three clocks per
-half bit and queued frames had a 23.20 us gap. The start of idle lasted
+half bit and queued frames had a 23.47 us gap. The start of idle lasted
 300 ns. Link pulses were 100 ns wide every 16.386 ms. Carrier rose within
-631 ns and fell within 784 ns of the last data bit in the duplex test.
-The two jam tests ended 5.90 and 5.95 us after the incoming signal began.
+631 ns and fell within 786 ns of the last data bit in the duplex test.
+The two jam tests ended 5.90 and 6.21 us after the incoming signal began.
 Six group frames arrived at each gap down to 1 us, four of six at 500 ns.
 The 9.6 us turnaround from own TX to RX passed.
 
-Scope point 5 is partial. With independent uniform edge shifts and remote
-bit times 100 ns ±100 ppm, 20/20 passed at ±12.5 ns jitter. At ±13 and
-±13.5 ns the sixth frame was lost. All 20 passed at ±13.5 ns on core-2.
-The default inbound test retains the ±13.5 ns target. Set JITTER=12.5
-to repeat the smaller margin. REF_PPM=80 centres remote timing on the
-simulated chip clock. There 20/20 passed at ±12.5 ns and the seventh
-frame was lost at ±13.5 ns.
+Correction 1. Point 13 remains partial. On 17, 61 and 200 byte inputs
+hits with 900 ns to 7.5 us left caused jam and retry. With 1 to 800 ns
+left the host got 65534. No silent success in 45 tests.
+
+Point 5 remains partial. With three samples per half bit a displaced
+edge can leave four equal inner samples. Their distance of four also
+denotes idle. On a 1513-byte input word 669 (zero based) was 25BF
+instead of 65BF. Three bits later the matcher stopped early. FCS failed.
+In own_tenbase.jitter_sweep set CORE_SEED=core-1, COUNT=1000, JITTER=12
+and PPM=-100 or 100 relative to nominal. With independent uniform jitter
+all 1000 frames passed per sign at ±12 ns. At ±12.5 ns losses were 1
+and 0. At ±13.5 ns in 500 each, CALM=12 (default) lost 7 and 4.
+CALM=13 lost 8 and 4, CALM=14 lost 12 and 4. RX remains unchanged.

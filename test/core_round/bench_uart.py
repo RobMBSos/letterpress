@@ -21,6 +21,8 @@ import uart_model as model
 from uart_model import FORMS, Format, Item
 
 TX, RX, WORDS, RING = 0, 64, 512, 256                      # where the host note has them
+ORDERS = 128                                               # eight places for orders, in turn. The note leaves the place to the host
+MAIL = 3.4 * US                                            # one word into a mailbox over SPI
 N81 = Format(8, "none", 1)
 Heard = namedtuple("Heard", "trace end asked got want begin", defaults=(0,))    # TXD, when the record ended, and what was sent and heard
 
@@ -69,7 +71,7 @@ class Port:
     """The chip with both programs, and the host that uses it as the host note says."""
 
     def __init__(self, dut, rng):
-        self.dut, self.rng, self.level, self.chip, self.sick = dut, rng, 0x1F, None, False
+        self.dut, self.rng, self.level, self.chip, self.sick, self.slot = dut, rng, 0x1F, None, False, 0
 
     def drive(self, bit, level):
         self.level = self.level & ~(1 << bit) | level << bit
@@ -138,11 +140,25 @@ class Port:
         pairs = [program.received(word, self.form.bits, self.form.parity) for word in words]
         return [(error or "byte", value) for value, error in pairs]
 
-    async def ask(self, address, count, read=True):
-        """Sends a block and waits for its reply."""
+    async def describe(self, address, count):
+        """Writes an order into the data memory. Its place is what goes into the mailbox."""
+        self.slot = (self.slot + 1) % 8
+        await self.chip.write(DATA, ORDERS + 2 * self.slot, program.order(address, count))
+        return ORDERS + 2 * self.slot
+
+    async def empty(self):
+        """The note: poll the input box empty before each word."""
         while (await self.chip.status())["in"] & 1:
             pass
-        await self.chip.write(MAILBOX, 0, [address, count])
+
+    async def order(self, address, count):
+        place = await self.describe(address, count)
+        await self.empty()
+        await self.chip.write(MAILBOX, 0, [place])
+
+    async def ask(self, address, count, read=True):
+        """Sends a block and waits for its reply."""
+        await self.order(address, count)
         longest = 1.1 * max(self.frame, 17 * self.bit) * self.length + 200 * US
         end = ps() + longest
         while not (await self.chip.status())["out"] & 1:
@@ -705,8 +721,8 @@ async def uart_note(dut):
     point, rng = Points(dut), draw("note")
     port = Port(dut, rng)
     await port.open(N81, 3e6)
-    with point("note: 55, 79 and 7 words of program"):
-        same([*port.size, port.chip.top - sum(port.size)], [55, 79, 7])
+    with point("note: 58, 79 and 7 words of program"):
+        same([*port.size, port.chip.top - sum(port.size)], [58, 79, 7])
     for error in (0.03289, -0.03289):
         await both(port, point, f"note: 256 frames of 8N1 both ways, far end {100 * error:+.3f} %", [some(rng, N81, 256)], given(some(rng, N81, 256)),
                    tight=True, error=error)  # fmt: skip
@@ -721,10 +737,11 @@ async def uart_note(dut):
     for form in (Format(5, "none", 1), Format(9, "odd", 1)):
         await port.change(form, 4.5e6)
         for error in (model.tolerance(form, 3 / 16), -model.tolerance(form, 3 / 16)):
-            await both(port, point, f"note: {name(form)} at 4.5 Mbaud, far end {100 * error:+.2f} %", [some(rng, form, 100)], given(some(rng, form, 100)), error=error)
+            # the note of e6e4e1f ends at 3 Mbaud, that of a3ada6e promised this
+            await both(port, point, f"beyond: {name(form)} at 4.5 Mbaud, far end {100 * error:+.2f} %", [some(rng, form, 100)], given(some(rng, form, 100)), soft=True, error=error)
     await port.open(N81, 3e6, flow=True)
-    with point("note: with flow control 92, 88 and 7 words of program"):
-        same([*port.size, port.chip.top - sum(port.size)], [92, 88, 7])
+    with point("note: with flow control 108, 90 and 7 words of program"):
+        same([*port.size, port.chip.top - sum(port.size)], [108, 90, 7])
     point.end()
 
 
@@ -818,12 +835,14 @@ class Far:
         self.port, self.dut = port, port.dut
         self.talker = model.Talker(port.form, port.baud, items, error, ps() + round(3 * port.bit), extra)
         self.rts = Record((self.dut.uo_out,), lambda: port.out(3))
-        self.over = False
+        self.over, self.begun = False, []                  # begun: when each frame began
         cocotb.start_soon(self.run())
 
     async def run(self):
         while not (self.talker.done or self.over):
             self.port.drive(0, self.talker.step(ps(), self.port.out(3)))
+            if self.talker.sent > len(self.begun):
+                self.begun.append(ps())
             due = self.talker.due
             if due is None:
                 if self.talker.done:
@@ -839,7 +858,7 @@ class Far:
 
 
 async def credit(port):
-    """Tells the chip that the host has read. Between whole pairs for the sender, as the host note asks."""
+    """Tells the chip that the host has read, as the host note asks. send() waits until the mailbox is empty."""
     await port.chip.write(DATA, RX + 63, [port.consumer + 254 & 0xFFFF])
     await port.chip.send(0, 0xFFFF)
 
@@ -915,7 +934,7 @@ async def uart_rts_full(dut):
         port.drive(1, 1)
         await Timer(10, "us")
         await port.chip.write(DATA, WORDS, [program.frame(v, 8, "none", 1) for v in range(8)])
-        await port.chip.write(MAILBOX, 0, [WORDS, 8])
+        await port.order(WORDS, 8)
         await Timer(round(400 * port.frame), "ps")
         same(port.out(3), 1)
         more = await port.drain()
@@ -957,9 +976,7 @@ async def uart_held(dut):
             record, blocks = Record((dut.uo_out,), lambda: port.out(2)), [some(rng, form, rng.randrange(1, 9)) for _ in range(2)]
             for k, values in enumerate(blocks):
                 await port.chip.write(DATA, WORDS + 16 * k, [program.frame(v, form.bits, form.parity, form.stop) for v in values])
-                while (await port.chip.status())["in"] & 1:
-                    await Timer(2, "us")
-                await port.chip.write(MAILBOX, 0, [WORDS + 16 * k, len(values)])
+                await port.order(WORDS + 16 * k, len(values))
             for step in range(2):
                 with point(f"15 {title}: RTS# goes high and low again while CTS# holds two blocks, turn {turn}.{step}"):
                     end = ps() + round(400 * port.frame)
@@ -990,6 +1007,226 @@ async def uart_held(dut):
                 await Timer(round(2 * port.frame), "ps")
             same(port.told(), model.told(items))
         far.stop()
+    point.end()
+
+
+# ---- Orders at any moment, added for correction 2 -----------------------------------------------------
+
+@cocotb.test()
+@cocotb.parametrize(flow=[False, True])
+async def uart_starts(dut, flow):
+    """Point 6 with a number: from start to start at 3 Mbaud, inside of a block, and from block to block when the order for the
+    next one is there in time."""
+    point, rng = Points(dut), draw(f"starts {flow}")
+    port, title = Port(dut, rng), "with flow control" if flow else "plain"
+    await port.open(N81, 3e6, flow=flow)
+    count = 250 if flow else 400                           # with RTS# this far end would have to stop at 254
+    heard = await both(port, point, f"6 {title}, 400 bytes sent while {count} come", [some(rng, N81, 400)], given(some(rng, N81, count)), tight=True, tape=f"starts {flow}")
+    if heard and not WRONG:
+        apart = [frame.bits + gap for frame, gap in zip(port.sent(heard), model.gaps(port.sent(heard), port.baud))]
+        dut._log.info(f"MEASURED {title}, 3 Mbaud 8N1, bits from start to start in a block: {min(apart):.3f} to {max(apart):.3f}, the mean is {sum(apart) / len(apart):.3f}")
+    blocks, back = [some(rng, N81, 40)[::-1] for _ in range(6)], []
+    record = Record((dut.uo_out,), lambda: port.out(2))
+    with point(f"6 {title}, six blocks, each ordered while the one before is sent"):
+        for k, values in enumerate(blocks):
+            await port.chip.write(DATA, WORDS + 40 * k, [program.frame(v, 8, "none", 1) for v in values])
+        for k in range(6):
+            await port.order(WORDS + 40 * k, 40)
+            if k:
+                back.append(await answer(port.chip, 0, MS))
+        back.append(await answer(port.chip, 0, MS))
+        await Timer(round(2 * port.frame), "ps")
+        same(back, [WORDS + 40 * k + 40 for k in range(6)])
+        frames = port.sent(Heard(record.stop(), ps(), [("byte", v) for values in blocks for v in values], None, None))
+        apart = [frame.bits + gap for frame, gap in zip(frames, model.gaps(frames, port.baud))][39::40]
+        dut._log.info(f"MEASURED {title}, 3 Mbaud 8N1, bits from start to start between two blocks: {min(apart):.3f} to {max(apart):.3f}")
+    record.stop()
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(flow=[False, True])
+async def uart_pace(dut, flow):
+    """Added after the first run with correction 2: the silence between the frames of a block at many rates. No test fails here."""
+    point, rng, out = Points(dut), draw(f"pace {flow}"), []
+    port = Port(dut, rng)
+    for form in (N81, Format(5, "none", 1), Format(9, "odd", 1)):
+        for baud in (115_200, 250_000, 500_000, 750_000, *range(1_000_000, 2_000_000, 50_000), 2_000_000, 2_250_000, 2_500_000, 2_750_000, 3_000_000):
+            await port.open(form, baud, flow=flow)
+            heard = await port.duplex([some(rng, form, 60)], [])
+            out.append((name(form), baud, round(max(model.gaps(port.sent(heard), baud)), 2)))
+    for form in (N81, Format(5, "none", 1), Format(9, "odd", 1)):
+        over = [baud for label, baud, silence in out if label == name(form) and silence >= 1]
+        dut._log.info(f"MEASURED {'with flow control' if flow else 'plain'}, {name(form)}: a silence of one bit or more at {over or 'no rate'}")
+    dut._log.info(f"MEASURED {'with flow control' if flow else 'plain'}, the longest silence between two frames of a block as (format, baud, bits): {out}")
+    point.end()
+
+
+async def step_of_orders(port, kind, phase, lag):
+    """One block, and at a certain phase of its last frame the next word for the sender. Gives (refused, bits from the last start of the
+    first block to the first start of the second). phase: when the word is in the mailbox, in frames after the end of the block.
+    lag: from the word in the mailbox to the first start, or None to measure it."""
+    chip, rng, form = port.chip, port.rng, port.form
+    blocks = [some(rng, form, 12)[::-1][: rng.randrange(*size)] for size in ((6, 8), (1, 4), (1, 3))]
+    if kind != "third":
+        blocks.pop()
+    for k, values in enumerate(blocks):
+        await chip.write(DATA, WORDS + 16 * k, [program.frame(v, form.bits, form.parity, form.stop) for v in values])
+    places = [await port.describe(WORDS + 16 * k, len(values)) for k, values in enumerate(blocks)]
+    await port.empty()
+    record = Record((port.dut.uo_out,), lambda: port.out(2))
+    await chip.write(MAILBOX, 0, [places[0]])
+    begin, back, refused = ps(), [], False
+    if lag is None:
+        await Timer(round(3 * port.frame), "ps")
+        lag = next((t for t, level in record.trace if not level), begin) - begin
+        phase = -3
+    due = begin + lag + (len(blocks[0]) + phase) * port.frame - MAIL
+    await port.empty()
+    await until(due)
+    if kind == "wake":
+        await chip.write(MAILBOX, 0, [0xFFFF])
+        await port.empty()
+    await chip.write(MAILBOX, 0, [places[1]])
+    if kind == "third":                                    # against the note, which promises that the host finds out
+        await Timer(1 + round(rng.choice((0, rng.uniform(0, 1.5))) * port.frame), "ps")
+        await chip.write(MAILBOX, 0, [places[2]])
+
+    async def collect(until_empty=False, most=round(20 * port.frame + 200 * US)):
+        end = ps() + most
+        while True:
+            state = await chip.status()
+            if state["out"] & 1:
+                back.append((await chip.read(MAILBOX, 0))[0])
+            elif until_empty and not state["in"] & 1 or len(back) >= len(blocks) - refused and not until_empty:
+                return
+            need(ps() < end, f"{len(back)} replies to {len(blocks) - refused} orders" + (", and the mailbox stays full" if until_empty else ""))
+
+    if kind == "third":
+        full = (await chip.read(CONTROL, 3))[0] >> 1 & 1
+        if port.flow and not full:
+            await collect(until_empty=True)
+            await Timer(1500, "ns")
+            word = (await chip.read(DATA, TX + 62))[0]
+            need(word in (0, places[2] + 1), f"BASE+62 is {word}, the third order is at {places[2]}")
+            full = word > 0
+        refused = bool(full)
+    await collect()
+    want = [WORDS + 16 * k + len(values) for k, values in enumerate(blocks)][: len(blocks) - refused]
+    if refused:                                            # the note: clear it and send the same place again
+        await chip.write(CONTROL, 3, [2])
+        await chip.write(DATA, TX + 62, [0])
+        await port.empty()
+        await chip.write(MAILBOX, 0, [places[2]])
+        refused = 0
+        want.append(WORDS + 32 + len(blocks[2]))
+        await collect()
+        refused = True
+    await Timer(round(3 * port.frame), "ps")
+    wire, end = record.stop(), ps()
+    same([(await chip.status())["out"] & 1, (await chip.read(CONTROL, 3))[0] >> 1 & 1], [0, 0])
+    if port.flow:
+        same((await chip.read(DATA, TX + 62))[0], 0)
+    same(back, want)
+    frames = port.sent(Heard(wire, end, [("byte", v) for values in blocks for v in values], None, None))
+    first = len(blocks[0])
+    return refused, (frames[first].ps - frames[first - 1].ps) / port.bit, lag
+
+
+@cocotb.test()
+@cocotb.parametrize(case=["second", "third", "second_flow", "third_flow", "wake_flow"], baud=[1_000_000, 3_000_000])
+async def uart_orders(dut, case, baud):
+    """An order, two orders at once, or a wake with an order behind it, at every phase from two frames before the end of a block to
+    one after it. What the host was not told as refused comes once, in its order, and all replies are right."""
+    point, rng, kind, flow = Points(dut), draw(f"orders {case} {baud}"), case.split("_")[0], case.endswith("flow")
+    port, form = Port(dut, rng), N81 if baud == 3_000_000 else rng.choice(FORMS)
+    await port.open(form, baud, flow=flow)
+    count, bad, refused, apart = 640, [], 0, []
+    with point(f"6 and 14 {kind}, {'flow control' if flow else 'plain'}, {name(form)} at {baud} baud, {count} phases"):
+        phases = [-2.2 + 3.4 * (k + rng.random()) / count for k in range(count)]
+        rng.shuffle(phases)
+        *_, lag = await step_of_orders(port, kind, 0, None)
+        for phase in phases:
+            try:
+                no, bits, _ = await step_of_orders(port, kind, phase, lag)
+                refused += no
+                apart.append((phase, bits))
+            except (AssertionError, Wrong) as why:
+                bad.append((phase, (str(why).splitlines() or ["?"])[0][:150]))
+                if len(bad) >= 12:
+                    break
+                await port.open(form, baud, flow=flow)
+        early, late = ([bits for phase, bits in apart if low <= phase < low + 0.8] for low in (-2.2, 0.4))
+        if early and late:
+            dut._log.info(f"MEASURED {kind}, {'flow control' if flow else 'plain'}, {baud} baud: {refused} of {len(apart)} third orders were refused, from start to start over the "
+                          f"end of the block {min(early):.2f} to {max(early):.2f} bits with an early order, {min(late):.2f} to {max(late):.2f} with a late one")  # fmt: skip
+        need(not bad, f"{len(bad)} of {len(apart) + len(bad)} phases are wrong, the first ones are {[(round(phase, 3), why) for phase, why in bad[:3]]}")
+        if kind == "third":
+            need(refused, "no third order was refused, so this test did not meet its case")
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(busy=[False, True], baud=[1_000_000, 3_000_000])
+async def uart_credit(dut, busy, baud):
+    """The host writes the limit at once and FFFFh much later, at every phase around the moment when the ring is full again. RTS# has
+    to stay high then, and nothing is lost. busy: a block is sent all the time."""
+    point, rng = Points(dut), draw(f"credit {busy} {baud}")
+    port, form = Port(dut, rng), N81 if baud == 3_000_000 else rng.choice(FORMS)
+    await port.open(form, baud, flow=True)
+    items, count = given(some(rng, form, 700)), 144 if baud == 3_000_000 else 72
+    far, seen, bad = Far(port, list(items), rng.uniform(-1, 1) * model.tolerance(form), 1), 0, []
+    frame = (model.before(form) + form.stop) * far.talker.bit
+    phases = [-3 + 6 * (k + rng.random()) / count for k in range(count)]
+    rng.shuffle(phases)
+    with point(f"15 {name(form)} at {baud} baud, the limit, and FFFFh at {count} phases around the full ring, {'while a block is sent' if busy else 'the sender is idle'}"):
+        for phase in phases:
+            title, record = f"phase {phase:+.3f} frames", None
+            if busy:
+                values = some(rng, form, 200)[::-1]
+                await port.chip.write(DATA, WORDS, [program.frame(v, form.bits, form.parity, form.stop) for v in values])
+            await port.drain()
+            await port.chip.write(DATA, RX + 63, [port.consumer + 254 & 0xFFFF])
+            told, limit = ps(), seen + len(port.old) + 254  # the ring is full after so many frames of the far end
+            more = given(some(rng, form, max(0, 700 - len(far.talker.items))))
+            items += more
+            far.talker.add(*more)                          # it never runs out of them
+            need(port.out(3) == 0 and len(far.begun) < limit, f"{title}: the bench came too late, {len(far.begun)} frames and the limit is {limit}")
+            full = far.begun[-1] + (limit - len(far.begun) + 1) * frame
+            if busy:                                       # it begins long before the ring is full and ends long after it
+                place = await port.describe(WORDS, 200)
+                record = Record((dut.uo_out,), lambda: port.out(2))
+                await until(full - 100 * frame)
+                await port.empty()
+                await port.chip.write(MAILBOX, 0, [place])
+                await port.empty()
+            await until(full + phase * frame - MAIL)
+            await port.empty()
+            await port.chip.write(MAILBOX, 0, [0xFFFF])
+            await until(full + 14 * frame)
+            falls = [t for t, level in far.rts.trace if t > told and not level]
+            if falls or not port.out(3):
+                bad.append(f"{title}: RTS# is low {(falls[0] - full) / frame if falls else 0:+.2f} frames after the ring was full")
+            try:
+                new = await port.drain()
+            except Overrun as why:
+                bad.append(f"{title}: {why}")
+                break
+            need(new >= 254, f"{title}: only {new} words are there. {bad[-1:]}")
+            got = port.told()
+            same(got, model.told(items[seen : seen + len(got)]))
+            seen += len(got)
+            await credit(port)
+            end = ps() + 100 * US
+            while port.out(3):
+                need(ps() < end, f"{title}: RTS# stays high after the host read all")
+                await Timer(1, "us")
+            if busy:
+                same(await answer(port.chip, 0, 40 * MS), WORDS + 200)
+                await Timer(round(2 * port.frame), "ps")
+                port.sent(Heard(record.stop(), ps(), [("byte", v) for v in values], None, None))
+        need(not bad, f"{len(bad)} of {count} are wrong: {'; '.join(bad[:3])}")
+    far.stop()
     point.end()
 
 
@@ -1051,7 +1288,7 @@ async def uart_gates_flow(dut):
     record, cts = Record((dut.uo_out,), lambda: port.out(2)), [(ps(), 0)]
     values = some(rng, N81, 24)
     await port.chip.write(DATA, WORDS, [program.frame(v, 8, "none", 1) for v in values])
-    await port.chip.write(MAILBOX, 0, [WORDS, 24])
+    await port.order(WORDS, 24)
     for level in (1, 0, 1, 0):
         await Timer(rng.randrange(5 * US, 30 * US), "ps")
         port.drive(1, level)
@@ -1075,4 +1312,8 @@ async def uart_gates_flow(dut):
             await port.drain()
         same(port.told(), model.told(items))
     far.stop()
+    with point("6 orders and wakes at a few phases of the last frame of a block"):
+        *_, lag = await step_of_orders(port, "second", 0, None)
+        for kind, phase in (("second", -0.4), ("third", -1.1), ("wake", -0.3), ("second", 0.02), ("third", -0.05)):
+            await step_of_orders(port, kind, phase + rng.uniform(-0.1, 0.1), lag)
     point.end()

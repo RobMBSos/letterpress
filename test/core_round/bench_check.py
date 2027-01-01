@@ -11,7 +11,7 @@ from collections import OrderedDict
 
 SENDER = "the wire is not high at the start|1 came, 1 were asked, from number 0 on came \\[0\\]"
 MISTAKES = {                    # broken=True of uart turns TXD over. Tests that only hear are right with it
-    "uart_(formats|rates|any_rate|slow|classic|tolerance|duplex|gaps|damage|glitch|break_out|values|change|note|cts|rts|gates|gates_flow|long|long_count)(/.*)?": SENDER,
+    "uart_(formats|rates|any_rate|slow|classic|tolerance|duplex|gaps|damage|glitch|break_out|values|change|note|cts|rts|starts|pace|orders|credit/busy=True|gates|gates_flow|long|long_count)(/.*)?": SENDER,
     # broken=True of spi turns the levels of MOSI, or of all data of the target, over. The memory then reads another command and never answers
     "spi_(ctl_(modes|words|length|times|mixed|clocks|note)|gates_ctl)(/.*)?": "from number 0 on came|wrong words sent, the first is number 0",
     "spi_(tgt_(modes|cut|many|long)|gates_tgt)(/.*)?": r"from number 0 on came|the byte 0 of \d+ on MISO is",
@@ -19,6 +19,8 @@ MISTAKES = {                    # broken=True of uart turns TXD over. Tests that
     "spi_(mem_(read|write|busy|random|limits)|gates_mem)(/.*)?": "is None, the part gives|BUSY was never seen",
     # and the flash of the model hears another command and answers nothing, or zeros
     "spi_ctl_flash/.*": r"from number 0 on came \[0, 0(, 0)?\], asked \[(239|2),",
+    # broken=True of tenbase spoils the check sequence of what is sent. All that is only heard stays right
+    "tenbase_(sent|gap|pulses/case=frames|link/case=refused|bursts|turn|many|duplex|defer|collision|hits|sixteen|gates)(/.*)?": "wrong check sequence",
 }
 UNHURT = {                      # points that the mistake must not touch, by the end of their name
     "uart": ", heard",
@@ -54,6 +56,8 @@ def main(path, log, wrong=""):
             must = next((why for test, why in MISTAKES.items() if re.fullmatch(test, name)), None)
             if must and bad is None:
                 faults.append(f"{name} passed, and has to fail with WRONG=yes")
+            elif not must and bad is not None and name.startswith("tenbase_"):
+                faults.append(f"{name} only hears or looks at the link, and fails")
             elif must and not ("AssertionError" in text and re.search(must, text)):
                 faults.append(f"{name} failed, but not by the judge it was made for")
     if not ran:
