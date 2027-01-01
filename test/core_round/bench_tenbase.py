@@ -128,6 +128,14 @@ class Station:
             at = self.head - size if self.head - size >= FIRST else END - size
         return at, len(body), program.packet(bytes(body))
 
+    def clear(self, body, spare=42):
+        """A place that stays clear of `spare` words of what may come in while the packet waits, as the host note asks, or None. What
+        comes in is written from the head on, also when it is not told."""
+        size, over = 1 + (len(body) + 1) // 2, max(0, self.head + spare - END)
+        if self.head - size >= FIRST + over:
+            return self.head - size
+        return END - size if END - size >= self.head + spare and not over else None
+
     def send(self, body, at=None):
         """The host writes and sends it as soon as it can."""
         self.queue.append(self.packet(body, at))
@@ -945,11 +953,19 @@ async def tenbase_hits(dut, size, region):
     else:
         places = [None] * 80
     rng.shuffle(places)
-    host, seen, wrong, sent_to_us = Host(station), [], [], []
+    host, seen, wrong, sent_to_us, jams = Host(station), [], [], [], []
     for place in places:
         body, since, count, said = content(rng, rng.randrange(low, high)), ps(), len(station.replies), len(station.said)
         length = (8 + max(60, len(body)) + 4) * 8 * real
-        station.send(body)
+        while station.clear(body) is None:                 # a long one has a place only when the head is near the start of the ring. A
+            words = (FIRST + rng.randrange(min(20, END - FIRST - 42 - (len(body) + 1) // 2)) - station.head) % (END - FIRST)      # frame from the far end moves the head there
+            words = words if words in range(32, 760) else 400      # 42 words are the longest frame that hits here
+            mover = content(rng, 2 * words - 4, station.own)
+            sent_to_us.append(model.filled(mover))
+            await station.say(model.wave(mover, ps() + 1, rng=rng))
+            await Timer(150, "us")
+            since, count, said = ps(), len(station.replies), len(station.said)
+        station.send(body, station.clear(body))
         start = await begins(station, since)
         await until(start + (length - place if place is not None else rng.uniform(0.2 * US, length)))
         other = content(rng, 60 + rng.randrange(20), rng.choice((station.own, EVERYBODY)))
@@ -973,6 +989,7 @@ async def tenbase_hits(dut, size, region):
         try:
             same(model.read_frame(parts[-1]).body, bytes(body) + bytes(max(0, 60 - len(body))))      # also a late one went out whole
             if what == "again":
+                jams.append((round((parts[0][-1][0] - hit) / BIT), round(left / US, 2)))
                 model.collisions([(since - 1, 0)] + [step for part in parts for step in part], [(since - 1, 0), *station.said[said:]])
             need(what in ("again", "success", "late"), what)
         except AssertionError as why:
@@ -983,6 +1000,10 @@ async def tenbase_hits(dut, size, region):
     await station.serve(ps() + 300 * US)
     groups = {what: [left for left, this in seen if this == what] for what in ("again", "late", "success")}
     dut._log.info(f"MEASURED {title}: " + ", ".join(f"{len(all_of)} {what} with {min(all_of):+.3f} to {max(all_of):+.3f} us left" for what, all_of in groups.items() if all_of))
+    if jams:
+        dut._log.info(f"MEASURED {title}: the chip stopped {min(jams)[0]} to {max(jams)[0]} bits after the hit, {sum(jam > 80 for jam, _ in jams)} of {len(jams)} after more than 80. The longest as (bits, us left): {sorted(jams)[:-6:-1]}")
+    for text in wrong:
+        dut._log.info(f"WRONG {text}")
     with point(f"13 {title}: the wire and the answer of every hit"):
         need(not wrong, f"{len(wrong)} of {len(seen)} are wrong: {wrong[:3]}")
     with point(f"13 {title}: no success for a frame that was hit"):
@@ -996,6 +1017,34 @@ async def tenbase_hits(dut, size, region):
         need(not told, f"{len(told)} hits were told and not repeated, with {told[0] if told else 0:.3f} to {told[-1] if told else 0:.3f} us left")
     with point(f"6 {title}: only whole frames of somebody are told"):
         need(all(told.data in sent_to_us for told in station.told), "a frame is told that nobody sent")
+    point.end()
+
+
+@cocotb.test()
+async def tenbase_shared(dut):
+    """Added after the first run with correction 1: a packet waits while a frame for somebody else goes by, as on a shared wire. The note
+    says that also this one is written to the ring, so both have to fit. beyond: they do not fit."""
+    point, rng = Points(dut), draw("shared")
+    station = Station(dut, rng)
+    await station.open()
+    for own, foreign in ((78, 1514), (400, 1190), (1000, 590), (1514, 76), (100, 1514), (400, 1514), (1000, 1000), (1514, 1514)):
+        fits = 1 + (own + 1) // 2 + (foreign + 5) // 2 <= END - FIRST
+        with point(f"{'note:' if fits else 'beyond:'} {own} bytes wait while {foreign} bytes for somebody else go by", soft=not fits):
+            for _ in range(2):
+                need(station.head == FIRST, "something was told")
+                body, since = content(rng, own), ps()
+                packet = await station.prepare(body, END - 1 - (own + 1) // 2)
+                end = station.talk([model.wave(content(rng, foreign, b"\x02" + rng.randbytes(5)), ps() + US, rng=rng)])
+                await until(since + 10 * US if since + 10 * US > ps() else ps() + 10 * US)
+                await station.fire(packet)
+                await station.serve(end + 60 * US + (own + 30) * 8 * BIT)
+                await station.finish()
+                station.well(1)
+                parts = [part for part in model.bursts([step for step in station.td.trace[1:] if step[0] >= since]) if len(part) > 2]
+                need(len(parts) == 1, f"{len(parts)} frames are sent")
+                need(parts[0][0][0] >= end, "it does not wait")
+                need(model.read_frame(parts[0]).body == model.filled(body)[:-4],
+                     "the host hears success, but the frame went out with wrong contents and a right check sequence")
     point.end()
 
 

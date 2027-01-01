@@ -1090,9 +1090,9 @@ async def uart_half(dut, flow, part):
     point, rng, out = Points(dut), draw(f"half {flow} {part}"), []
     port, forms = Port(dut, rng), [form for form in FORMS if form.stop == 1.5]
     for k in range(60):
-        form, baud = rng.choice(forms), round([100_000, 1_000_000][part] * [10, 3][part] ** ((k + rng.random()) / 60))
+        form, baud = rng.choice(forms), round([300_000, 1_000_000][part] * [10 / 3, 3][part] ** ((k + rng.random()) / 60))
         await port.open(form, baud, flow=flow)
-        frames = port.sent(await port.duplex([some(rng, form, 24)], []))
+        frames = port.sent(await port.duplex([some(rng, form, 240)], []))      # fewer do not tell silence from slow bits
         out.append((baud, round(max(model.gaps(frames, baud)), 2)))
     title = f"{'with flow control' if flow else 'plain'}, 1.5 stop bits, {out[0][0]} to {out[-1][0]} baud"
     dut._log.info(f"MEASURED {title}: a silence of one bit or more at {[pair for pair in out if pair[1] >= 1] or 'no rate'}")
