@@ -1375,8 +1375,11 @@ async def tenbase_inside(dut, width):
         good = reply.word == reply.at + 1 + (reply.size + 1) // 2
         what = "success" if good and len(parts) == 1 else "again" if good else "late" if reply.word == LATE and len(parts) == 1 else f"{reply.word} after {len(parts)} tries"
         rows.append((round(place, 1), what))
-        if what not in ("success", "again", "late") or reads(parts[-1]) != bytes(body) + bytes(60 - len(body)):
-            wrong.append(rows[-1])
+        try:
+            need(what in ("success", "again", "late"), "no answer of the sheet")
+            same(model.read_frame(parts[-1]).body, bytes(body) + bytes(60 - len(body)))
+        except AssertionError as why:
+            wrong.append((*rows[-1], str(why)[:150]))
         await Timer(20, "us")
     dut._log.info(f"MEASURED one link pulse of {width} ns inside of a frame: " + ", ".join(
         f"{sum(w == what for _, w in rows)} {what} ({min(p for p, w in rows if w == what)} to {max(p for p, w in rows if w == what)} us after the first edge)" for what in sorted({w for _, w in rows})))
