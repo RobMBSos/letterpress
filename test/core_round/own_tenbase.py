@@ -4,6 +4,9 @@
 
 JITTER is peak edge displacement in ns. REF_PPM=0 tests a remote clock
 relative to ideal 10 Mb/s. REF_PPM=80 uses the simulated 16,668 ps clock.
+Set IDLE=0 or 3 for repeatable phases in jitter_sweep. SKEW is the
+equal-wire interval in ns centered on each differential transition.
+SILENCE_LETTERS=1 tries the two extra letters rejected for poor skew tolerance.
 """
 
 import os
@@ -15,6 +18,7 @@ from cocotb.triggers import Timer, ReadOnly
 from cocotb.utils import get_sim_time
 
 from chip import DATA
+from alphabet import letter
 from test import power_up
 from core import tenbase as eth
 from standards import Wrong, ethernet_frame, ethernet_wave
@@ -35,7 +39,7 @@ async def delay(ps):
     await Timer(round(ps), "ps")
 
 
-async def start(dut, sense=True, broken=False, calm=None, tx_start=1024):
+async def start(dut, sense=True, broken=False, calm=None, tx_start=1024, silence=False):
     dut.spi.value = 4
     dut.pull.value = 255
     dut.ext_oe.value = dut.ext_o.value = 0
@@ -46,8 +50,12 @@ async def start(dut, sense=True, broken=False, calm=None, tx_start=1024):
     for i, source in enumerate((eth.transmit(sense), eth.receive(), eth.monitor(), eth.link())):
         sizes.append(await chip.load(i, source))
     page = eth.config(OWN, GROUP, broken=broken, tx_start=tx_start)
+    if silence:
+        # Experimental letters outside PLAIN, for the crossing comparison only.
+        page[80:88] = letter("xxx00x", "xxx00x", 6) + letter("xxx11x", "xxx11x", 6)
+        page[122] |= 0x30
     if calm is not None:
-        page[64+58] = int(calm) << 8 | 3
+        page[64+58] = int(calm) << 8 | (page[64+58] & 255)
     await chip.write(DATA, 0, page)
     await chip.run(15)
     await delay(30 * US)
@@ -75,7 +83,8 @@ def frames(trace):
             packet = []
 
 
-async def signal(dut, frame, ppm=0, jitter=0, skip=0, tail=300, gap=9600, damage=None):
+async def signal(dut, frame, ppm=0, jitter=0, skip=0, tail=300, gap=9600, damage=None,
+                 skew=0, idle=0):
     rng = random.Random(SEED + frame.hex())
     wave = ethernet_wave(frame, ppm=ppm, jitter=lambda: rng.uniform(-jitter, jitter))
     assert 0 <= skip <= 5
@@ -95,16 +104,21 @@ async def signal(dut, frame, ppm=0, jitter=0, skip=0, tail=300, gap=9600, damage
     if damage == "cut":
         wave = wave[:len(wave)//2]
         end = wave[-1][0] + 30
+    if skew:
+        edges = [(t + offset, sign) for t, level in wave[1:-1]
+                 for offset, sign in ((-skew/2, 0), (skew/2, level))]
+        wave = [wave[0], *edges, wave[-1]]
     for t, level in wave[:-1]:
+        value = 1 if level > 0 else 2 if level < 0 else idle
         if t < trim:
-            getattr(dut, "in").value = 1 if level > 0 else 2
+            getattr(dut, "in").value = value
             continue
         target = start + round((t - trim) * 1000)
         if target > now():
             await delay(target - now())
-        getattr(dut, "in").value = 1 if level > 0 else 2 if level < 0 else 0
+        getattr(dut, "in").value = value
     await delay(start + (end + tail - trim) * 1000 - now())
-    getattr(dut, "in").value = 0
+    getattr(dut, "in").value = idle
     if gap > tail:
         await delay((gap - tail) * 1000)
 
@@ -474,8 +488,13 @@ async def turnaround(dut):
 @cocotb.test()
 async def jitter_sweep(dut):
     """Count losses at one clock offset. Verify each delivered byte and FCS."""
-    chip = await start(dut, calm=os.getenv("CALM"))
+    origin = now()
+    chip = await start(dut, calm=os.getenv("CALM"), silence=os.getenv("SILENCE_LETTERS") == "1")
     await link_by_frame(dut, chip)
+    idle = int(os.getenv("IDLE", "0"))
+    skew = float(os.getenv("SKEW", "0"))
+    assert idle in (0, 3)
+    getattr(dut, "in").value = idle
     ppm = int(os.getenv("PPM", "100"))
     jitter = float(os.getenv("JITTER", "13.5"))
     count = int(os.getenv("COUNT", "1000"))
@@ -484,7 +503,13 @@ async def jitter_sweep(dut):
     for i in range(count):
         size = 1514 if i % 100 == 99 else 60 + i % 15
         frame = make(rng, size, (OWN, BROADCAST, GROUP)[i % 3])
-        await signal(dut, frame, ppm, jitter, i % 6, (250, 300, 450)[i % 3])
+        if "IDLE" in os.environ:
+            # A loss changes SPI traffic. Keep the next frame at the
+            # same sampling phase on both receivers anyway.
+            phase = (i*4021 + 11) % 16668
+            await delay((origin - now()) % 66672 + 66672 - phase)
+        await signal(dut, frame, ppm, jitter, i % 6, (250, 300, 450)[i % 3],
+                     skew=skew, idle=idle)
         published = (await chip.read(DATA, 202))[0]
         if published == seq + 1:
             head = await fetch(chip, head, seq, frame)
@@ -830,3 +855,172 @@ async def foreign_arrival(dut):
         assert await chip.read(DATA, 191) == [0]
         assert await chip.read(DATA, 202) == [0]
         print("Foreign arrivals passed", mode, flush=True)
+
+
+async def disturbance(dut, frame, rng, kind, k):
+    """Drive the two wires directly. Leave exactly one normal gap for recovery."""
+    pins = getattr(dut, "in")
+    clock = 16668
+    if kind in (0, 1, 2):
+        # Cut at every half bit from preamble through FCS. Also suppress
+        # individual bits, especially just after a completed 32-bit read.
+        stop = ((2*k + kind) % 1151 + 1) * 50000 if kind != 2 else 30*US
+        boundary = (80, 81, 112, 113, 144, 145)
+        bit = boundary[k//64] if k < 64*len(boundary) else k % 160
+        omit = (64 + bit) * 100000 if kind == 2 else -US
+        begin = now()
+        for ns, level in ethernet_wave(frame):
+            t = round(ns * 1000)
+            if t >= stop:
+                break
+            if omit <= t < omit + 100000:
+                continue
+            if t:
+                await delay(begin + t - now())
+            pins.value = 1 if level > 0 else 2
+        await delay(begin + stop - now())
+    elif kind in (3, 4):
+        # Every combination of common mode and differential levels.
+        # In the second group one leg is stuck high or low throughout.
+        stuck = 1 << (k & 1) if kind == 4 else 0
+        for j in range(20):
+            level = rng.randrange(4) & ~stuck
+            pins.value = level | (stuck if k & 2 else 0)
+            ticks = (1, 2, 3, 6, 240)[j] if j < 5 else rng.randint(1, 240)
+            await delay(ticks * clock)
+    elif kind == 5:
+        # Sustained carrier or endless preamble (no SFD). Run for
+        # several sync timeouts before removing the signal.
+        if k & 1:
+            pins.value = 1 if k & 2 else 2
+            await delay(rng.randint(20, 70) * US)
+        else:
+            for j in range(rng.randint(220, 520)):
+                pins.value = 1 + (j & 1)
+                await delay(100000)
+    else:
+        await signal(dut, frame, -100 if kind == 6 else 100, 13.5, k % 6,
+                     (250, 300, 450)[k % 3])
+        return
+    pins.value = 0
+    await delay(9600000)
+
+
+@cocotb.test()
+async def noise_recovery(dut):
+    """Every disturbance is followed immediately by a clean, distinct frame."""
+    chip = await start(dut)
+    await link_by_frame(dut, chip)
+    first = int(os.getenv("NOISE_FIRST", "0"))
+    count = int(os.getenv("NOISE_COUNT", "6144"))
+    seq, head = 0, 224
+    heard = [0, 0]
+    premature = []
+    for i in range(first, first + count):
+        k, kind = divmod(i, 8)
+        rng = random.Random(f"{SEED}/noise/{i}")
+        packet = make(rng, 60)
+        good = make(rng, 60 + (k & 1), (OWN, GROUP, BROADCAST)[k % 3])
+        # Sixteen offsets within a clock and all four thread slots.
+        phase = (k % 64) * 66672 // 64
+        await delay((phase - now()) % 66672 + 66672)
+        await disturbance(dut, packet, rng, kind, k)
+        await signal(dut, good)
+        state = await chip.read(DATA, 188, 15)
+        assert state[0] == state[3] == 0 and state[4] == 1, (i, state)
+        assert not int(dut.uo_out.value) & 16, i
+        if state[14] == seq + 2:
+            head = await fetch(chip, head, seq, packet)
+            seq += 1
+            if kind >= 6:
+                heard[kind-6] += 1
+            else:
+                premature.append(i)
+        assert state[14] == seq + 1, (i, seq, state)
+        head = await fetch(chip, head, seq, good)
+        seq += 1
+        if (i+1) % 128 == 0 or i+1 == first+count:
+            print("Noise", first, "through", i, "recovered, jitter frames", heard, flush=True)
+    # Finish checking the bytes and the following frames before reporting any cut.
+    assert not premature, ("incomplete frames delivered", premature)
+
+
+@cocotb.test()
+async def cut_last_bit(dut):
+    """Silence instead of the second half of the last FCS bit, either polarity."""
+    chip = await start(dut, silence=os.getenv("SILENCE_LETTERS") == "1")
+    await link_by_frame(dut, chip)
+    rng = random.Random(SEED)
+    head, seq = 224, 0
+    accepted = []
+    for i in range(256):
+        while True:
+            packet = make(rng, 60 + (i >> 4 & 1))
+            if zlib.crc32(packet) >> 31 == (i & 1):
+                break
+        pins = getattr(dut, "in")
+        phase = (i//4) * 66672 // 64
+        await delay((phase - now()) % 66672 + 66672)
+        start_at = now()
+        stop = (len(packet)+12)*800 - 50
+        for ns, level in ethernet_wave(packet):
+            if ns >= stop:
+                break
+            if ns:
+                await delay(start_at + round(ns*1000) - now())
+            pins.value = 1 if level > 0 else 2
+        await delay(start_at + stop*1000 - now())
+        pins.value = 3 if i & 2 else 0
+        await delay(9600000)
+        good = make(rng, 60)
+        await signal(dut, good)
+        published, = await chip.read(DATA, 202)
+        if published == seq + 2:
+            head = await fetch(chip, head, seq, packet)
+            seq += 1
+            accepted.append(i)
+        assert published == seq + 1, i
+        head = await fetch(chip, head, seq, good)
+        seq += 1
+    print("Final half bit cuts delivered", len(accepted), "of 256, all bytes checked")
+    assert not accepted, ("incomplete frames delivered", accepted)
+
+
+@cocotb.test()
+async def sustained(dut):
+    """A permanent carrier must not trap a TX order or keep a dead link up."""
+    chip = await start(dut, tx_start=700)
+    await link_by_frame(dut, chip)
+    rng = random.Random(SEED)
+    packet = make(rng, 60)
+    second = make(rng, 61)
+    await chip.write(DATA, 700, eth.packet(packet))
+    await chip.write(DATA, 800, eth.packet(second))
+    trace = []
+    capture = cocotb.start_soon(observe(dut, trace))
+    pins = getattr(dut, "in")
+    pins.value = 2
+    await delay(5 * US)
+    await chip.send(0, 700)
+    await chip.send(0, 800)
+    await delay(34 * MS)
+    assert await chip.receive(0, 1) == 65532
+    assert await chip.read(DATA, 192) == [1]
+    assert all(len(wave) == 2 for wave in frames(trace))
+    pins.value = 0
+    assert await chip.receive(0) == 832
+    capture.cancel()
+    sent, = [wave for wave in frames(trace) if len(wave) > 2]
+    assert ethernet_frame(sent) == second
+    pins.value = 2
+    await delay(35 * MS)
+    assert await chip.read(DATA, 192) == [0]
+    assert int(dut.uo_out.value) & 16
+    pins.value = 0
+    await delay(9600000)
+    await link_by_frame(dut, chip)
+    await signal(dut, packet)
+    await fetch(chip, 224, 0, packet, 700)
+    await chip.send(0, 700)
+    assert await chip.receive(0) == 731
+    print("Sustained carrier refused TX by 34 ms, down at 69 ms, RX and TX recovered")
