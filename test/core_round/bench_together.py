@@ -354,7 +354,8 @@ class Uart(User, Port):
 
     async def units(self, count, pauses):
         async def unit():
-            await self.done(await self.block(UART_OUT[0], [self.bytes_out.randrange(256) for _ in range(24)]))
+            await self.done(await self.block(UART_OUT[0], [self.bytes_out.randrange(256) for _ in range(self.size)]))
+        self.size = 24                                      # sent_right has to know where a block ends
         if self.quiet:                                      # the far end is still, so no word for RTS# comes into a block
             await self.safe(self.repeat(count, pauses, unit))
             await Timer(round(3 * self.frame), "ps")
@@ -999,6 +1000,7 @@ async def together_order_phase(dut, baud, plain):
         if scene is None:
             scene = await Scene(dut).open("order phase", baud, 15e6, 400, only="uart", plain=plain)
         one, phase = scene.uart, -0.5 + 2.5 * number / (count - 1)
+        one.size = 6
         blocks = [[rng.randrange(256) for _ in range(6)] for _ in range(2)]
         begin, before = ps(), len(one.asked)
         try:
@@ -1038,7 +1040,7 @@ async def together_refused(dut, baud, plain):
     title = f"{baud / 1e3:g} kbaud{', no flow control' if plain else ''}"
     scene = await Scene(dut).open("refused", baud, 15e6, 400, only="uart", plain=plain)
     one, begin = scene.uart, ps()
-    line, frame = one.line, one.frame
+    line, frame, one.size = one.line, one.frame, 20
     places, orders = (576, 600, 624), (672, 674, 676)
     blocks = [[rng.randrange(256) for _ in range(20)] for _ in places]
     for place, order, values in zip(places, orders, blocks):
