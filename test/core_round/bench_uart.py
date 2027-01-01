@@ -1044,6 +1044,21 @@ async def uart_starts(dut, flow):
     point.end()
 
 
+@cocotb.test()
+@cocotb.parametrize(flow=[False, True])
+async def uart_pace(dut, flow):
+    """Added after the first run with correction 2: the silence between the frames of a block at many rates. No test fails here."""
+    point, rng, out = Points(dut), draw(f"pace {flow}"), []
+    port = Port(dut, rng)
+    for form in (N81, Format(5, "none", 1), Format(9, "odd", 1)):
+        for baud in (115_200, 250_000, 500_000, 750_000, 1_000_000, 1_250_000, 1_400_000, 1_500_000, 1_750_000, 2_000_000, 2_500_000, 3_000_000):
+            await port.open(form, baud, flow=flow)
+            heard = await port.duplex([some(rng, form, 30)], [])
+            out.append((name(form), baud, round(max(model.gaps(port.sent(heard), baud)), 2)))
+    dut._log.info(f"MEASURED {'with flow control' if flow else 'plain'}, the longest silence between two frames of a block as (format, baud, bits): {out}")
+    point.end()
+
+
 async def step_of_orders(port, kind, phase, lag):
     """One block, and at a certain phase of its last frame the next word for the sender. Gives (refused, bits from the last start of the
     first block to the first start of the second). phase: when the word is in the mailbox, in frames after the end of the block.
