@@ -2,7 +2,7 @@
 
 Letterpress is an open source chip for wire protocols, laid out in the IHP 130 nm process, on 8x4 tiles of Tiny Tapeout, for 60 MHz. Four **threads** take turns on one small processor. Each commands a **voice**, a unit that makes and reads signals. No protocol is built in.
 
-We made it for five: UART, SPI, I2C, USB low speed and 10BASE-T Ethernet. Then we froze the Verilog: `src/` is unchanged since commit `9ddc23c`. AI models wrote programs for 18 more, among them CAN, JTAG, HDMI-CEC and USB Power Delivery.
+We made it for five: UART, SPI, I2C, USB low speed and 10BASE-T Ethernet. Then we froze the Verilog: not one line of it has changed since commit `9ddc23c`. AI models wrote programs for 18 more, among them CAN, JTAG, HDMI-CEC and USB Power Delivery.
 
 The idea is that **the shape of a signal is data.** You draw what a zero and a one look like, and set how fast the drawing runs. The chip says the drawing, and recognises it when it arrives.
 
@@ -48,7 +48,7 @@ The speeds are the highest ones we tested.
 | SPI, 4 modes | controller, target, small flash | 15 MHz, 4 MHz, 500 kHz | 135, 39 to 77, 207 | flash in part | holds | no dual or quad mode |
 | I2C | controller, target | 1 MHz, 400 kHz | 120, 67 | one goal in part | holds | mean clock up to 13 % lower |
 | USB low speed | device, host | 1.5 Mb/s | 293, 319 | holds | holds | one role at a time, no hubs, no suspend |
-| 10BASE-T | station | 10 Mb/s | 494 | in part | **OPEN** | takes all four threads |
+| 10BASE-T | station | 10 Mb/s | 495 | in part | in part | 10 ns of moved edges, the standard asks for 13.5. Takes all four threads |
 
 One AI model wrote from each standard what has to hold, and the test. Another one wrote the program. The first verdicts stay public, also the bad ones. [All of them, with the limits](CORE.md).
 
@@ -58,24 +58,26 @@ UART, SPI and I2C fit in one load. **Up to 1 Mbaud all three run at the same tim
 
 ## The layout
 
-These numbers come from [the run on GitHub](https://github.com/RobMBSos/letterpress/actions/runs/52940983451) that built it.
+We built this layout here, with the versions that the Tiny Tapeout action uses. The workflow `gds` builds it again from every push. The numbers come from [the metrics of our run](metrics.csv).
 
 ![The layout: four voices on the left and in the middle, threads and host port on the right, two memories at the right edge](area.png)
 
 | | |
 |---|---|
 | Size | 1.72 by 0.71 mm |
-| Standard cells, without filler | 49,694 |
+| Standard cells, without filler | 49,732 |
 | Memories | 512 and 1,024 words of 16 bits |
 | Core area in use | 76 %, which is 75 % of the 8x4 slot |
-| Setup slack, worst of three corners | 0.487 ns of 16.667 ns |
-| Hold slack, worst of three corners | 0.059 ns |
+| Setup slack, worst of three corners | 0.453 ns of 16.667 ns |
+| Hold slack, worst of three corners | 0.096 ns |
 | Routing, LVS and antenna errors | 0 |
-| Slew and load warnings, slow corner | 2,199 and 12 |
+| Slew and load warnings, slow corner | 2,262 and 0 |
 
-**The last row is still open, and an experiment with a repaired layout is running.** Almost all slew warnings break a limit of our own, 0.8 ns. The cells allow 2.5, and the slowest edge has 1.80. The memories are the weak point: 12 or 13 of their outputs drive more load than the library tables cover, so the timing tool has to extrapolate there. The worst of these paths still has 4.1 ns to spare. [More](VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout).
+**It is the second one.** In the first, 13 outputs of the memories had more load than their library allows, up to 115.82 fF where 64 is the limit, so the timing tool had to guess there. After the 18 protocols we repaired it once, with 30 buffers and the same logic. Now no pin is over the limit, and the worst pin of a memory has 40.93 fF.
 
-<!-- SLEW: these numbers are of run 52940983451 and may all change with the layout. Check them against the final reports. -->
+The slew warnings stay. All of them break a limit of our own, 0.8 ns. The cells allow 2.5, and the slowest edge has 1.87. [More](VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout).
+
+<!-- SLEW: filled for the repaired layout, from docs/metrics.csv. No run on GitHub has built it yet. When one has, link it here and compare the numbers. -->
 
 The host port has five pins of its own. It loads all 512 words of program in 0.82 ms.
 
@@ -119,7 +121,7 @@ A test shares the blind spots of its author. This table says who judged what.
 
 | What | On the Verilog | On the gates of the layout | Judge |
 |---|---|---|---|
-| The first five, complete | three seeds | a short part | written by another AI model than the program, and sigrok for all but 10BASE-T. **OPEN for 10BASE-T** |
+| The first five, complete | three seeds | a short part | written by another AI model than the program, and sigrok for all but 10BASE-T |
 | Small programs for the first five, and six later protocols | 32 tests | the same 32 | our devices, written from the standards, and a second model of the chip |
 | Twelve later protocols | all | most in a shorter test | written by another AI model than the program |
 | Ten drawn protocols | all, five only in part | much shorter | the same |

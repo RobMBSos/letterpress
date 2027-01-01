@@ -2,9 +2,7 @@
 
 The chip was made for UART, SPI, I2C, USB low speed and 10BASE-T. The first programs for them were small examples, each for one role and one case. These are programs for real use: more formats, both directions, errors, limits, and a note for the person who writes the host.
 
-Nothing in the chip changed for them. `src/` is the same as in commit `9ddc23c`. **All of this is simulation.** No program has run on a real chip or with a real device.
-
-<!-- OPEN: one verdict is missing, 10BASE-T correction 3. Search for OPEN in this file, README.md, info.md, ARTICLE.md, VERIFICATION.md and core.yaml. -->
+No line of Verilog changed for them, it is that of commit `9ddc23c`. **All of this is simulation.** No program has run on a real chip or with a real device.
 
 ## In short
 
@@ -14,7 +12,7 @@ Nothing in the chip changed for them. `src/` is the same as in commit `9ddc23c`.
 | [SPI](#spi) | controller, target, small flash memory | 15 MHz, 4 MHz, 500 kHz | 135, 39 to 77, 207 | controller and target work, memory in part | 1 | all points hold |
 | [I2C](#i2c) | controller, target | 1 MHz, 400 kHz | 120, 67 | works, one goal in part | 1 | all points hold |
 | [USB low speed](#usb-low-speed) | device, host | 1.5 Mb/s | 293, 319 | all points hold, after corrections of the bench | 0 | all points hold |
-| [10BASE-T](#10base-t) | station, both directions | 10 Mb/s | 494 | works in part | 3, the second one was rejected | **OPEN** |
+| [10BASE-T](#10base-t) | station, both directions | 10 Mb/s | 495 | works in part | 4, the second one was rejected | works in part: 3 of 16 points hold in part. Moved edges of 10 ns, and the standard asks for 13.5 |
 
 The words do not include the loader, 7 words that all programs on one chip share. The chip has 512.
 
@@ -86,16 +84,21 @@ Limits: one role at a time on a chip. No hubs, no suspend and resume, no full sp
 
 ## 10BASE-T
 
-A station on a twisted pair. It sends and receives frames, pads short ones, adds and checks the check sequence, and filters by address. It sends link pulses and tells the state of the link. In half duplex it waits for silence, notices collisions and tries again. Full duplex is another setting. It needs all four threads, and with the loader 501 of the 512 words.
+A station on a twisted pair. It sends and receives frames, pads short ones, adds and checks the check sequence, and filters by address. It sends link pulses and tells the state of the link. In half duplex it waits for silence, notices collisions and tries again. Full duplex is another setting. It needs all four threads, and with the loader 502 of the 512 words.
 
 * **First verdict: works in part**, 39 of 42 tests. A frame was lost when its edges were moved by up to 13.5 ns. After a collision near the end of a frame the host heard success, and no new try came.
-* **Correction 1:** the host never hears success for a frame that was hit. Two points are still in part:
-  * Point 5, moved edges. With 13.5 ns, which the sheet asks for, 2.0 to 7.5 % of the frames are lost. With 12 ns it is up to 2 of 1,000. With 11 ns none of 6,000 was lost.
-  * Point 13, collisions. With less than about 0.87 us left in a frame the chip does not send it again. It tells the host. It also stops later than the sheet asks.
-  * No damaged frame was told as good, in 3,570 tries.
-* The bench then found a limit that no point of the sheet has: a packet that waits could be overwritten by frames for other stations.
+* **Correction 1** was for the late collisions. The host was told of each one that the bench made. No damaged frame was told as good, in 3,570 tries. The bench then found a limit that no point of the sheet has: a packet that waits could be overwritten by frames for other stations.
 * **Correction 2: rejected.** It protects a waiting packet, and the chip stops sooner after a collision. But with moved or missing edges the receiver could stop for good, with two of three seeds.
-* **Correction 3** is for that. **OPEN: the verdict on correction 3.**
+* **Correction 3** was for that, and the receiver goes on now, whatever was on the wire. The verdict was written. Then the session that coordinated the round repeated the whole bench with another seed, and one test failed. A signal of 3.2 us had met the start of a frame, and the host heard success. Three seeds had not shown it. So the bench got a new test for short signals, and this version failed in every part of it.
+* **Correction 4** is for these signals. In the new test none of the 8,407 frames that were hit was told as a success. The repeat with a fourth seed found only the limits below.
+
+**Three points of 16 hold in part:**
+
+* **Point 5, moved edges: the standard is not met.** It asks that edges may move by 13.5 ns. Then the chip loses 19 to 39 of 1,000 frames at one end of the allowed clocks, and 70 to 93 at the other. With 11 ns it lost 1 of 6,000, and with 10 ns none of 6,000.
+* **Point 6, a frame cut in its last bit.** The sheet asks that it is refused. The chip tells it as good when half of that bit has come. The bytes are right.
+* **Point 13, collisions.** A hit in the last 0.87 us of a frame is told to the host, but the chip does not send the frame again.
+
+Noise of less than 1 us just before a frame begins can cost one more try. No frame was lost by it.
 
 Limits: the memory has room for 800 words of frames, both directions together, so two frames of full length do not fit at the same time. The host sets how the room is divided. The line driver, the receiver, the transformer and a clock within 100 ppm are outside. There is no negotiation of the speed.
 
@@ -135,12 +138,13 @@ The scripts for I2C and USB also let sigrok read the pins. The first one does it
 | UART: long wires at 300 and 1200 baud, and more than 65536 bytes | Takes too long. All 6 checks held, with one seed | `LONG=yes test/core_round/bench.sh uart 'uart_long.*'` |
 | USB: the old claim of 5 % for the clock of the other side, in both roles | Fails as documented: 2.5 % was measured | `FILTER=claim test/core_round/bench_usb.sh` |
 | Three at once: edges of the UART with flow control, and without it at 3 Mbaud | Fails as documented: frames start up to 80 clocks later, and received bytes are lost | `test/core_round/bench_together.sh edges` runs all edges |
+| 10BASE-T: edges moved by 13.5 ns | Fails as documented, point 5. 11 to 13 ns are only measured | `test/core_round/bench.sh tenbase 'tenbase_thousand.*'`, about an hour, and `'tenbase_heard.*'` |
+| 10BASE-T: a frame cut in its last bit | Fails as documented, point 6: it is told as good | `test/core_round/bench.sh tenbase 'tenbase_lastbit/where=last.*'` |
+| 10BASE-T: a new try after a hit near the end of a frame | Fails as documented, point 13 | `test/core_round/bench.sh tenbase 'tenbase_hits.*'` |
 | The programs with a mistake on purpose | They have to fail. Only the three at once have theirs in the job, in the part `tape` | `WRONG=yes test/core_round/bench.sh uart`, also `spi` and `tenbase`. `BROKEN=yes` before `bench_i2c.sh` and `bench_usb.sh`, which then end with an error |
 | I2C: another controller holds SDA low, or goes on with a zero, where ours wants a STOP or a repeated START | A promise of the host note that goes beyond the standard, with a script of its own. It held | `test/core_round/bench_i2c_boundary.sh`, also with `WINNER=yes` |
 | USB: how far the clock of the other side may be off | Only measures | `MARGINS=yes test/core_round/bench_usb.sh` |
-| The short runs on the gates | Take too long, and need the netlist of a layout | `GATES=yes test/core_round/bench.sh uart 'uart_gates.*'`, also `spi` and `tenbase`. `GATES=yes` before `bench_i2c.sh` and `bench_usb.sh`. `bench_together.sh gates` |
+| The short runs on the gates | They need the netlist of a layout. `gates.yaml` runs them after each layout | `GATES=yes test/core_round/bench.sh uart 'uart_gates.*'`, also `spi` and `tenbase`. `GATES=yes` before `bench_i2c.sh` and `bench_usb.sh`. `bench_together.sh gates` |
 | The other two seeds | Take too long | `SEED=core-2` or `core-3`. For I2C and USB it is `CORE_SEED` |
 
 The reasons are in the verdict of each protocol. The quick tests that the authors of the programs made for themselves (`own_*.py`) are not in the job either. They are no judges.
-
-OPEN: 10BASE-T. What is in the job and what is in this list is decided after the verdict on correction 3.

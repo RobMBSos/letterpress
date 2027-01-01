@@ -37,9 +37,9 @@ A first check without any wires: read control word 12. The answer is `4c50` hex.
 
 [uart_host.md](../tools/core/uart_host.md) has the same steps with code, and the other formats and rates. This was tried in simulation only.
 
-Then one of the others. Each has a note for the host in `tools/core`: SPI controller and target, I2C controller and target, a USB low speed device or host, and a 10BASE-T station (**OPEN: its verdict**). UART, SPI and I2C controllers fit together in one load. [CORE.md](CORE.md) says what each one can do and what it can not.
+Then one of the others. Each has a note for the host in `tools/core`: SPI controller and target, I2C controller and target, a USB low speed device or host, and a 10BASE-T station, which works in part. UART, SPI and I2C controllers fit together in one load. [CORE.md](CORE.md) says what each one can do and what it can not.
 
-`tools/programs.py` holds small examples for the same five protocols, good to read first. `tools/taught.py` adds CAN, JTAG, SWD, 1-Wire, a PS/2 host, LED strips, a recorder of a wire and eight I2C memories in one program, all written after the layout was finished. `tools/more/` adds S/PDIF, HDMI-CEC, MDIO, LIN, NEC infrared, DShot600, MIL-STD-1553B, ARINC 429, DMX512, DALI, Modbus RTU and USB Power Delivery, each with a note of what it leaves out. `tools/drawn/` has programs for ten protocols that a public random number chose, of which five work and five work in part, see [DRAWN.md](DRAWN.md). `test/` runs all of them.
+`tools/programs.py` holds small examples for the same five protocols, good to read first. `tools/taught.py` adds CAN, JTAG, SWD, 1-Wire, a PS/2 host, LED strips, a recorder of a wire and eight I2C memories in one program, all written after the first layout, without a change of the Verilog. `tools/more/` adds S/PDIF, HDMI-CEC, MDIO, LIN, NEC infrared, DShot600, MIL-STD-1553B, ARINC 429, DMX512, DALI, Modbus RTU and USB Power Delivery, each with a note of what it leaves out. `tools/drawn/` has programs for ten protocols that a public random number chose, of which five work and five work in part, see [DRAWN.md](DRAWN.md). `test/` runs all of them.
 
 ## External hardware
 

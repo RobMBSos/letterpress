@@ -1,6 +1,6 @@
 # Letterpress
 
-**A protocol chip that you teach an alphabet.** One design, written once, speaks UART, SPI, I2C, USB low speed and 10BASE-T Ethernet. Several run at the same time: UART, SPI and I2C as complete programs, or four small ones. After its layout was finished it learned 18 more, from CAN, JTAG and SWD to HDMI-CEC, S/PDIF and DMX512. Not one gate changed.
+**A protocol chip that you teach an alphabet.** One design, written once, speaks UART, SPI, I2C, USB low speed and 10BASE-T Ethernet. Several run at the same time: UART, SPI and I2C as complete programs, or four small ones. After its first layout it learned 18 more, from CAN, JTAG and SWD to HDMI-CEC, S/PDIF and DMX512. Not one line of its Verilog changed for them.
 
 ![The letters of five protocols](docs/alphabets.svg)
 
@@ -55,7 +55,7 @@ No line of it knows that the code is Manchester. That is in the two drawings.
 
 ![The layout of the chip: four voices with their matchers on the left and in the middle, the threads and the host port on the right, two memories at the right edge](docs/area.png)
 
-This is the layout that GitHub built from commit `b452e26`. Cells and memories fill 75 % of the 8x4 slot. The other quarter is empty: it holds filler or nothing. The filled part includes 14 % that does no protocol work: it carries the clock, delays signals that arrive too early and drives long wires.
+This is the layout after its repair, see below. Cells and memories fill 75 % of the 8x4 slot. The other quarter is empty: it holds filler or nothing. The filled part includes 14 % that does no protocol work: it carries the clock, delays signals that arrive too early and drives long wires.
 
 | Part | Share of the 8x4 slot |
 |---|---|
@@ -63,11 +63,13 @@ This is the layout that GitHub built from commit `b452e26`. Cells and memories f
 | 4 matchers | 10.6 % |
 | 4 threads | 7.7 % |
 | 2 memories | 10.2 % |
-| Host port, pins and the rest | 2.5 % |
+| Host port, pins and the rest | 2.4 % |
 | Clock tree and buffers | 14.1 % |
-| Empty, or filler | 24.8 % |
+| Empty, or filler | 24.9 % |
 
-A gate counts for the block whose registers it feeds.
+A gate counts for the block whose registers it feeds. [tools/area.py](tools/area.py) makes the picture and the table.
+
+**The layout was repaired once, after the 18 protocols.** In the first one 13 outputs of the memories had more load than their library allows, the worst 115.82 fF where 64 is the limit. Now there are 30 buffers more, 22 at pins of the memories and 8 before registers. The logic is the same. No pin is over the limit any more, and the worst pin of a memory has 40.93 fF. We built this layout here, with the versions that the Tiny Tapeout action uses. The workflow `gds` builds it again from every push. [What was checked, and which warnings stay](docs/VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout).
 
 The programmer's manual is [docs/ISA.md](docs/ISA.md).
 
@@ -79,7 +81,7 @@ The programmer's manual is [docs/ISA.md](docs/ISA.md).
 | SPI, modes 0 to 3 | Controller up to 15 MHz with three selects. Target up to 4 MHz. A small flash memory at 500 kHz | 135, 39 to 77, 207 | holds |
 | I2C | Controller up to 1 MHz, also with a second controller. Target with 256 registers up to 400 kHz | 120, 67 | holds |
 | USB low speed | Device with control transfers and reports, or the host for one | 293, 319 | holds |
-| 10BASE-T | Station with address filter, link pulses, collisions, half or full duplex | 494 | **OPEN** |
+| 10BASE-T | Station with address filter, link pulses, collisions, half or full duplex | 495 | in part. It allows 10 ns of moved edges, the standard asks for 13.5. Two more limits |
 
 "Holds" means every point of a sheet that was written from the standard before the program, judged by another AI model than the author of the program, in simulation. [docs/CORE.md](docs/CORE.md) has the limits, and what failed at first. The programs are in [tools/core](tools/core), each with a note for the host. They share a loader of 7 words.
 
@@ -87,9 +89,9 @@ UART, SPI controller and I2C controller fit in one load and run at the same time
 
 [tools/programs.py](tools/programs.py) holds the first, small programs for the same five, 16 to 75 words each. They do one case of each protocol and are good to read. The pictures and the first tests use them.
 
-## Learned after the layout was finished
+## Learned after the first layout
 
-The chip was laid out with the five protocols above in mind. Then we froze it and taught it six more, to see if the idea holds. Each one is a drawing of its letters and a program, and runs on the gates of that same layout.
+The chip was laid out with the five protocols above in mind. Then we froze the Verilog and taught it six more, to see if the idea holds. Each one is a drawing of its letters and a program. The tests of all six pass on the gates of the layout too.
 
 ![The letters of the six protocols learned later](docs/learned.svg)
 
@@ -108,7 +110,7 @@ They are in [tools/taught.py](tools/taught.py). Each is tested against a device 
 
 ### Twelve more
 
-Then it learned twelve more, again on the same gates. Two AI models shared the work, and neither judged its own programs: the judge of a protocol, which makes and reads its signals, was written from the standard by the other model, before the program existed.
+Then it learned twelve more, again with the same Verilog. Two AI models shared the work, and neither judged its own programs: the judge of a protocol, which makes and reads its signals, was written from the standard by the other model, before the program existed.
 
 | Protocol | What it does | Words of program | Judge by | sigrok reads it | On the gates |
 |---|---|---|---|---|---|
@@ -168,9 +170,9 @@ The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the
 - **The five main protocols, crossed.** One AI model wrote the sheet and the bench, the other one the program. The first verdicts stay published, also the bad ones. [docs/CORE.md](docs/CORE.md) has them all.
 - **A public draw.** The same idea with protocols that people use. Of ten that a public random number drew, five work and five work in part. The judge of each one was written first, by another AI model than the program. [docs/DRAWN.md](docs/DRAWN.md) has the pool, the rules and the result.
 - **The same pins, twice.** `tools/five.sh` needs only Node and Python and takes less than a minute. A seed draws an alphabet, the chip says and hears bytes on clean and on damaged wires and sends a 10BASE-T frame, and the model gets the same pins. With 40 seeds they agree on 71 million clocks, 199,478 letters and every word. The 33 bytes that damage turned into other valid bytes are printed, wire by wire.
-- **Better ears, same gates.** After the layout was finished we improved only the words loaded into the chip. On bad wires, with line codes that nobody chose, it now loses 63 of 9,000 good frames, before 1,056. One wrong frame was reported as good, before none. [The test and its limits](docs/VERIFICATION.md#drawn-codes-on-bad-wires).
+- **Better ears, same Verilog.** After the first layout we improved only the words loaded into the chip. On bad wires, with line codes that nobody chose, it now loses 63 of 9,000 good frames, before 1,056. One wrong frame was reported as good, before none. [The test and its limits](docs/VERIFICATION.md#drawn-codes-on-bad-wires).
 - **Damaged signals.** Bursts, spikes, silences and cuts on 10BASE-T, USB and CAN. In these tests nothing wrong was reported as good, and the next clean frame comes in.
-- **Everything goes through the pins**, so the same tests run on the gates of the finished layout.
+- **Everything goes through the pins**, so the same tests run on the gates of the layout.
 
 ## Run it
 
