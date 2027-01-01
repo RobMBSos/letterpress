@@ -19,13 +19,21 @@ jobs:
           # The models have to accept right signals and refuse wrong ones before they judge the chip.
           - name: models
             run: python3 -B test/core_round/check_models_opus.py && python3 -B test/core_round/check_i2c.py && python3 -B test/core_round/check_usb.py
-          # This bench takes longer than the others, so it has two jobs. uart_starts with flow control is not in
-          # them: it asks for no silence at 3 Mbaud, and that does not hold, see uart_verdict.md.
+          # This bench takes longer than the others, so it has two jobs, and runs name by name. uart_starts with flow control is not in
+          # them: it asks for no silence at 3 Mbaud, and that does not hold, see uart_verdict.md. uart_long is not in them either.
           - name: uart
-            run: test/core_round/bench.sh uart 'uart_(?!after|many|map|rate_map|long|credit|orders|pace|quiet|half|limits|starts/flow=True).*'
+            run: |
+              for name in formats rates any_rate slow classic tolerance duplex gaps damage break glitch values late change note ceiling cts rts held starts/flow=False gates; do
+                test/core_round/bench.sh uart "uart_$name.*" || bad=1
+              done
+              exit ${bad:-0}
             tapes: 'yes'
           - name: uart, long
-            run: test/core_round/bench.sh uart 'uart_(after|many|map|rate_map|credit|orders|pace|quiet|half|limits)(/.*)?'
+            run: |
+              for name in after many map rate_map limits pace quiet half orders credit; do
+                test/core_round/bench.sh uart "uart_$name.*" || bad=1
+              done
+              exit ${bad:-0}
           - name: spi
             run: test/core_round/bench.sh spi
             tapes: 'yes'
