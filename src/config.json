@@ -9,7 +9,8 @@
   "meta": {
     "flow": "Classic",
     "substituting_steps": {
-      "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes"
+      "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes",
+      "+OpenROAD.ResizerTimingPostGRT": "Project.SRAMBuffers"
     }
   },
   "MACROS": {
