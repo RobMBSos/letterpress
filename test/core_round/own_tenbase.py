@@ -35,7 +35,7 @@ async def delay(ps):
     await Timer(round(ps), "ps")
 
 
-async def start(dut, sense=True, broken=False, calm=None):
+async def start(dut, sense=True, broken=False, calm=None, tx_start=1024):
     dut.spi.value = 4
     dut.pull.value = 255
     dut.ext_oe.value = dut.ext_o.value = 0
@@ -45,7 +45,7 @@ async def start(dut, sense=True, broken=False, calm=None):
     sizes = []
     for i, source in enumerate((eth.transmit(sense), eth.receive(), eth.monitor(), eth.link())):
         sizes.append(await chip.load(i, source))
-    page = eth.config(OWN, GROUP, broken=broken)
+    page = eth.config(OWN, GROUP, broken=broken, tx_start=tx_start)
     if calm is not None:
         page[64+58] = int(calm) << 8 | 3
     await chip.write(DATA, 0, page)
@@ -105,7 +105,8 @@ async def signal(dut, frame, ppm=0, jitter=0, skip=0, tail=300, gap=9600, damage
         getattr(dut, "in").value = 1 if level > 0 else 2 if level < 0 else 0
     await delay(start + (end + tail - trim) * 1000 - now())
     getattr(dut, "in").value = 0
-    await delay((gap - tail) * 1000)
+    if gap > tail:
+        await delay((gap - tail) * 1000)
 
 
 def make(rng, length, dest=OWN):
@@ -122,23 +123,25 @@ async def link_by_frame(dut, chip):
     assert state[0] == 1 and state[10] == 0, state
 
 
-async def fetch(chip, head, seq, frame):
+async def fetch(chip, head, seq, frame, end=1024):
     n = len(frame) + 4
     length = (await chip.read(DATA, 208 + seq % 16))[0]
     assert length == n, (seq, length, n)
     count = (n + 1) // 2
-    first = min(count, 1024 - head)
+    first = min(count, end - head)
     got = await chip.read(DATA, head, first)
     if first < count:
         got += await chip.read(DATA, 224, count - first)
     raw = b''.join(x.to_bytes(2, "little") for x in got)[:n]
     assert raw == body(frame), (seq, raw[:20], frame[:20])
-    return 224 + (head + count - 224) % 800
+    head = 224 + (head + count - 224) % (end - 224)
+    await chip.write(DATA, 189, eth.credits(head, seq+1, end))
+    return head
 
 
 @cocotb.test()
 async def basics(dut):
-    chip = await start(dut)
+    chip = await start(dut, tx_start=512)
     await chip.send(0, 800)
     assert await chip.receive(0) == 0
     await link_by_frame(dut, chip)
@@ -196,7 +199,7 @@ async def inbound(dut):
 
 @cocotb.test()
 async def outbound(dut):
-    chip = await start(dut)
+    chip = await start(dut, tx_start=224)
     await link_by_frame(dut, chip)
     rng = random.Random(SEED)
     trace = []
@@ -308,6 +311,8 @@ async def spacing(dut):
         await delay(6 * US)
         count = (await chip.read(DATA, 202))[0]
         print("Gap ns", gap, "received", count - start_count, "of 6")
+        end = (await chip.read(DATA, 201))[0]
+        await chip.write(DATA, 189, eth.credits(end, count))
         if count - start_count != 6:
             assert gap < 9600
             break
@@ -326,7 +331,7 @@ async def carrier_edges(dut, trace):
 async def together(dut):
     rng = random.Random(SEED)
     for sense in (True, False):
-        chip = await start(dut, sense)
+        chip = await start(dut, sense, tx_start=700)
         await link_by_frame(dut, chip)
         tx, rx = make(rng, 65), make(rng, 160)
         await chip.write(DATA, 700, eth.packet(tx))
@@ -345,7 +350,7 @@ async def together(dut):
         wave, = frames(trace)
         assert ethernet_frame(wave) == tx
         assert await chip.read(DATA, 202) == [1]
-        await fetch(chip, 224, 0, rx)
+        await fetch(chip, 224, 0, rx, 700)
         gap = wave[0][0] - end / 1000
         assert gap >= 9600 if sense else gap < 0
         assert len(carrier) == 3, carrier
@@ -356,7 +361,7 @@ async def together(dut):
 
 @cocotb.test()
 async def collision(dut):
-    chip = await start(dut)
+    chip = await start(dut, tx_start=700)
     await link_by_frame(dut, chip)
     rng = random.Random(SEED)
     tx = make(rng, 200)
@@ -389,7 +394,7 @@ async def collision(dut):
 
 @cocotb.test(timeout_time=55, timeout_unit="ms")
 async def exhausted(dut):
-    chip = await start(dut)
+    chip = await start(dut, tx_start=700)
     await link_by_frame(dut, chip)
     await chip.write(DATA, 700, eth.packet(make(random.Random(SEED), 140)))
     # Short sequence for simulation. Still exercises every window, including k=10.
@@ -437,7 +442,7 @@ async def bursts(dut):
 async def turnaround(dut):
     rng = random.Random(SEED)
     for broken in (False, True):
-        chip = await start(dut, broken=broken)
+        chip = await start(dut, broken=broken, tx_start=700)
         await link_by_frame(dut, chip)
         tx, rx = make(rng, 60), make(rng, 100)
         await chip.write(DATA, 700, eth.packet(tx))
@@ -462,7 +467,7 @@ async def turnaround(dut):
         else:
             assert ethernet_frame(wave) == tx
         assert await chip.read(DATA, 202) == [1]
-        await fetch(chip, 224, 0, rx)
+        await fetch(chip, 224, 0, rx, 700)
     print("9.6 us TX to RX, corrupt polynomial refused")
 
 
@@ -501,15 +506,34 @@ async def jitter_sweep(dut):
 
 
 @cocotb.test()
+async def ending(dut):
+    """Sweep the phase of a short TP_IDL that once produced a phantom last bit."""
+    chip = await start(dut)
+    await link_by_frame(dut, chip)
+    # Packet 261 of jitter_sweep with core-1, including its original edge jitter.
+    rng = random.Random(SEED)
+    for i in range(262):
+        size = 1514 if i % 100 == 99 else 60 + i % 15
+        frame = make(rng, size, (OWN, BROADCAST, GROUP)[i % 3])
+    head = 224
+    for seq, phase in enumerate(range(0, 16668, 250)):
+        await delay((phase - now()) % 16668 + 16668)
+        await signal(dut, frame, 100, 11, 3, 250)
+        assert await chip.read(DATA, 202) == [seq + 1], phase
+        head = await fetch(chip, head, seq, frame)
+    print("TP_IDL phases", seq + 1, "verified")
+
+
+@cocotb.test()
 async def collision_tail(dut):
     """Sweep a new carrier up to the last ns of FCS. Never report false success."""
-    chip = await start(dut)
+    chip = await start(dut, tx_start=700)
     await link_by_frame(dut, chip)
     rng = random.Random(SEED)
     for size in (17, 61, 200):
         tx = make(rng, size)
         await chip.write(DATA, 700, eth.packet(tx))
-        for remain in (7500, 6000, 5000, 3000, 1500, 1000, 900, 800, 700, 500, 300, 100, 50, 20, 1):
+        for remain in (7500, 6500, 6250, 6000, 5750, 5500, 5250, 5000, 4750, 4500, 3000, 1500, 1000, 900, 800, 700, 500, 300, 100, 50, 20, 1):
             trace = []
             capture = cocotb.start_soon(observe(dut, trace))
             await chip.write(DATA, 62, [2])
@@ -535,7 +559,274 @@ async def collision_tail(dut):
                 first, retry = seen
                 assert ethernet_frame(retry) == tx.ljust(60, b'\x00')
                 assert retry[0][0] - first[-1][0] + 300 >= 9600
+                stop = first[-1][0] - 300 - end/1000 + remain
+                print("Jam delay ns", size, remain, round(stop, 2))
+                assert 3200 <= stop <= 8001
                 for i in range(64):
                     sample = first[-1][0] - 300 - (63.5-i)*50
                     level = next(s for t, s in reversed(first) if t <= sample)
                     assert level == (-1, 1, 1, -1)[i % 4]
+
+
+@cocotb.test()
+async def foreign_wait(dut):
+    """A queued order must survive a maximum foreign frame on the shared wire."""
+    chip = await start(dut, tx_start=700)
+    await link_by_frame(dut, chip)
+    rng = random.Random(SEED)
+    tx = make(rng, 200)
+    await chip.write(DATA, 700, eth.packet(tx))
+    trace = []
+    capture = cocotb.start_soon(observe(dut, trace))
+    incoming = cocotb.start_soon(signal(dut, make(rng, 1514, b'ABCDEF')))
+    await delay(4 * US)
+    await chip.send(0, 700)
+    await incoming
+    got = await chip.read(DATA, 700, len(eth.packet(tx)))
+    assert got == eth.packet(tx), (got[:3], eth.packet(tx)[:3])
+    assert await chip.receive(0) == 801
+    capture.cancel()
+    wave, = frames(trace)
+    assert ethernet_frame(wave) == tx
+
+
+@cocotb.test()
+async def foreign_lengths(dut):
+    """Foreign traffic overlaps TX, one slot of backoff and a second waiting order."""
+    chip = await start(dut, tx_start=264)
+    await link_by_frame(dut, chip)
+    rng = random.Random(SEED)
+    tx = make(rng, 60)
+    # Forty ring words. The waiting packet immediately follows the ring.
+    untouched = [0x5ab3]*40 + eth.packet(tx)
+    await chip.write(DATA, 224, untouched)
+    first, last = int(os.getenv("FIRST", "60")), int(os.getenv("LAST", "1514"))
+    for n in range(first, last+1):
+        trace = []
+        capture = cocotb.start_soon(observe(dut, trace))
+        await chip.write(DATA, 62, [1])
+        await chip.send(0, 264)
+        await chip.send(0, 264)
+        await delay(15*US)
+        assert trace[-1][1]
+        hit = now()
+        await signal(dut, make(rng, n, b'ABCDEF'))
+        assert await chip.receive(0) == 295
+        assert await chip.receive(0) == 295
+        capture.cancel()
+        jam, retry, queued = frames(trace)
+        assert 3200 <= jam[-1][0] - 300 - hit/1000 < 10000
+        assert retry[0][0] - jam[-1][0] + 300 >= 51200 + 9600
+        assert retry[0][0] - hit/1000 >= (n+12)*800 + 9600
+        assert ethernet_frame(retry) == ethernet_frame(queued) == tx
+        if n == first or n == last or n % 50 == 0:
+            assert await chip.read(DATA, 224, len(untouched)) == untouched
+            assert await chip.read(DATA, 202) == [0]
+            assert await chip.read(DATA, 191) == [0]
+            print("Foreign lengths", first, "through", n, "OK", flush=True)
+
+
+@cocotb.test()
+async def capacity(dut):
+    """Guard word, wrap, partial frame, descriptor limit and a TX-only partition."""
+    rng = random.Random(SEED)
+    chip = await start(dut, tx_start=290)
+    await link_by_frame(dut, chip)
+    tx = eth.packet(make(rng, 1200))
+    await chip.write(DATA, 290, tx)
+    head = 224
+    for i in range(5):
+        a, b = make(rng, 60), make(rng, 61, GROUP)
+        for frame in (a, b, make(rng, 1514), make(rng, 61, b'ABCDEF')):
+            await signal(dut, frame)
+        assert await chip.read(DATA, 191) == [i+1]
+        assert await chip.read(DATA, 202) == [2*i+2]
+        head = await fetch(chip, head, 2*i, a, 290)
+        head = await fetch(chip, head, 2*i+1, b, 290)
+    # The next frame is just one byte too long, including its partial word.
+    await signal(dut, make(rng, 127))
+    assert await chip.read(DATA, 191) == [6]
+    assert await chip.read(DATA, 202) == [10]
+    await signal(dut, make(rng, 1514), damage="crc")
+    assert await chip.read(DATA, 191) == [6]
+    assert await chip.read(DATA, 290, len(tx)) == tx
+    assert (await chip.read(DATA, 201))[0] == head
+
+    chip = await start(dut)
+    await link_by_frame(dut, chip)
+    packets = [make(rng, 60) for _ in range(17)]
+    for frame in packets:
+        await signal(dut, frame)
+    assert await chip.read(DATA, 202) == [16]
+    assert await chip.read(DATA, 191) == [1]
+    head = 224
+    for i, frame in enumerate(packets[:-1]):
+        head = await fetch(chip, head, i, frame)
+    await signal(dut, packets[-1])
+    await fetch(chip, head, 16, packets[-1])
+
+    chip = await start(dut, tx_start=224)
+    await link_by_frame(dut, chip)
+    tx = eth.packet(make(rng, 1514))
+    await chip.write(DATA, 224, tx)
+    await signal(dut, make(rng, 1514))
+    assert await chip.read(DATA, 224, len(tx)) == tx
+    assert await chip.read(DATA, 191) == [1]
+    assert await chip.read(DATA, 202) == [0]
+
+    # Exactly one short frame fits. Cross both 16-bit counters and
+    # reject a near match on the last address octet without a store.
+    chip = await start(dut, tx_start=257)
+    await link_by_frame(dut, chip)
+    await chip.write(DATA, 202, [65535])
+    await chip.write(DATA, 189, [*eth.credits(224, 65535, 257), 65535])
+    sentinel = [0x9aca] * 34
+    await chip.write(DATA, 224, sentinel)
+    await signal(dut, make(rng, 60, OWN[:5] + bytes([OWN[5] ^ 1])))
+    assert await chip.read(DATA, 224, len(sentinel)) == sentinel
+    a, b = make(rng, 60), make(rng, 60)
+    await signal(dut, a)
+    await signal(dut, b)
+    assert await chip.read(DATA, 191) == [0]
+    assert await chip.read(DATA, 202) == [0]
+    assert await chip.read(DATA, 256, 2) == sentinel[-2:]
+    head = await fetch(chip, 224, 65535, a, 257)
+    await signal(dut, b)
+    assert await chip.read(DATA, 202) == [1]
+    await fetch(chip, head, 0, b, 257)
+
+    # Fill every available word in both directions, including DATA[1023].
+    chip = await start(dut, sense=False, tx_start=984)
+    await link_by_frame(dut, chip)
+    tx, rx = make(rng, 78), make(rng, 1514)
+    await chip.write(DATA, 984, eth.packet(tx))
+    trace = []
+    capture = cocotb.start_soon(observe(dut, trace))
+    await chip.send(0, 984)
+    await signal(dut, rx)
+    assert await chip.receive(0) == 1024
+    capture.cancel()
+    wave, = frames(trace)
+    assert ethernet_frame(wave) == tx
+    await signal(dut, make(rng, 1514))
+    assert await chip.read(DATA, 191) == [1]
+    assert await chip.read(DATA, 202) == [1]
+    assert await chip.read(DATA, 984, 40) == eth.packet(tx)
+    await fetch(chip, 224, 0, rx, 984)
+
+
+@cocotb.test()
+async def invalid_tx(dut):
+    """Malformed headers and addresses cannot put a frame on the cable."""
+    chip = await start(dut, tx_start=264)
+    await link_by_frame(dut, chip)
+    trace = []
+    capture = cocotb.start_soon(observe(dut, trace))
+    for n in (0, 1, 13, 1515, 1516, 32767, 32768, 65535):
+        await chip.write(DATA, 264, [n])
+        await chip.send(0, 264)
+        assert await chip.receive(0, 20) == 65533, n
+    for ptr in (0, 223, 263, 1023, 1024, 1288, 65535):
+        if ptr == 1023:
+            await chip.write(DATA, 1023, [14])
+        await chip.send(0, ptr)
+        assert await chip.receive(0, 20) == 65533, ptr
+    capture.cancel()
+    assert len(trace) == 1 and not trace[0][1]
+    # Corrupt the count in backoff to verify that retry validates it too.
+    await chip.write(DATA, 264, eth.packet(make(random.Random(6), 100)))
+    await chip.write(DATA, 62, [1])
+    await chip.send(0, 264)
+    await delay(30*US)
+    await pulse(dut, 8000)
+    await chip.write(DATA, 264, [65535])
+    assert await chip.receive(0, 40) == 65533
+
+
+async def freeze(chip):
+    await chip.write(DATA, 187, [0])
+    for _ in range(400):
+        if await chip.read(DATA, 188) == [0]:
+            return
+    raise AssertionError("RX never released the old partition")
+
+
+async def partition(chip, seq, end):
+    await chip.write(DATA, 201, [224])
+    await chip.write(DATA, 189, eth.credits(224, seq, end))
+    await chip.write(DATA, 187, [end])
+
+
+@cocotb.test()
+async def reservation(dut):
+    """Move a TX reservation across every part of an incoming packet."""
+    chip = await start(dut)
+    await link_by_frame(dut, chip)
+    rng = random.Random(SEED)
+    seq = drops = 0
+    tx = eth.packet(make(rng, 94))
+    for phase in range(-4, 91):
+        incoming = make(rng, 94)
+        async def send():
+            await delay(8*US)
+            await signal(dut, incoming)
+        task = cocotb.start_soon(send())
+        await delay((8+phase)*US - 3200000)
+        await freeze(chip)
+        # A previous RX epoch may have just published, drain it first.
+        if (await chip.read(DATA, 202))[0] != seq:
+            await fetch(chip, 224, seq, incoming)
+            seq += 1
+        await partition(chip, seq, 256)
+        await chip.write(DATA, 256, tx)
+        await task
+        assert await chip.read(DATA, 256, len(tx)) == tx, phase
+        assert await chip.read(DATA, 202) == [seq], phase
+        drops = (await chip.read(DATA, 191))[0]
+        assert seq+drops == phase+5, (phase, seq, drops)
+        await freeze(chip)
+        await partition(chip, seq, 1024)
+    assert 0 < seq < 95
+    print("Reservation phases", seq, "published", drops, "counted drops")
+
+
+@cocotb.test()
+async def foreign_arrival(dut):
+    """Start a foreign frame independently in defer, backoff or full-duplex TX."""
+    rng = random.Random(SEED)
+    for mode in ("defer", "backoff", "full"):
+        chip = await start(dut, sense=mode != "full", tx_start=264)
+        await link_by_frame(dut, chip)
+        tx = make(rng, 1514 if mode == "full" else 201)
+        sentinel = [0x9aca]*40 + eth.packet(tx)
+        await chip.write(DATA, 224, sentinel)
+        for n in (60, 61, 77, 78, 79, 80, 127, 255, 512, 1023, 1513, 1514):
+            await chip.write(DATA, 62, [1])
+            trace = []
+            capture = cocotb.start_soon(observe(dut, trace))
+            if mode != "defer":
+                await chip.send(0, 264)
+                await delay(30*US)
+                assert trace[-1][1]
+                if mode == "backoff":
+                    await pulse(dut, 8000)
+                    await delay(10*US)
+                    assert not trace[-1][1]
+                    assert await chip.read(DATA, 63) == [1]
+            start_at = now()
+            incoming = cocotb.start_soon(signal(dut, make(rng, n, b'ABCDEF')))
+            if mode == "defer":
+                await delay(3*US)
+                await chip.send(0, 264)
+            await incoming
+            assert await chip.receive(0) == 264 + len(eth.packet(tx))
+            capture.cancel()
+            seen = list(frames(trace))
+            assert len(seen) == 1 + (mode == "backoff")
+            assert ethernet_frame(seen[-1]) == tx
+            if mode != "full":
+                assert seen[-1][0][0] >= start_at/1000 + (n+12)*800 + 9600
+        assert await chip.read(DATA, 224, len(sentinel)) == sentinel
+        assert await chip.read(DATA, 191) == [0]
+        assert await chip.read(DATA, 202) == [0]
+        print("Foreign arrivals passed", mode, flush=True)
