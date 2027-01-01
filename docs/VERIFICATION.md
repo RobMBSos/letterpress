@@ -76,7 +76,7 @@ Where a decoder cannot follow, the tape says so and nothing is bent to fit:
 
 **8. A sealed round.** The seeds of all tests above were ours. In the sealed round a public random number, which did not exist when the files were published, draws 256 line codes that nobody chose. The chip gets each one as an alphabet and has to say it tick by tick and hear it from a far end with its own clock. [SEALED.md](SEALED.md) has the rules, the rehearsals and the result. `tools/sealed.sh` runs it with any seed.
 
-All chip tests use the pins only. The same files run on the RTL and on the gates of the layout. There every flip-flop, latch and memory word starts at a random value, so no test can pass by depending on how the chip wakes up. The gates simulate about a hundred times slower, so there each test runs once. All 32 pass on the gates of the layout, in about an hour of simulation.
+All chip tests use the pins only. The same files run on the RTL and on the gates of the layout. There every flip-flop, latch and memory word starts at a random value, so no test can pass by depending on how the chip wakes up. The gates simulate about a hundred times slower, so there each test runs once. All 32 pass on the gates of the [repaired layout](#slow-edges-and-heavy-loads-in-the-layout).
 
 ## What each judge found
 
@@ -137,7 +137,7 @@ The ear decides between 75 % and 100 % of a bit, and the instructions between th
 
 ### Drawn codes on bad wires
 
-After the layout was finished we improved only the words loaded into the chip: the alphabet and the program that `tools/teach.py` makes from a drawing. No gate changed. The codes are drawn as in the sealed round, by five seeds that were made after the program was final, but the wires are worse. Old and new heard the same ones, on the RTL, with 1,500 good frames in each row:
+After the first layout we improved only the words loaded into the chip: the alphabet and the program that `tools/teach.py` makes from a drawing. No line of Verilog changed. The codes are drawn as in the sealed round, by five seeds that were made after the program was final, but the wires are worse. Old and new heard the same ones, on the RTL, with 1,500 good frames in each row:
 
 | Clock off by up to | Edges moved by up to | Lost before | Lost now |
 |---|---|---|---|
@@ -265,7 +265,7 @@ The eight memories ran again with the corrected model. The run with wrong progra
 
 ## Twelve more protocols
 
-`tools/more` holds programs for twelve more protocols, written after the layout was finished, for the same gates. `test/more_a.py` and `test/more_b.py` test six each, through the pins.
+`tools/more` holds programs for twelve more protocols, written after the first layout, for the same Verilog. `test/more_a.py` and `test/more_b.py` test six each, through the pins.
 
 **Who judges whom.** Two AI models wrote these files. GPT-6.3 Astra wrote the judges for S/PDIF, HDMI-CEC, MDIO, LIN, NEC and DShot600, and Claude Opus 5.6 the programs. For the other six it was the other way round. A judge knows only the standard. It makes signals with a clock error and shaken edges, reads what the chip says, and plays the other device. The judges came first, `check_judges_a.py` and `check_judges_b.py` test them on right and wrong signals, and the author of a program was not allowed to change them. The one for HDMI-CEC was changed later by its own author, to report a message that stops after a block nobody acknowledged. What is not independent: each author also wrote the bench that joins judge and chip.
 
@@ -286,7 +286,7 @@ The eight memories ran again with the corrected model. The run with wrong progra
 
 **Wrong programs.** `tools/more_mistakes.sh` puts mistakes into the programs on purpose and ends with an error if a test does not notice. A failure counts only if a judge or a comparison is the reason. Every program of the first six has at least one mistake, and the receivers of S/PDIF, NEC, LIN and HDMI-CEC have another one. In the second six the alphabet is damaged. The program for HDMI-CEC loses its checks one at a time, nine for listening and two for sending. The first version of the test did not notice when the check for a missing bit was gone, or the one for a start bit that is too long, and with some seeds the one for a start bit that is too short. The cases were too weak and are better now. No check in that program is without use. This was done in such detail for HDMI-CEC only.
 
-**On the gates.** All twelve pass on the gate netlist of the layout. These protocols are slow, so most tests are shorter there:
+**On the gates.** All twelve pass on the gate netlist of the repaired layout. These protocols are slow, so most tests are shorter there:
 
 | Test on the gates | What it does not cover, and the RTL test does |
 |---|---|
@@ -305,11 +305,11 @@ The eight memories ran again with the corrected model. The run with wrong progra
 
 The tests of the second six draw new values in every round, and some cases come only in a later one: the clock errors of MIL-STD-1553B, Modbus and USB Power Delivery, 32 words for MIL-STD-1553B, and a silent lamp or a damaged answer for DALI. So the RTL needs `SEEDS=5 tools/more_b.sh`, which GitHub runs. The gates had one round. A DMX512 packet has 8 to 24 slots in these tests, and all 513 with `FULL=yes tools/more_b.sh dmx512`, on the RTL only.
 
-For the first six we also compared every state of all output pins between RTL and gates, 12,529 states in one run with one seed. They are the same, and the gates are later by 0 to 100 ps, the delay that every flip-flop has there.
+For the first six we also compared every state of all output pins between RTL and gates of the repaired layout, 12,693 states in one run with one seed. They are the same, and the gates are later by 0 to 100 ps, the delay that every flip-flop has there.
 
-GitHub has two workflows for this. `test.yaml` runs both lists and the wrong programs in Verilator with every push. `gates.yaml` starts when a run of `gds` has made a netlist, and runs the shorter tests on it. It is not a part of `gds.yaml`, because Tiny Tapeout takes no project whose gds action fails. So a failure on the gates is red in the list of runs, under `gates`, and does not change the result of `gds`. **Both ran on GitHub for commit `4c8dfa6`, and all their jobs passed** (`test` run 52620424832, `gates` run 52659659166). Before that, their commands ran in a container with the same Ubuntu, on our machine: both lists, and one test on the gates with a netlist that GitHub made.
+GitHub has two workflows for this. `test.yaml` runs both lists and the wrong programs in Verilator with every push. `gates.yaml` starts when a run of `gds` has made a netlist, looks for the buffers of the repair, and runs the shorter tests on it, also those of the five complete programs. It is not a part of `gds.yaml`, because Tiny Tapeout takes no project whose gds action fails. So a failure on the gates is red in the list of runs, under `gates`, and does not change the result of `gds`. **Both ran on GitHub for commit `4c8dfa6`, and all their jobs passed** (`test` run 52620424832, `gates` run 52659659166). That was before the repair of the layout, and `gates.yaml` had the twelve only. Before that, their commands ran in a container with the same Ubuntu, on our machine: both lists, and one test on the gates with a netlist that GitHub made.
 
-HDMI-CEC, NEC and DALI on the gates do not start by themselves. They are the slowest, 61, 98 and 107 minutes on our machine. By hand, with the number of a `gds` run, or here with a copy of its netlist in `test/gate_level_netlist.v`:
+HDMI-CEC, NEC and DALI on the gates do not start by themselves. They are the slowest: 87, 142 and 123 minutes on our machine, with up to five other runs beside them. By hand, with the number of a `gds` run, or here with a copy of its netlist in `test/gate_level_netlist.v`:
 
 ```sh
 gh workflow run gates.yaml -f run=<number> -f tests=cec_initiator     # or nec_both, dali, short
@@ -331,12 +331,40 @@ GitHub runs all of this with every push, in `drawn.yaml`, on the Verilog with on
 
 ## Slow edges and heavy loads in the layout
 
-**Open.** An experiment with a repaired layout is running, and these numbers may change. They are of [run 52940983451](https://github.com/RobMBSos/letterpress/actions/runs/52940983451).
+The first layout ([run 52940983451](https://github.com/RobMBSos/letterpress/actions/runs/52940983451)) had two kinds of warnings: slow edges, and too much load at the memories. We repaired the second kind, after the 18 protocols and the first complete programs. No Verilog file changed. `git diff 9ddc23c -- src` shows one more step for the layout in `src/config.json`, and nothing else.
 
-The layout run ends with 2,199 slew warnings and 12 load warnings in the slow corner. No path misses its time, but the warnings are of two kinds.
+| | First layout | After the repair |
+|---|---|---|
+| Nets with more load than allowed, slow, typical, fast corner | 12, 13, 13 | **0, 0, 0** |
+| Highest load at an output of a memory, 64 fF allowed | 115.82 fF | **40.93 fF** |
+| Slowest edge at an input of a memory, slow corner, 0.595 ns allowed | 0.69 ns | **0.293 ns** |
+| Edges over our own limit of 0.8 ns, slow, typical, fast corner | 2,199, 128, 0 | 2,262, 70, 0 |
+| Setup slack, worst corner | 0.487 ns | 0.453 ns |
+| Hold slack, worst corner | 0.059 ns | 0.096 ns |
+| Standard cells, without filler | 49,694 | 49,732 |
+| Errors of routing, antennas, LVS | 0 | 0 |
+| Overlaps that Magic counts | 52 | 56 |
 
-- **Slow edges.** 2,198 of them break the limit of 0.8 ns that we set in `src/config.json`. The cells themselves allow 2.5 ns. The median is 0.91 ns and the worst 1.80 ns.
-- **The memories.** 12 or 13 of their outputs, depending on the corner, drive up to 0.116 pF, and the tables of the memory library end at 0.064 pF. One input gets an edge of 0.69 ns where 0.60 is allowed. Outside its tables the timing tool extrapolates, so these times are less sure than all others. The worst slack of these outputs is 4.1 ns at 60 MHz.
+- **The repair.** A step after the global routing ([sram_buffers.tcl](../sram_buffers.tcl)) puts in 30 buffers: 20 at outputs of the memories, 2 at inputs, and 8 before registers that had little hold slack. The places were chosen from the results of the first layout. Before, the timing tool had to extrapolate at the memories, outside the tables of their library. Now all loads are inside.
+- **What stays: slow edges.** All 2,262 in the slow corner break the limit of 0.8 ns that we set ourselves. The cells allow 2.5 ns. The median is 0.91 ns and the worst 1.87 ns. That is no better than before. No path misses its time.
+- **The logic is the same.** A script took the 30 buffers, the filler and the antenna cells out of both netlists, and the rest was identical, cell by cell and wire by wire. That is a comparison of the structure and no formal proof. The tests ran again on the new gates, see below.
+- **Where it was built.** Here, with the versions of the Tiny Tapeout action: LibreLane 3.1.0 and its process kit. The numbers are in [metrics.csv](metrics.csv). All ten checks of the official precheck pass. The workflow `gds` builds the layout again from every push. No run on GitHub has done it with the repair yet.
+- **If a name does not fit** after a change of the Verilog, the step leaves the layout as it is, with a warning only. So `gates.yaml` looks for the 30 buffers in the netlist of every `gds` run and is red if they are missing.
+
+**The gates.** All gate tests ran again on 1 January 2027, on the netlist of the repaired layout, here and not on GitHub. Its file has the sha1 `2f6a56cfd3bdf7e2e747f9b18ccd6eabf52b3afc`. None failed:
+
+| Test on the gates | Result on the repaired layout |
+|---|---|
+| The chip tests | 32 of 32 |
+| [Twelve more protocols](#twelve-more-protocols), the shorter tests | All twelve pass |
+| Their pins, the first six | 12,693 states, the same as on the Verilog, 0 to 100 ps later |
+| [Ten drawn protocols](#ten-drawn-protocols), a much shorter test | All ten pass. For `lpc` none of the 8 checks of its output times held, as on the Verilog. The bench tells that and does not count it, see [DRAWN.md](DRAWN.md#the-result) |
+| UART, SPI, and three at once, the short part | 17 of 17, 16 of 16 and 10 of 10 checks |
+| I2C and USB low speed, the short part | 1 of 1 and 2 of 2 tests |
+| 10BASE-T, the short part | 2 of 2 tests, 7 of 7 checks |
+| Drawn codes on bad wires, a sample of 23 | The same records as on the Verilog. 20 wires have good frames, and 60 of 60 were heard. The other three have none, only spikes, noise or cut frames, and nothing there was reported as good |
+
+Results on gates that are older than this day are from netlists before the repair, and they stay where they were written. The netlist of the first layout has the sha1 `b3b2afbff64fa299c31cfbe2df8202fcaddeba01`. The sealed round and the test with unknown wires have no part for the gates, so they did not run on either.
 
 ## The five main protocols, complete
 
@@ -349,7 +377,7 @@ The layout run ends with 2,199 slew warnings and 12 load warnings in the slow co
 - **Programs with a mistake** have to be refused.
 - **Three at once.** UART, SPI and I2C run together, and each is judged by its own judge. A program with a mistake is refused, and the other two still hold.
 
-**OPEN: the verdict on 10BASE-T correction 3.**
+10BASE-T has three points that hold only in part, and one of them is a number of the standard: edges moved by 13.5 ns. [CORE.md](CORE.md#10base-t) has the numbers. After the verdict on its third correction a repeat with another seed still found a fault, a collision that was told as a success. Three seeds are few. That is why the fourth correction was judged with a new test for it, and again with a fourth seed.
 
 These tests found faults that the small tests could not see. Two in the flow control of the UART came out only when three protocols shared the port of the host. The judges had errors too. All are named in the files of the benches.
 
@@ -376,4 +404,4 @@ GitHub runs them with one seed in `core.yaml`.
 - Hearing letters of one tick with a tick on every clock: the chip and the model differ, see above. The manual rules the case out.
 - The small 10BASE-T program in `tools/programs.py` has no link pulses and no collision handling. The complete one has both, with the limits in [CORE.md](CORE.md#10base-t).
 - The complete programs: no other set than UART, SPI and I2C controllers was tried at the same time, and no real host.
-- The voltage drop is not measured. The connection of the power is. OpenROAD finds every shape of VGND connected, and no shape of VPWR left alone. It stops at VPWR with 18 marks, nine for each memory, where a stripe joins the two supply pins of the memory, `VDD!` and `VDDARRAY!`. Both belong to VPWR. The official memory example stops in the same place. LVS has no differences. The metrics file of the flow says 116 marks: it counts them before the stripes over the memories are drawn, and never again. The 52 overlaps that Magic counts lie at the same places, and the memory example has 28 of them.
+- The voltage drop is not measured. The connection of the power is. OpenROAD finds every shape of VGND connected, and no shape of VPWR left alone. It stops at VPWR with 18 marks, nine for each memory, where a stripe joins the two supply pins of the memory, `VDD!` and `VDDARRAY!`. Both belong to VPWR. The official memory example stops in the same place. LVS has no differences. The metrics file of the flow says 116 marks: it counts them before the stripes over the memories are drawn, and never again. The 56 overlaps that Magic counts lie at the same places, and the memory example has 28 of them. Before the repair there were 52. The stripes are the same nine, but Magic cuts one more of them in two.

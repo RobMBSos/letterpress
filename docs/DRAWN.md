@@ -2,7 +2,7 @@
 
 The [sealed round](SEALED.md) drew line codes that nobody uses. This one draws protocols that people do use, and again we do not choose them.
 
-The chip learned six protocols after its layout was finished. We picked those six, so a reader may fairly ask which ones we tried and did not show. Here somebody else made the list, a public random number that does not exist yet picks from it, and every result is published, also the bad ones.
+The chip learned six protocols after its first layout. We picked those six, so a reader may fairly ask which ones we tried and did not show. Here somebody else made the list, a public random number that does not exist yet picks from it, and every result is published, also the bad ones.
 
 ## The pool
 
@@ -68,7 +68,7 @@ done | sort | head -10
 
 1. **One draw.** Ten protocols, no second draw, and none is exchanged for another.
 2. **All ten are published**, with their result, in the order of the draw.
-3. **The chip does not change.** The RTL is that of commit `9ddc23c`. `git diff 9ddc23c -- src` shows nothing. A protocol gets an alphabet, a program and data, and one chip with its four threads. Its clock is 60 MHz. Only if one message lasts longer than a tenth of a second, as one of `dcf77` does with its minute, may the clock be slower, because the simulator needs 9 to 26 hours for a minute at 60 MHz. The report says so then.
+3. **The chip does not change.** The RTL is that of commit `9ddc23c`. `git diff 9ddc23c -- src` shows nothing. (That was so in the whole round. On 1 January 2027 the layout was repaired, so the command shows `src/config.json` now. `git diff 9ddc23c -- 'src/*.v' 'src/*.sv'` still shows nothing.) A protocol gets an alphabet, a program and data, and one chip with its four threads. Its clock is 60 MHz. Only if one message lasts longer than a tenth of a second, as one of `dcf77` does with its minute, may the clock be slower, because the simulator needs 9 to 26 hours for a minute at 60 MHz. The report says so then.
 4. **Work begins after the draw.** Until then nobody writes a program for a protocol of the pool.
 5. **The judges are not the authors.** The sigrok decoder reads the pins of the chip, as in judge 7 of [VERIFICATION.md](VERIFICATION.md). Where a device takes part, a model of it is written from its standard or data sheet by somebody who does not see the program. The author of the program does not see the code of the model.
 6. **The speed is one that the standard allows.** If the chip needs a slower one, the result is at best "works in part".
@@ -173,7 +173,7 @@ In all these cases our model judged alone. It also judges the last step of `gray
 
 - **No real wire and no real device.** All of this is simulation, without noise. The far ends are programs.
 - `avr_pdi`: the protection and the times of a real flash memory. `stepper_motor`: the longest pauses, up to 9.5 minutes. `aud`, `em4100`: clocks other than those in the table.
-- **Gates.** The checks above ran on the Verilog. A much shorter test ran on the gates of the layout, for example only the start of one number for `em4100`. It passed for all ten. When this page was first published, on 31 December 2026, it had passed for nine: the one for `graycode` had been stopped before its end. It was run again after that, and all its 22 tests passed, with 2 to 8 wires for the encoder, the counter and the jumps. The jumps ran in a run of their own.
+- **Gates.** The checks above ran on the Verilog. A much shorter test ran on the gates of the layout, for example only the start of one number for `em4100`. It passed for all ten. When this page was first published, on 31 December 2026, it had passed for nine: the one for `graycode` had been stopped before its end. It was run again after that, and all its 22 tests passed, with 2 to 8 wires for the encoder, the counter and the jumps. The jumps ran in a run of their own. On 1 January 2027 all ten passed once more, on the [repaired layout](VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout).
 
 ### What a real wire needs
 
