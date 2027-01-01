@@ -49,7 +49,7 @@ jobs:
           - name: usb
             run: FILTER='enumerate|control|out|damage|wait|rates|edges|setup' test/core_round/bench_usb.sh
             image: yes
-          # OPEN: the verdict on 10BASE-T correction 2 is missing. Tests of points that are in part have to leave this job.
+          # OPEN: the verdict on 10BASE-T correction 3 is missing. Tests of points that are in part have to leave this job.
           - name: tenbase
             run: test/core_round/bench.sh tenbase
           # The edges only where nothing is expected to move: together_verdict.md names the cases that do not hold.

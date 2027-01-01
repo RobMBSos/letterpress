@@ -48,7 +48,7 @@ The speeds are the highest ones we tested.
 | SPI, 4 modes | controller, target, small flash | 15 MHz, 4 MHz, 500 kHz | 135, 39 to 77, 207 | flash in part | holds | no dual or quad mode |
 | I2C | controller, target | 1 MHz, 400 kHz | 120, 67 | one goal in part | holds | mean clock up to 13 % lower |
 | USB low speed | device, host | 1.5 Mb/s | 293, 319 | holds | holds | one role at a time, no hubs, no suspend |
-| 10BASE-T | station | 10 Mb/s | 448 | in part | **OPEN** | takes all four threads |
+| 10BASE-T | station | 10 Mb/s | 494 | in part | **OPEN** | takes all four threads |
 
 One AI model wrote from each standard what has to hold, and the test. Another one wrote the program. The first verdicts stay public, also the bad ones. [All of them, with the limits](CORE.md).
 

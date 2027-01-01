@@ -4,7 +4,7 @@ The chip was made for UART, SPI, I2C, USB low speed and 10BASE-T. The first prog
 
 Nothing in the chip changed for them. `src/` is the same as in commit `9ddc23c`. **All of this is simulation.** No program has run on a real chip or with a real device.
 
-<!-- OPEN: one verdict is missing, 10BASE-T correction 2. Search for OPEN in this file, README.md, info.md, ARTICLE.md, VERIFICATION.md and core.yaml. -->
+<!-- OPEN: one verdict is missing, 10BASE-T correction 3. Search for OPEN in this file, README.md, info.md, ARTICLE.md, VERIFICATION.md and core.yaml. -->
 
 ## In short
 
@@ -14,7 +14,7 @@ Nothing in the chip changed for them. `src/` is the same as in commit `9ddc23c`.
 | [SPI](#spi) | controller, target, small flash memory | 15 MHz, 4 MHz, 500 kHz | 135, 39 to 77, 207 | controller and target work, memory in part | 1 | all points hold |
 | [I2C](#i2c) | controller, target | 1 MHz, 400 kHz | 120, 67 | works, one goal in part | 1 | all points hold |
 | [USB low speed](#usb-low-speed) | device, host | 1.5 Mb/s | 293, 319 | all points hold, after corrections of the bench | 0 | all points hold |
-| [10BASE-T](#10base-t) | station, both directions | 10 Mb/s | 448 | works in part | 2 | **OPEN** |
+| [10BASE-T](#10base-t) | station, both directions | 10 Mb/s | 494 | works in part | 3, the second one was rejected | **OPEN** |
 
 The words do not include the loader, 7 words that all programs on one chip share. The chip has 512.
 
@@ -86,15 +86,16 @@ Limits: one role at a time on a chip. No hubs, no suspend and resume, no full sp
 
 ## 10BASE-T
 
-A station on a twisted pair. It sends and receives frames, pads short ones, adds and checks the check sequence, and filters by address. It sends link pulses and tells the state of the link. In half duplex it waits for silence, notices collisions and tries again. Full duplex is another setting. It needs all four threads and 448 of the 512 words.
+A station on a twisted pair. It sends and receives frames, pads short ones, adds and checks the check sequence, and filters by address. It sends link pulses and tells the state of the link. In half duplex it waits for silence, notices collisions and tries again. Full duplex is another setting. It needs all four threads, and with the loader 501 of the 512 words.
 
 * **First verdict: works in part**, 39 of 42 tests. A frame was lost when its edges were moved by up to 13.5 ns. After a collision near the end of a frame the host heard success, and no new try came.
 * **Correction 1:** the host never hears success for a frame that was hit. Two points are still in part:
   * Point 5, moved edges. With 13.5 ns, which the sheet asks for, 2.0 to 7.5 % of the frames are lost. With 12 ns it is up to 2 of 1,000. With 11 ns none of 6,000 was lost.
   * Point 13, collisions. With less than about 0.87 us left in a frame the chip does not send it again. It tells the host. It also stops later than the sheet asks.
-* No damaged frame was told as good, in 3,570 tries.
+  * No damaged frame was told as good, in 3,570 tries.
 * The bench then found a limit that no point of the sheet has: a packet that waits could be overwritten by frames for other stations.
-* **Correction 2** protects a waiting packet and shortens the time to stop. **OPEN: the verdict on correction 2.**
+* **Correction 2: rejected.** It protects a waiting packet, and the chip stops sooner after a collision. But with moved or missing edges the receiver could stop for good, with two of three seeds.
+* **Correction 3** is for that. **OPEN: the verdict on correction 3.**
 
 Limits: the memory has room for 800 words of frames, both directions together, so two frames of full length do not fit at the same time. The host sets how the room is divided. The line driver, the receiver, the transformer and a clock within 100 ppm are outside. There is no negotiation of the speed.
 

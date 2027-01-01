@@ -349,7 +349,7 @@ The layout run ends with 2,199 slew warnings and 12 load warnings in the slow co
 - **Programs with a mistake** have to be refused.
 - **Three at once.** UART, SPI and I2C run together, and each is judged by its own judge. A program with a mistake is refused, and the other two still hold.
 
-**OPEN: the verdict on 10BASE-T correction 2.**
+**OPEN: the verdict on 10BASE-T correction 3.**
 
 These tests found faults that the small tests could not see. Two in the flow control of the UART came out only when three protocols shared the port of the host. The judges had errors too. All are named in the files of the benches.
 
