@@ -180,7 +180,7 @@ An order to the sender is one word now, the place of [address, count] in the dat
 
 1. In `uart_credit` with a block being sent the far end ran out of bytes, so RTS# was low and nothing came. It gets new ones in time now, and 4 of 4 hold.
 2. `uart_pace`, a new test that only measures, had 60 frames for each rate. In 5N1 that is too few for the judge to tell silence from slow bits, so it refused them. It has 240 there now. `uart_half` had the same error.
-3. `uart_quiet`, also new, asked point 6 of 1.5 stop bits too. The sheet asks it "with 1 stop bit". 1.5 is measured and no longer a check, 2 still is.
+3. `uart_quiet`, also new, asked point 6 of 1.5 stop bits too. The sheet asks it "with 1 stop bit". 1.5 is measured and no longer a check, 2 still is. Reading the wire became a check of its own for all formats, because with soft checks alone the program with a mistake passed one of the three tests. It ran again with three seeds after that, with the same numbers, and 300 of 300 wires were read with each.
 
 No check that was there before was made weaker.
 
@@ -234,7 +234,7 @@ The longest silence between two frames of a block with flow control, in bits (`u
 
 ## The program with a mistake
 
-All tests that judge the sender fail, because TXD is turned over. `bench_check.py` also names 13 checks of the receiver at 5 Mbaud and above as "not as it should be". They are outside of the sheet, and the good program fails at these rates too.
+All tests that judge the sender fail, because TXD is turned over, also the three that were added last: `uart_pace`, `uart_half` and `uart_quiet`, 0 of 714 wires are read. `bench_check.py` also names 13 checks of the receiver at 5 Mbaud and above as "not as it should be". They are outside of the sheet, and the good program fails at these rates too.
 
 ## On the gates
 
