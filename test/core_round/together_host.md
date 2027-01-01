@@ -27,6 +27,8 @@ The I2C program has SCL and SDA on P0 and P1 if nobody says otherwise. SPI is th
 
 That is 460 of 512 words. Without flow control the UART is `uart.sender()` and `uart.receiver()`, 58 and 79 words. Then P9 is free, and all together is 399 words.
 
+At 2 Mbaud and more together with the others use flow control. The port of the host is too slow there, and without RTS# received bytes can be lost.
+
 ## Data memory
 
 | Words | Use |

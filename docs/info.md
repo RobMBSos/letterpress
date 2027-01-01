@@ -45,7 +45,7 @@ Then one of the others. Each has a note for the host in `tools/core`: SPI contro
 
 - UART and SPI: none, 3.3 V levels. A pull-up on each select keeps a target quiet while the chip has no program.
 - I2C: pull-up resistors on both wires.
-- USB low speed: series resistors, and the 1.5 kilohm pull-up on D- when the chip is the device.
+- USB low speed: series resistors, and the 1.5 kilohm pull-up on D- when the chip is the device. As the host, 15 kilohm from both wires to ground.
 - CAN: a transceiver.
 - LIN, DMX512, Modbus, MIL-STD-1553B, ARINC 429 and DALI: the transceiver or bus interface of each. MIL-STD-1553B also needs its transformer.
 - HDMI-CEC and MDIO: a pull-up resistor, 27 kilohm to 3.3 V and 1.5 kilohm. S/PDIF: a line driver and a comparator, or the optical parts.

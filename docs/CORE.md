@@ -60,7 +60,7 @@ Limits: with flow control the sender leaves about 0.65 us of silence after a fra
 * **First verdict:** controller and target work, but for one clock where MOSI was 3 ns short of a quarter of a period. The memory works in part: the identity 90h was wrong when it was read on, and the status did not show WEL during the work.
 * **Correction 1:** 1703 of 1703 checks with each of three seeds.
 
-Limits: in modes 1 and 3 the target has no room above 4 MHz. The clock of the controller rests between words. A real W25Q runs at 50 MHz and more, this small memory at 500 kHz. No dual or quad mode.
+Limits: in modes 1 and 3 the target has no room above 4 MHz. The clock of the controller rests between words. A real W25Q runs at 50 MHz, this small memory at 500 kHz. No dual or quad mode.
 
 ## I2C
 
