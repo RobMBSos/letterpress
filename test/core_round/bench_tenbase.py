@@ -7,14 +7,17 @@ bench.sh runs it.
 The far end (tenbase_model.wave, pulse, burst) drives the pair RD, tenbase_model.read and collisions judge the pair TD. One task is the
 host: it alone uses the SPI. It reads the receive ring, hands over frames, drains the completions and polls the state of the link."""
 
+import base64
 from collections import namedtuple
 import hashlib
 import json
 from pathlib import Path
 import random
+import struct
+import zlib
 
 import cocotb
-from cocotb.triggers import Timer
+from cocotb.triggers import RisingEdge, Timer
 
 from bench_common import MS, NS, US, WRONG, Points, Record, draw, fresh, ps, same, until
 from chip import DATA, MAILBOX
@@ -57,7 +60,7 @@ class Station:
 
     async def open(self, group=None, filtering=True, sense=True, up=True, own=None, area=900, first=None):
         """area: the first word for packets of the host. What is below it, from 224 on, is the ring for what comes in.
-        first: the first frame begins then, or whole clocks later."""
+        first: the first frame begins then, or whole clocks later. It is a time of a clock that has an edge at 0."""
         self.chip, rng = await fresh(self.dut), self.rng
         self.pair(0)
         self.own, self.group = own or bytes([rng.randrange(256) & 0xFC | 2]) + rng.randbytes(5), group
@@ -78,7 +81,9 @@ class Station:
         self.read_words, self.credit = 0, [(0, 0, 0)]      # (when, words, frames) that the host gave back in all
         await Timer(30, "us")
         if first is not None:
-            self.later_by = max(0, -(-(ps() + US - first) // PERIOD)) * PERIOD
+            await RisingEdge(self.dut.clk)                 # each test starts the clock anew, so its edges are not at whole periods
+            phase = ps() % PERIOD
+            self.later_by = max(0, -(-(ps() + US - first) // PERIOD)) * PERIOD + phase
             await until(first + self.later_by - US)
         if up:                                             # a frame brings the link up, and is not told itself
             await self.say(model.wave(content(rng, 60, self.own), ps() + US))
@@ -1215,6 +1220,36 @@ async def tenbase_stop(dut, manner):
         same(await goes_on(station, rng, manner), 2)
     with point(f"6 nothing false in the fixed case, host {manner}"):
         same(false, 0)
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(number=[0, 1], moved=[0, 3000])
+async def tenbase_lost(dut, number, moved):
+    """Two fixed cases, they do not depend on SEED: the two of 6000 frames at 11 ns that 7a3bd00 did not tell. Each one alone, at the same
+    place of the clock, and once more 3 ns later, where 7a3bd00 tells it. They are counted apart from the random frames."""
+    point, case = Points(dut), json.loads(Path(__file__).with_name("lost_case.json").read_text())[number]
+    station, body = Station(dut, random.Random(f"lost {number}")), bytes.fromhex(case["body"])
+    station.quiet = case["quiet"]
+    shape = model.wave(body, 0, ppm=case["ppm"], missing=case["missing"], idle=0)[:-1]
+    offsets = struct.unpack(f"<{len(shape)}h", zlib.decompress(base64.b64decode(case["offsets"])))
+    trace = [(when + off, level) for (when, level), off in zip(shape, offsets)] + [tuple(step) for step in case["rest"]]
+    same(hashlib.sha256(repr(trace).encode()).hexdigest(), case["digest"])
+    need(max(map(abs, offsets)) <= 11 * NS, "an edge is off by more than 11 ns")
+    await station.open(area=1024, own=bytes.fromhex(case["own"]))
+    await RisingEdge(dut.clk)
+    start = ps() + (30 * US) // PERIOD * PERIOD + case["phase"] + moved
+    end = station.talk([[(when + start, level) for when, level in trace]])
+    await station.serve(end + 200 * US)
+    title = f"{len(body) + 4} bytes, {case['ppm']:+d} ppm, {moved / NS:g} ns later"
+    told = [one.data for one in station.told]
+    dut._log.info(f"MEASURED the fixed frame of {title}: {'told' if told else 'lost'}, {await station.drops()} without room")
+    with point(f"note: the fixed frame at 11 ns is told, {title}"):
+        need(told, "it is lost")
+    with point(f"6 nothing false, {title}"):
+        need(told in ([], [model.filled(body)]), "other bytes are told")
+    with point(f"7 the good frames after the fixed one, {title}"):
+        same(await goes_on(station, station.rng, "recorded"), 2)
     point.end()
 
 
