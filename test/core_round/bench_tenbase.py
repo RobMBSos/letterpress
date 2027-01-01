@@ -1195,8 +1195,9 @@ async def tenbase_stop(dut, manner):
         bodies = [content(rng, mixed(rng), rng.choice((station.own, EVERYBODY))) for _ in range(50)]
         for _ in range(50):
             rng.random()
-        plans.append(schedule(rng, bodies, start + station.later_by, gap=30 * US, options=loose(rng, 100, 13 * NS)))
-        edges += [(when - station.later_by, level) for trace in plans[-1] for when, level in trace]
+        plan = schedule(rng, bodies, start, gap=30 * US, options=loose(rng, 100, 13 * NS))
+        edges += [step for trace in plan for step in trace]
+        plans.append([[(when + station.later_by, level) for when, level in trace] for trace in plan])
         sent, after = sent + [model.filled(body) for body in bodies], after + [rng.getstate()]
     need(plans[0][0][0][0] > ps(), "the bench is late")
     station.talk([trace for plan in plans for trace in plan])
