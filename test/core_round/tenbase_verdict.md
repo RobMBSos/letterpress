@@ -124,3 +124,45 @@ These are the times and answers with the three seeds, in the order of their size
 ## On the gates
 
 `tenbase_gates`, Icarus, seed `letterpress`: 1 of 1 test, 3 of 3 checks, in 5 minutes.
+
+# Correction 2, commit 36f8180: rejected, the receiver can stop for good
+
+Its author gave the packets of the host a part of the memory of their own, with credits for the ring, a counter for what had no room and the answer 65533. The note names 11 ns as the limit of the edges.
+
+## What changed in the bench, before the first run (commit 20c901f)
+
+1. The host follows the new note: the cut, credits after one frame or after some, and the cut that moves while it runs.
+2. `tenbase_shared`: all 8 pairs of lengths have to hold, also those that do not fit together. `tenbase_guard`: packets of any length wait, back off or are sent while frames for us, foreign, broken and too long ones go by.
+3. `tenbase_full`, `tenbase_nonsense`, `tenbase_changed`, `tenbase_move` and `tenbase_gates_ring`: the last word and the last descriptor, orders that are not valid, nonsense over the count, the cut moved at any phase of a frame, and a short form for the gates.
+
+## First verdict, exactly as it came
+
+| | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| Jobs that ran | all | all | 14 of 26 |
+| 7, the receiver goes on | **stops** | **118 of 295 lost in one part** | **stops** |
+| 1 to 4, 6, 8 to 12, 14 to 16 | all hold | all hold | all that ran hold |
+| Shared wire, full ring, orders not valid, moving cut | all hold | all hold | all hold |
+| Nonsense over the count after a collision, 24 times | **11 not found** | **7 not found** | **15 not found** |
+| 5, 24 frames at 13.5 ns, two ends of the clock | **23**, 24 | **23**, **23** | not run |
+| 13, a new try after every hit, `tenbase_hits` | **2 of 6** | **2 of 6** | **3 of 6** |
+| 13, 65534 only if the frame was hit | **3 of 6** | **3 of 6** | **3 of 6** |
+| 13, the chip stops in time | 6 of 6 tests | 6 of 6 | 6 of 6 |
+
+| Lost of 1000, at -100 and +100 ppm | `letterpress` | `core-2` |
+|---|---|---|
+| 11 ns, the limit of the note | 0, 0 | 0, 0 |
+| 12 ns | 2, 3 | 1, 2 |
+| 12.5 ns | 5, 8 | 2, 6 |
+| 13 ns | 12, **737** | 17, 33 |
+| 13.5 ns, asked | 40, 66 | 35, 65 |
+
+**The receiver stops.** With `letterpress`, +100 ppm and 13 ns, 263 frames were told, and none after number 271, up to the end of the test 490 ms later. The ring was empty, 16 descriptors were free, the counter for lost frames stayed 0, and the link went down and did not come back. The wire and the transfers of the host were given to the author, and played on the chip they stop it at the same frame. With `core-3` it stopped with edges off by only 8 ns, after the tenth frame with a missing edge in `tenbase_damage`. The 118 lost frames of `core-2` at 13.5 ns in `tenbase_false` are probably the same, this was not looked at. 18 000 short frames at 8, 11 and 13.5 ns did not stop it.
+
+**Not run:** the rest of `core-3`, the program with the mistake and the gates. The version was already rejected.
+
+**What is better than before:** no packet is destroyed on a shared wire any more, and the chip stops 72 bits after a hit at the most when the hit is near the end.
+
+## An error of the bench, found with this version
+
+`tenbase_changed` asked that a count that the host overwrites after a collision is found by the next try. The note says that the host keeps the packet until the answer, so the host may not do that. In all of these cases the old packet went out whole with a true success. The next try then began 11.5 to 13.0 us after the chip had stopped: no slot was drawn, and the count was read before the host wrote. In all 72 cases there was an answer, no false success and no signal that is too long. Only this is asked from now on.
