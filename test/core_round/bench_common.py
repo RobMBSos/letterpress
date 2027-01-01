@@ -137,6 +137,8 @@ async def stop(dut, reel, test, judges, every=1):
 
 def same(got, want):
     """Two lists that have to be equal. The text names the first place where they are not."""
+    if got != want and not (hasattr(got, "__len__") and hasattr(want, "__len__")):
+        raise Wrong(f"{got} came, {want} was asked")
     if got != want:
         k = next((k for k, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
         raise Wrong(f"{len(got)} came, {len(want)} were asked, from number {k} on came {got[k : k + 3]}, asked {want[k : k + 3]}")
