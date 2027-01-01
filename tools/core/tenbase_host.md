@@ -93,8 +93,8 @@ nominal rate and 4 to 6/128 at +100 ppm. A separate nominal run lost 1/128.
 
 Point 5 partial. ±10 ns was the largest jitter step with no loss in 6000
 mixed frames (3000 each at ±100 ppm, three seeds). At ±11 ns the crossed
-bench lost 2/6000 mixed frames and 0/18000 short ones.
-Both losses tied the two letters at distance 4 on the four inner samples.
-RX ends a read above 3, as it does at idle. A 3 ns shift saved both frames.
-Before correction 2, ±13.5 ns lost 20 to 32 per 1000 at −100 ppm and
-69 to 75 at +100. SYNC has 8.27 us after lock. RX renews a 6.4 us watchdog.
+bench lost 2/6000 mixed frames and 0/18000 short ones. Both letters tied at
+distance 4, above the limit of 3. A 3 ns shift saved both frames.
+Per 1000 mixed frames at −100 and +100 ppm respectively, losses ranged
+from 0 to 1 and 1 to 3 at ±12 ns, and 25 to 39 and 75 to 93 at ±13.5 ns.
+SYNC has 8.27 us after lock. RX renews a 6.4 us watchdog.
