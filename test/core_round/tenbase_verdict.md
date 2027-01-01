@@ -166,3 +166,72 @@ Its author gave the packets of the host a part of the memory of their own, with 
 ## An error of the bench, found with this version
 
 `tenbase_changed` asked that a count that the host overwrites after a collision is found by the next try. The note says that the host keeps the packet until the answer, so the host may not do that. In all of these cases the old packet went out whole with a true success. The next try then began 11.5 to 13.0 us after the chip had stopped: no slot was drawn, and the count was read before the host wrote. In all 72 cases there was an answer, no false success and no signal that is too long. Only this is asked from now on.
+
+# Correction 3, commit 7a3bd00: the receiver goes on, 11 ns still loses a frame now and then
+
+Its author made the receiver check both halves of a read, put a watchdog on it and added the answer 65532 for a wire that stays busy. The note declares points 5, 6 and 13 in part.
+
+## What changed in the bench, before the first run (commit 5b8543a)
+
+1. `tenbase_stop`: the signals that stopped correction 2, at the same places of the clock, with four timings of the host. This case is known to the author. `tenbase_alive` and `tenbase_stall` hunt for another stop with new signals, short and long ones.
+2. `tenbase_storm`: 40 disturbances of each of 13 kinds, with a good frame 9.6 us after each one and another one 30 us later. `tenbase_busy`: 65532 for a wire busy through two link pulses, with and without a collision before it.
+3. `tenbase_lastbit` cuts frames before and inside of the last bit. `tenbase_skew` moves the two wires against each other.
+4. `tenbase_changed` asks only for what the note allows, see above.
+
+**An error of the bench:** in the first run of `tenbase_stop` three of the four timings of the host did not get to a verdict. The bench was late, and its rounding moved edges by 1 ps, so that its own checksum refused the signals. The recorded timing had passed. The signals are now made at their old times and moved by whole clocks (commit 548656e), and all four passed in the second run.
+
+## First verdict, exactly as it came
+
+| | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| 7, the receiver goes on, whatever was on the wire | holds | holds | holds |
+| Good frames told after 520 disturbances | 1040 of 1040 | 1040 of 1040 | 1040 of 1040 |
+| 1 to 4, 8 to 12, 14 to 16 | all hold | all hold | all hold |
+| 65532, shared wire, full ring, orders not valid, moving cut | all hold | all hold | all hold |
+| 5, 24 frames at 13.5 ns, two ends of the clock | 24, **22** | 24, 24 | 24, 24 |
+| 5, 1000 frames at 11 ns, the limit of the note | 0, **1** lost | **1**, 0 lost | 0, 0 lost |
+| 6, a frame that nobody sent | 0 | 0 | 0 |
+| 6, cut inside of the last bit, told as good | **90 of 96** | **90 of 96** | **90 of 96** |
+| 6, cut before the last bit, told as good | 0 of 96 | 0 of 96 | 0 of 96 |
+| 13, a new try after every hit, `tenbase_hits` | **2 of 6** | **2 of 6** | **3 of 6** |
+| 13, 65534 only if the frame was hit | **3 of 6** | **3 of 6** | **3 of 6** |
+| 13, the chip stops in time | 6 of 6 tests | 6 of 6 | 6 of 6 |
+| Skew of 0, 8 and 12 ns, lost of 768 | 0 | 0 | 0 |
+| Skew of 16.668 ns, lost of 128 at 0 and +100 ppm | 0, 5 | 0, 4 | 0, 6 |
+
+| Lost of 1000, at -100 and +100 ppm | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| 11 ns | 0, **1** | **1**, 0 | 0, 0 |
+| 12 ns | 0, 2 | 1, 1 | 0, 3 |
+| 12.5 ns | 2, 7 | 6, 11 | 3, 7 |
+| 13 ns | 7, 36 | 11, 29 | 13, 29 |
+| 13.5 ns, asked | **39, 78** | **25, 75** | **30, 93** |
+
+| The hunt for a stop, lost at -100 and +100 ppm | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| 3000 short frames at 8 ns | 0, 0 | 0, 0 | 0, 0 |
+| 3000 short frames at 11 ns | 0, 0 | 0, 0 | 0, 0 |
+| 3000 short frames at 13.5 ns | 27, 61 | 25, 58 | 23, 55 |
+| 300 long frames at 13 ns, five timings of the host | 5 to 8, 12 to 22 | 4 to 7, 19 to 23 | 10 to 16, 15 to 26 |
+
+The long frames that had no room in the ring are not in the last line, the chip counted them.
+
+**The 11 ns of the note do not hold.** 2 of 6000 frames of mixed length are lost, one of 380 bytes with `letterpress` and one of 1280 bytes with `core-2`. Both were looked at again:
+
+* No edge is off by more than 11.0 ns, and a simple loop that follows the mean of the edges reads both of them.
+* Played again alone, with a host that does nothing else, each one is lost again, 2 of 2 times. The counter for frames without room stays 0.
+* Moved by 1, 3, 5, 7, 9, 11, 13 or 15 ns against the clock of the chip, each one is told. So it takes a rare pattern of edges and one phase of the clock.
+
+With 200 ppm between the two clocks and 12 ns, `letterpress` lost 1 of 500 at each end, `core-2` and `core-3` none.
+
+**Point 13, works in part.** `tenbase_hits` hits 876 frames in each seed. Those with 0.87 us or more left are followed by a new try. Hits with less left get 65534 and no new try, a silent success was never told. 18 frames in each seed were already over and were hit 0.30 to 0.40 us later, in their start of idle: they get 65534 too.
+
+**Point 6, works in part.** The first half of the last bit already says what it is, so the bytes that are told are right. The sheet asks that such a frame is refused.
+
+## The program with the mistake
+
+Seed `letterpress`, 107 tests: 69 send, and all of them fail by the wrong check sequence. 38 only listen: 36 pass, and the two others, `tenbase_heard` at 13.5 ns and +100 ppm and the cut in the last bit, fail as they do without the mistake.
+
+## On the gates
+
+`tenbase_gates` and `tenbase_gates_ring`, Icarus, seed `letterpress`: 2 of 2 tests, 7 of 7 checks.
