@@ -1306,8 +1306,9 @@ async def tenbase_unhit(dut, after):
             await Timer(1, "us")
         parts = [part for part in model.bursts([step for step in station.td.trace[1:] if step[0] >= since]) if len(part) > 2]
         before = None
-        if pair:                                           # the parts of the first order end with its whole frame
-            whole = [k for k, part in enumerate(parts) if carries(part, first + bytes(60 - len(first)))]
+        if pair:                                           # the parts of the first order end with its whole frame. Without a right one,
+            asked = first + bytes(60 - len(first))         # one that is wrong: a part that was hit can be as long, if its jam ends there
+            whole = [k for k, part in enumerate(parts) if reads(part) == asked] or [k for k, part in enumerate(parts) if carries(part, asked)]
             before, parts = (parts[whole[0]], parts[whole[0] + 1:]) if whole else (None, [])
         reply, signs = station.replies[-1], [(a, b) for trace in other for _, a, b in model.activity(trace)]
         try:
