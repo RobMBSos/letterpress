@@ -180,6 +180,8 @@ Its author made the receiver check both halves of a read, put a watchdog on it a
 
 **An error of the bench:** in the first run of `tenbase_stop` three of the four timings of the host did not get to a verdict. The bench was late, and its rounding moved edges by 1 ps, so that its own checksum refused the signals. The recorded timing had passed. The signals are now made at their old times and moved by whole clocks (commit 548656e), and all four passed in the second run.
 
+**A second error, found after the verdict:** only the recorded timing was at the same place of the clock in that run. Each test starts the clock anew, so the other three were 8380, 15150 and 9384 ps off. The signals now follow the edge of the clock (commit 0eb14c4). All four ran again and passed, 8 of 8 checks: the same nine frames are lost with every host, each one alone, and 1 more without room with `pieces` and 31 more with `aimed`.
+
 ## First verdict, exactly as it came
 
 | | `letterpress` | `core-2` | `core-3` |
@@ -221,6 +223,9 @@ The long frames that had no room in the ring are not in the last line, the chip 
 * No edge is off by more than 11.0 ns, and a simple loop that follows the mean of the edges reads both of them.
 * Played again alone, with a host that does nothing else, each one is lost again, 2 of 2 times. The counter for frames without room stays 0.
 * Moved by 1, 3, 5, 7, 9, 11, 13 or 15 ns against the clock of the chip, each one is told. So it takes a rare pattern of edges and one phase of the clock.
+* In steps of 50 ps, the first is lost only from -50 to +50 ps round its place, the second from -300 to 0 ps.
+
+Both were given to the author, with the pins and the transfers of the host, and are fixed cases now: `tenbase_lost`, each one at its place and 3 ns later. On 7a3bd00 the two at their place are lost and the two others told. They are counted apart from the random frames.
 
 With 200 ppm between the two clocks and 12 ns, `letterpress` lost 1 of 500 at each end, `core-2` and `core-3` none.
 
