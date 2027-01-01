@@ -46,6 +46,21 @@ Edges of `letterpress` are from the second run, see the error of the bench below
 
 SPI and I2C had no failure in any run.
 
+## The judge of the UART changed after this
+
+The author of the judge (`uart_model.py`, Claude Opus 5.6) changed it in 6805ce9. Silence after a frame is no slower bit, because each frame is timed from its own start edge. If the starts come more than 1 % too late, the edges inside the same frames now have to show that the bits are right. The limit of 1 % for the bits is as before. The reason is in [uart_verdict.md](uart_verdict.md).
+
+The part `change` ran again with the new judge and three seeds: 12 of 12, **11 of 12** and **11 of 12**. **The two noes stay.** The new judge wants to know the length of a bit to 0.2 % before it takes the edges as a proof, and in these two cases it has few frames:
+
+| Asked | Frames, edges | From start to start | A bit is too long by | Known to |
+|---|---|---|---|---|
+| 334229 baud, `core-2` | 27, 117 | 326809 | 0.017 % | 0.246 % |
+| 115200 baud, `core-3` | 25, 79 | 113864 | 0.009 % | 0.431 % |
+
+So no fault of the program is seen here, but by the rule of the judge it is not proved either.
+
+With the same benches merged, tape, mixed, rates, plain and edges ran again with `letterpress`. The results are those of the table above.
+
 ## The plain UART
 
 Most users will take this one. At 115200 and at 1 Mbaud, with SPI at 1 and 15 MHz and I2C at 100 and 400 kHz, all bytes came both ways, at 100 % of the speed alone. There is no silence between the frames of a block. Between two blocks of a stream there are 1.47 us at 1 Mbaud. For 2 Mbaud and more together with the others use flow control. The plain one was not tried together at 2 Mbaud.
