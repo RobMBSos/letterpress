@@ -223,6 +223,8 @@ class User:
             self.spots.append((begin, ps()))
 
     async def judge(self):
+        for fault in self.faults:
+            self.dut._log.info(f"MEASURED {self.name} stopped: {fault}")
         for session in self.sessions:
             await self.look(*session)
         need(not self.faults, self.faults and self.faults[0])
@@ -373,7 +375,26 @@ class Uart(User, Port):
             longest = bench_uart.held(frames, self.cts, form, baud)      # point 14 of uart_scope.md. uart_model.obeys asks for more
             self.dut._log.info(f"MEASURED a frame began at most {longest:.2f} bits after CTS# went high, at {baud:.0f} baud")
 
+    def measure(self, wire, asked):
+        """The rate in the frames alone, from the start of each to its last edge, and the silence after the frames. Checks nothing."""
+        falls, n, got, silence, last = [when for when, level in wire if not level], uart_model.before(self.form), [], [], None
+        for start in falls:
+            if last is not None and start < last + (n - 0.5) * self.bit:
+                continue
+            edge = max((when for when, _ in wire[bisect_left(wire, (start, 0)) :][:n + 1] if when < start + (n + 0.3) * self.bit), default=start)
+            steps = round((edge - start) / self.bit)
+            if steps > 2:
+                got.append(steps * 1e12 / (edge - start))
+            if last is not None:
+                silence.append((start - last) / US - self.frame / US)
+            last = start
+        close = sorted(gap for gap in silence if gap < 3)
+        if got and close:
+            self.dut._log.info(f"MEASURED {bench_uart.name(self.form)} at {self.baud:.0f} baud: {min(got):.0f} to {max(got):.0f} baud in the frames, and {close[0]:.2f} to {close[-1]:.2f} us "
+                               f"of silence after them, {close[len(close) // 2]:.2f} in the middle. {len(asked)} frames")  # fmt: skip
+
     def sent_right(self, wire, end, asked):
+        self.measure(wire, asked)                           # before the judge, so that it is told when he refuses too
         frames = Port.sent(self, Heard(wire, end, asked, None, None))
         if self.plain:
             gaps = uart_model.gaps(frames, self.baud)
