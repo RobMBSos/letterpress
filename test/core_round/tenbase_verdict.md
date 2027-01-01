@@ -4,7 +4,7 @@ Program `tools/core/tenbase.py`. Bench `bench_tenbase.py` with `tenbase_model.py
 
 By mistake the author of the bench saw the first 53 lines of the program, its helpers for the host, before the bench was written. No check is based on them.
 
-The final state is the last part of this file: **works in part**, with points 5, 6, 12 and 13 in part. What comes before it are the verdicts of each version as they came.
+The final state is the last part of this file, program dd9f2d7: **works in part**, with points 5, 6 and 13 in part. What comes before it are the verdicts of each version as they came.
 
 # First version, commit fd71241
 
@@ -243,9 +243,9 @@ Seed `letterpress`, 107 tests: 69 send, and all of them fail by the wrong check 
 
 `tenbase_gates` and `tenbase_gates_ring`, Icarus, seed `letterpress`: 2 of 2 tests, 7 of 7 checks.
 
-# Final state: program 7a3bd00 with the sheet of 903cae4, works in part
+# State before correction 4: program 7a3bd00 with the sheet of 903cae4, works in part
 
-There is no correction 4. `tools/core/tenbase.py` is the same file in 7a3bd00, in 903cae4 and here (git blob 963b474). Only the sheet changed: it promises 10 ns now and names the losses from 11 ns on.
+This was written as the final state. Correction 4 came after it, see below. `tools/core/tenbase.py` is the same file in 7a3bd00, in 903cae4 and here (git blob 963b474). Only the sheet changed: it promises 10 ns now and names the losses from 11 ns on.
 
 `tenbase_thousand` got 10 ns as the claim that has to hold, before its run (commit 4184c0d). 11 ns is measured from now on, also in the two fixed cases. This is the limit that the new sheet gives, the verdict on the old one stays above.
 
@@ -270,7 +270,7 @@ Nothing was told that nobody sent.
 
 **The sheet against this verdict.** Its losses at 11, 12 and 13.5 ns, its skew, and its points 5, 6 and 13 in part are what the bench found. One number is narrower than it reads: "longest stop delay 6.85 us" belongs to the 66 hits of the author near the end of a frame. Here the chip stopped up to 7.2 us after a hit in the last 8 us of a frame, and up to 9.6 us after one at its start, where the preamble has to go out first.
 
-## Added after the final state: short signals. Point 13 does not hold for them, and point 12 only in part
+## Added after that state: short signals. Point 13 does not hold for them, and point 12 only in part
 
 Another seed of `tenbase_collision` found a signal of 3.2 us that began 2.69 us after the first edge of the chip and was over inside of its preamble. The whole frame went out, and the host was told a success. The three seeds here did not meet such a case. So "no success for a frame that was hit" **does not hold on 7a3bd00**.
 
@@ -303,3 +303,98 @@ It makes no difference whether the signal begins with a one or a zero.
 **Point 12.** After a frame of somebody else the chip begins about 11.7 us later, also when another signal came in that gap. Of the 707 signals that began in the first 6.4 us of the gap 632 did not put it off (213, 206 and 213), up to 6.4 us long: all that were over by 10.3 us after the frame, but for 10 short ones that began in its first 1.3 us. Those that began later in the gap are told apart (59 to 63 of each seed), because 4.2.3.2.1 lets a station go on there. On a wire that was silent for long, signals of 1.0 to 1.8 us that began 2.3 to 3.4 us before the first edge did not put it off, and none that began less than 1.5 us before it.
 
 **What it means on a real wire.** The shortest piece that a station leaves after a collision is 96 bits, 9.6 us. In `tenbase_hits` signals of 9.6 us and more were always seen, in 2628 frames. What is lost here is shorter than any station by the standard sends, unless a part of its start is lost on the way. The sheet does not make this difference, so the points are in part.
+
+# Correction 4, commit dd9f2d7
+
+Its author changed the sender: it remembers a hit through the bits that are still queued. The sheet names a new try after pieces of 1 to 6.4 us in the preamble, and 502 program words. The receiver and the link program are unchanged, says the author. The bench judged all of it again.
+
+## What changed in the bench, before the runs
+
+1. `tenbase_preamble` came first, as it was for 7a3bd00 (commit 54158de).
+2. `tenbase_unhit` is new (commit e669526): the other way round, a mark that is too old. A frame that nobody hit goes out once and is told as a success, after a frame, a foreign or broken one, a piece of a signal, a link pulse, and after a frame that was hit, hit late, or hit just after its end.
+3. `tenbase_inside` is new (commit 95f3e2b): a link pulse inside of a frame of the chip. No clause of the sheet names it, so it is only measured.
+4. After the first run of `tenbase_preamble`, a new try for a signal that is over just before the first edge is counted apart (commit e669526), as a limit that the sheet names. A new try for any other frame that nobody hit stays a failure.
+5. 502 program words, the number of the new sheet (commit 6c95b3d), before `tenbase_sent` ran.
+
+**Errors of the bench, found with the mistake:** `tenbase_unhit` looked for the whole frame before by its right check sequence. With the mistake there is none, so three cases failed, but for the wrong reason. The first repair (commit eb0a576) looked only at the bytes. It took a part that was hit, and whose jam ended exactly where the frame would have ended, for that frame, and refused 7, 3 and 4 of 480 right frames. The second one (commit 0b053f9) takes the right copy, and a wrong one only if there is no right one. All three cases ran again with three seeds: 1440 of 1440 frames are right, as in the first run. `tenbase_inside` did not say why a frame is wrong (commit 3a2ee21), and ran again with the same result.
+
+## First verdict, exactly as it came
+
+`tenbase_preamble`, three seeds, 18 parts: **13 pass, 5 fail.** No success for a frame that was hit, in any part. The five are "before" with all three seeds (2, 4 and 4 of 992 frames) and "gap" with `core-2` and `core-3` (1 of 528 each), all by the check "the wire and the answer of every frame". Each of these 12 frames met a signal of 0.4 or 0.6 us that began 0.40 to 0.64 us before the first edge and was over 1 to 229 ns before it. The chip sent its preamble and the jam, and tried again. The second try was a success.
+
+The full bench, where these 12 are counted apart:
+
+| | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| Tests that hold | 168 of 176 | 164 of 172 | 166 of 172 |
+| 1 to 4, 7 to 12, 14 to 16, host note | all hold | all hold | all hold |
+| 5, 24 frames at 13.5 ns, two ends of the clock | 24, **22** | 24, **23** | 24, 24 |
+| 6, a frame that nobody sent | 0 | 0 | 0 |
+| 6, cut inside of the last bit, told as good | **90 of 96** | **91 of 96** | **90 of 96** |
+| 6, cut before the last bit, told as good | 0 of 96 | 0 of 96 | 0 of 96 |
+| 13, signals of 1 us or more that met a frame, told as a success | 0 of 2477 | 0 of 2557 | 0 of 2493 |
+| 13, the same for shorter ones of 0.4 us and more | 0 of 285 | 0 of 304 | 0 of 291 |
+| 12, signals that began 1 us or more before the chip and did not put it off | 0 of 1122 | 0 of 1034 | 0 of 1110 |
+| 13, frames that nobody hit, sent once and told as a success | 1440 of 1440 | 1440 of 1440 | 1440 of 1440 |
+| 13, sent again for a signal that was over before the first edge | 2 | 5 | 5 |
+| 13, a new try after every hit, `tenbase_hits` | **2 of 6** | **2 of 6** | **3 of 6** |
+| 13, 65534 only if the frame was hit | **3 of 6** | **3 of 6** | **3 of 6** |
+| 13, the chip stops in time | 6 of 6 tests | 6 of 6 | 6 of 6 |
+| A link pulse of 60, 100 or 200 ns inside of a frame, sent once and a success | 480 of 480 | 480 of 480 | 480 of 480 |
+| Skew of 16.668 ns, lost of 128 at 0 and +100 ppm | 0, 4 | 0, 4 | 0, 7 |
+
+`letterpress` has four tests more, the fixed stop case. The receiver goes on in it with all four hosts, and the same frames are lost as before.
+
+| Lost of 1000, at -100 and +100 ppm | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| 10 ns, what the sheet promises | 0, 0 | 0, 0 | 0, 0 |
+| 11 ns | 0, 0 | **1**, 0 | 0, 0 |
+| 12 ns | 0, 2 | 1, 0 | 0, 3 |
+| 12.5 ns | 3, 7 | 6, 6 | 3, 8 |
+| 13 ns | 10, 31 | 9, 20 | 6, 27 |
+| 13.5 ns, asked | **39, 86** | **27, 93** | **32, 70** |
+
+| The hunt for a stop, lost at -100 and +100 ppm | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| 3000 short frames at 8 and at 11 ns | 0, 0 | 0, 0 | 0, 0 |
+| 3000 short frames at 13.5 ns | 25, 59 | 20, 51 | 28, 58 |
+| 300 long frames at 13 ns, five timings of the host | 6 to 12, 15 to 23 | 5 to 11, 15 to 22 | 6 to 12, 13 to 28 |
+
+The two fixed frames of `tenbase_lost` at 11 ns are still lost at their place, and told 3 ns later. With -200 ppm between the two clocks and 12 ns, `letterpress` lost 1 of 500.
+
+**Late hits** are as before. A hit with up to 0.866 us left gets 65534 and no new try, one with 0.871 us or more left gets a new try. Up to 0.40 us after the end of a frame a signal still gives 65534, 18 frames in each seed.
+
+**The stop after a hit** takes at most 9.5 us near the start of a frame, and at most 7.2 us in its last 8 us.
+
+## The program with the mistake
+
+Seed `letterpress`, 129 tests: 87 send, and all of them fail by the wrong check sequence. 42 only listen: 40 pass, and the two others, `tenbase_heard` at 13.5 ns and +100 ppm and the cut in the last bit, fail as they do without the mistake.
+
+## On the gates
+
+`tenbase_gates` and `tenbase_gates_ring`, Icarus, seed `letterpress`, program dd9f2d7, on the repaired layout: 2 of 2 tests, 7 of 7 checks. The netlist has the sha1 `2f6a56cfd3bdf7e2e747f9b18ccd6eabf52b3afc`. All gate runs of the versions before were on the old netlist, `b3b2afbff64fa299c31cfbe2df8202fcaddeba01`. dd9f2d7 did not run on that one.
+
+# Final state: program dd9f2d7 with its sheet, works in part
+
+| Point | Result with three seeds |
+|---|---|
+| 1 frames sent, 2 end, 3 gap, 4 link pulses | works |
+| 5 a frame is heard | **in part**: 10 ns without a loss in 6000 frames, 11 ns loses 1 of 6000, the 13.5 ns that are asked lose 27 to 39 of 1000 at -100 ppm and 70 to 93 at +100 ppm |
+| 6 told | **in part**: a frame that is cut inside of its last bit is told in 90 or 91 of 96 cases, with the right bytes. All else that is bad is refused |
+| 7 after anything bad, 8 filter, 9 link state | works |
+| 10 together, 11 many, 12 carrier sense | works |
+| 13 collision | **in part**: no hit is told as a success any more. A hit with less than about 0.87 us left, or up to 0.4 us after the end, gets 65534 and no new try |
+| 14 full duplex, 15 bursts, 16 exchanged pair | works |
+
+**A limit for the sheet, not a fault of the program.** Point 12 gives the chip 1000 ns to know of a signal. If one begins inside of them and is over before the first edge, the chip can take it for a hit: it sends the preamble and the jam, and tries once more. This came 12 times in the 4560 frames of "before" and "gap", with signals of 0.4 and 0.6 us that ended up to 0.23 us before the first edge, one more try each. No frame was lost and no answer was wrong. The first verdict above keeps them as failures.
+
+**The sheet against this verdict.** What is missing or too narrow:
+
+1. The new try for a signal that is over just before the first edge is not named.
+2. At 12 ns and +100 ppm the losses are 0 to 3 of 1000, the sheet says 1 to 3.
+3. At 13.5 ns and +100 ppm they are 70 to 93 of 1000, the sheet says 75 to 93.
+4. With 16.668 ns of skew and +100 ppm 4 to 7 of 128 frames are lost, the sheet says 3 to 6.
+5. The 2 of 6000 frames lost at 11 ns are those of 7a3bd00. This program lost 1 of 6000.
+6. 65534 comes for hits with up to 0.866 us left, the sheet says about 0.86. About 0.87 is nearer.
+
+Not tested here: gaps between received frames below 0.5 us, where the sheet says 300 ns.
