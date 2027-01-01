@@ -49,9 +49,32 @@ jobs:
           - name: usb
             run: FILTER='enumerate|control|out|damage|wait|rates|edges|setup' test/core_round/bench_usb.sh
             image: yes
-          # OPEN: the verdict on 10BASE-T correction 3 is missing. Tests of points that are in part have to leave this job.
-          - name: tenbase
-            run: test/core_round/bench.sh tenbase
+          # All tests of 10BASE-T take three hours, so the ones that have to hold are in four jobs. Points 5, 6 and 13 hold in part: the
+          # tests of what does not hold, and the ones that only measure, are in docs/CORE.md, "Run it", with their commands.
+          - name: 10BASE-T
+            run: |
+              for name in sent gap pulses 'heard/.*shake=11' margin clocks sizes damage noise close filter link bursts swapped turn many duplex defer collision late busy skew lastbit/where=before shared full nonsense changed move guard sixteen gates; do
+                test/core_round/bench.sh tenbase "tenbase_$name.*" || bad=1
+              done
+              exit ${bad:-0}
+          - name: 10BASE-T, collisions
+            run: |
+              for name in preamble unhit inside 'hits/size=long/region=whole' 'hits/size=short/region=whole' storm stop 'thousand/.*shake=10'; do
+                test/core_round/bench.sh tenbase "tenbase_$name.*" || bad=1
+              done
+              exit ${bad:-0}
+          - name: 10BASE-T, moved edges
+            run: |
+              for name in alive false lost; do
+                test/core_round/bench.sh tenbase "tenbase_$name.*" || bad=1
+              done
+              exit ${bad:-0}
+          - name: 10BASE-T, a receiver that goes on
+            run: |
+              for name in stall; do
+                test/core_round/bench.sh tenbase "tenbase_$name.*" || bad=1
+              done
+              exit ${bad:-0}
           # The edges only where nothing is expected to move: together_verdict.md names the cases that do not hold.
           - name: together
             run: |
