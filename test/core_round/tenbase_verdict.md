@@ -1,0 +1,126 @@
+# Verdict: 10BASE-T
+
+Program `tools/core/tenbase.py`. Bench `bench_tenbase.py` with `tenbase_model.py`, by the other author. Points are those of `tenbase_scope.md`. "a of b" is checks that hold of checks made. All times are simulated, the clock of the chip is 59.995 MHz. sigrok has no decoder for 10BASE-T: every frame sent is judged by the model here and by `test/standards.py`, which is older than this round.
+
+By mistake the author of the bench saw the first 53 lines of the program, its helpers for the host, before the bench was written. No check is based on them.
+
+# First version, commit fd71241
+
+## First verdict, exactly as it came (seed `letterpress`, bench 9538699)
+
+| Point | Result |
+|---|---|
+| 1 frames sent, 2 end, 3 gap, 4 link pulses | 26 of 26, 3 of 3, 1 of 1, 2 of 2 |
+| 5 a frame is heard | **7 of 8** |
+| 6 told, 7 after anything bad, 8 filter | 9 of 9, 9 of 9, 4 of 4 |
+| 9 link state | 15 of 15 |
+| 10 together, 11 many, 12 carrier sense | 3 of 3, 4 of 4, 3 of 3 |
+| 13 collision | **9 of 12** |
+| 14 full duplex, 15 bursts, 16 exchanged pair | 2 of 2, 8 of 8, 2 of 2 |
+| host note | 1 of 1 |
+
+39 of 42 tests. No error of the bench was found in this run.
+
+* **Point 5**, +100 ppm and edges off by up to 13.5 ns: 23 of 24 frames came. The ninth one, to `8e e7 ca 36 11 bf`, was not told.
+* **Point 13**, a collision near the end. Somebody else begins in the last 5 us: the chip went on to the end of the frame, in one case it stopped 17 bits after the collision began, and no new try came. The host heard success for all 5 of these frames, and for 1 of 5 where the place was random.
+
+## With three seeds
+
+| | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| Tests that hold | 39 of 42 | 42 of 45 | 44 of 45 |
+| 5, 24 frames at 13.5 ns, +100 ppm | **23** | **23** | 24 |
+| 13, a collision at any place, in the last 5 us | **fail, fail** | **fail, fail** | holds, **fails** |
+| Frames lost of 200 at 12.5, 13, 13.5 ns, -100 ppm | 0, 1, 1 | 0, 0, 1 | 0, 1, 3 |
+| the same, +100 ppm | 1, 1, 6 | 3, 2, 9 | 0, 1, 6 |
+| Collisions seen of 8, 7 us before the end and more | 8 | 8 | 8 |
+| 6 us before the end, 5 us and less | 1, 0 | 0, 0 | 2, 0 |
+
+Two tests were added after the first run to measure the last four lines. Are such frames readable at all? A simple loop that follows the mean of the edges reads 3000 of 3000 of them at 13.5 ns, in Python and with exact times. **Works in part**, with points 5 and 13 failing. The gates were not run for this version.
+
+# Correction 1, commit a1f88e8
+
+Its author changed point 13: a collision is seen up to the end of the frame, and the new answer 65534 tells one that comes too late for a new try. The receiver is as before, and the note names +-12 ns as the limit.
+
+## What changed in the bench, before the first run (commits f0d1cb2 and 59f1a5c)
+
+1. `tenbase_hits`: one hit for each frame, at 212 places from 8 us before the end of the last bit to 1 us after it, in the last 1.2 us one in each clock of the chip, and at 80 places anywhere, for short, middle and long frames. The sheet asks for a new try after every hit, so an answer 65534 does not pass.
+2. `tenbase_thousand`: 1000 frames of mixed length at 11, 12, 12.5, 13 and 13.5 ns, at both ends of the clock.
+3. `tenbase_clocks`: 500 frames at 12 ns with 200 ppm between the two clocks. `tenbase_false`: 600 frames, half of them damaged, at 12 and 13.5 ns.
+
+## Errors of the bench, found after that
+
+1. In `tenbase_hits` a long packet lay where the chip writes the frame that hits, and the repeated frame had wrong contents: 83 of 212 and 71 of 80 were refused. The note asks the host to keep this place clear. The packet gets such a place now, and no contents were wrong in any later run.
+2. The script around the first seed was stopped by a time limit in `tenbase_thousand`. The simulator went on, and its result file is whole. The lines for 12.5 and 13 ns were lost and came from a second run.
+
+`tenbase_shared` was added after the first run. No check was made weaker.
+
+## Verdict
+
+| Point | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| 1, 2, 3, 4, 6 to 12, 14, 15, 16 | all hold | all hold | all hold |
+| 5, 24 frames at 11 and 13.5 ns, ends and preambles of all kinds | **7 of 8** | **7 of 8** | 8 of 8 |
+| 5, 1000 frames at 13.5 ns | **0 of 2** | **0 of 2** | **0 of 2** |
+| host note, 1000 frames at 11 and 12 ns | **2 of 4** | **3 of 4** | **2 of 4** |
+| 6, no damaged or false frame is told | holds | holds | holds |
+| 13, one to four collisions in a row | **7 of 8** | 8 of 8 | 8 of 8 |
+| 13, 16 collisions | 3 of 3 | 3 of 3 | 3 of 3 |
+| 13, no success for a frame that was hit | 6 of 6 | 6 of 6 | 6 of 6 |
+| 13, a new try after every hit, `tenbase_hits` | **1 of 6** | **1 of 6** | **1 of 6** |
+| 13, 65534 only if the frame was hit | **3 of 6** | **3 of 6** | **3 of 6** |
+| 13, the chip stops in time, and the wire after it | **2 of 6** | **2 of 6** | **0 of 6** |
+
+`tenbase_hits` has 6 tests, three lengths with two places each. One bad hit of 212 or 80 fails its check.
+
+**Point 5 fails.** At 13.5 ns 2.0 to 7.5 % of the frames are lost. **The 12 ns of the note are not honest**: with 1000 frames at each end of the clock no seed is without a loss.
+
+| Lost of 1000, at -100 and +100 ppm | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| 11 ns | 0, 0 | 0, 0 | 0, 0 |
+| 12 ns, the limit of the note | **1, 2** | **0, 1** | **1, 2** |
+| 12.5 ns | 6, 10 | 1, 6 | 6, 7 |
+| 13 ns | 7, 28 | 15, 28 | 7, 38 |
+| 13.5 ns, asked | **25, 74** | **20, 69** | **32, 75** |
+
+11 ns is the largest step that was tried and lost nothing, in 6000 frames. With 200 ppm between the two clocks 12 ns lost 1 to 3 of 500.
+
+**Point 13 is in part.** Every collision is seen now, and the host never hears success for a frame that was hit. What is not as the sheet asks:
+
+* A hit with less than about 0.87 us left before the end of the last bit is told with 65534, and no new try comes. The sheet asks for one. The note says so.
+* 65534 is told for hits up to 0.40 us after the end of the last bit. The start of idle is over after 0.30 us, so for the last 0.1 us the wire was already silent. In all of these cases, and in the 0.86 us before, the frame itself went out whole with a right check sequence. A host that sends it again sends it twice. The note warns of this.
+* The chip stops 44 to 100 bits after the hit begins. The sheet asks for 32 more, and point 12 gives the chip 1000 ns, 10 bits, to know of a signal. The judge allows 80 in all, as it did before the first run. More than 80 came with 4.5 to 6.5 us left, and else only in the preamble, which is sent to its end first.
+
+**Damaged frames:** none was told as good, in any of these runs.
+
+**All else that the sheet asks for works.**
+
+## A limit of the ring that matters on a shared wire
+
+The note says that frames that are not told are written to the ring as well. `tenbase_shared` lets a packet of the host wait while a frame for somebody else goes by. All 4 pairs of lengths that fit into the 800 words together hold. When they do not fit, the packet is destroyed, its count too, and the chip sends whatever it reads then:
+
+| The packet waits | Goes by | Sent, right would be | Answer, 1024 is success |
+|---|---|---|---|
+| 100 bytes | 1514 bytes | 59, 60 and 3527 us, 90 | 975, 975, 3172 |
+| 400 bytes | 1514 bytes | 16 850, 17 487 and 17 487 us, 330 | 11349, 11747, 11747 |
+| 1000 bytes | 1000 bytes | 59, 60 and 14 155 us, 810 | 525, 525, 9364 |
+| 1514 bytes | 1514 bytes | 59, 10 691 and 17 487 us, 1221 | 268, 268, 11190 |
+
+These are the times and answers with the three seeds, in the order of their size. The host never hears success, but the answers are not in the note, and a signal of up to 17.5 ms blocks the wire for everybody. A host can keep to the rule of the note with a partner that it knows. On a wire with full frames of others only packets of up to 78 bytes are safe. The sheet has no point for it, so it is not counted as a failure.
+
+## Measured
+
+* One hit for each frame, by the time that was left before the end of the last bit, all seeds and lengths together: a new try from 0.868 us on, 65534 from 0.866 us before to 0.399 us after the end, success from 0.403 us after it on. The note says 900 ns, which is right.
+* Frames that wait have a gap of 23.47 us (23.20 with the first version, 9.6 are the least). The chip begins 12.01 us or later after the wire is silent.
+* Link pulses are 100 ns wide and 16.386 ms apart.
+* The carrier output rises at most 752 ns after a signal begins and falls at most 532 ns after it is silent. 1000 are allowed.
+* 10 of 10 frames come with a gap of 1 us between them, 7 to 9 with 0.8 us.
+* In `tenbase_false` 3570 damaged frames were sent, with 12 and 13.5 ns. None was told.
+
+## The program with a mistake
+
+`broken=True` spoils the check sequence of what is sent. Every test that judges the sender fails for this reason. What only listens stays as it is, with the failures of point 5 and of the 12 ns above, and `bench_check.py` tells those.
+
+## On the gates
+
+`tenbase_gates`, Icarus, seed `letterpress`: 1 of 1 test, 3 of 3 checks, in 5 minutes.
