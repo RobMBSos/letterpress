@@ -1,6 +1,96 @@
 # Verdict: UART, SPI controller and I2C controller at once
 
-Programs `tools/core/uart.py` a3ada6e with flow control, `spi.py` f60050e and `i2c.py` bdb0b42. Bench `bench_together.py`, with the plan of `together_host.md`. The judges are those of the three benches, unchanged. All times are simulated, the clock of the chip is 59.995 MHz. The host has a 10 MHz port and starts the next transfer at once.
+**Up to 1 Mbaud all three run at the same time on one chip, with one load, and nothing is lost.** UART in both ways and I2C at 100 or 400 kHz keep 100 % of the speed that they have alone. SPI takes what is left of the port of the host: 97 % of its speed at 115200 baud, 1 MHz and 100 kHz, and about half at 1 Mbaud, 15 MHz and 400 kHz. No edge of SPI or I2C moves by a single clock because of the others.
+
+From 2 Mbaud on the 10 MHz port of the host is too slow for all three. With flow control RTS# then holds the far end back and nothing is lost. Without flow control bytes are lost at 3 Mbaud.
+
+This is the state after UART correction 2. The first verdict, with two faults of the UART, is below as it came.
+
+Bench `bench_together.py`, with the plan of `together_host.md`. The judges are those of the three benches, unchanged. All times are simulated, the clock of the chip is 59.995 MHz. The host has a 10 MHz port and starts the next transfer at once.
+
+# After UART correction 2
+
+Programs `tools/core/uart.py` e6e4e1f, `spi.py` f60050e and `i2c.py` bdb0b42. The host does what the note of the UART says: the order is in data memory, one word goes to the mailbox, and anything may come between the new limit and the word for RTS#. It has no way around a fault any more.
+
+One load: **460 of 512 words** with flow control, **399** with the plain UART.
+
+| Part | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| 1 one load, no word lost, no order refused | all hold | all hold | all hold |
+| 2 all rates, 115200 to 3 Mbaud | 43 of 43 | 43 of 43 | 43 of 43 |
+| 2 limits | 22 of 22 | 22 of 22 | 22 of 22 |
+| 2 slow host | 17 of 17 | 17 of 17 | 17 of 17 |
+| 2 mixed formats, pauses, CTS# | 12 of 12 | 12 of 12 | 12 of 12 |
+| 2 the plain UART, 115200 and 1 Mbaud | 30 of 30 | 30 of 30 | 30 of 30 |
+| 2 first fault: the order at every moment | 10 of 10 | 10 of 10 | 10 of 10 |
+| 2 second fault: a late word for RTS# | 27 of 27 | 27 of 27 | 27 of 27 |
+| 2 a third order is refused, and seen | 12 of 12 | 12 of 12 | 12 of 12 |
+| 3 edges | **184 of 189** | **184 of 189** | **187 of 189** |
+| 4 one changes, two go on | 12 of 12 | **11 of 12** | **11 of 12** |
+| 5 one tape, mistakes, sigrok | 20 of 20, 25 of 25 | 20 of 20, 25 of 25 | 20 of 20, 25 of 25 |
+| 6 gates, both kinds of UART | 10 of 10 | | |
+
+Edges of `letterpress` are from the second run, see the error of the bench below.
+
+## Both faults are gone
+
+* **The order.** The word for a second block came at 48 moments (24 at 115200), from half a frame before the last frame of the first block to one frame after its end, at 115200, 500k, 1M, 2M and 3M baud, with and without flow control. None was wrong.
+* **The late word.** The host wrote the new limit, and ffff came from 20 frames before to 60 frames after the ring was at that limit, at 115200, 1M and 3M baud. The ring never overran, all bytes came, and RTS# went low when there was room.
+* **A third order** is refused as the note says: control word 3 is 2 without flow control, word 62 holds its place plus one with it. The wire does not change, the two before it come, and it comes when it is sent again.
+
+## Each no, and why
+
+1. **The rate, `change` with `core-2` and `core-3`.** Asked 334229 baud, the judge says 326809. Asked 115200, it says 113864. The bits are right: 333770 to 334102 and 115154 to 115191 baud in the frames. With flow control the sender leaves about 0.65 us of silence after a frame, and after some of them 2 to 2.7 us. The judge takes a gap of less than 0.3 bit for none, so it counts the silence as a slow rate. A line may be still for as long as it likes, so this is no fault on the wire. But it is not "without a gap" either, so it stays a no. Before the correction it was about 0.5 us.
+2. **Edges of the UART with flow control.** Three of the noes with `letterpress` and with `core-2`. Frames of a block moved by up to 80 clocks (1.3 us) together, and by up to 72 alone. Before the correction it was 24. The sender serves its own word for RTS# between two frames, and the port decides when that word comes. With RXD still it is 0, and without flow control it is 0.
+3. **Plain UART at 3 Mbaud with SPI at 15 MHz and I2C at 400 kHz.** Two noes with each seed: the ring overran, for example 220 of 485 bytes came. The port of the host can not read the ring in time, and without RTS# nothing holds the far end back. This is the limit of the host, not of the program. Alone it holds at the same rate.
+
+SPI and I2C had no failure in any run.
+
+## The plain UART
+
+Most users will take this one. At 115200 and at 1 Mbaud, with SPI at 1 and 15 MHz and I2C at 100 and 400 kHz, all bytes came both ways, at 100 % of the speed alone. There is no silence between the frames of a block. Between two blocks of a stream there are 1.47 us at 1 Mbaud. For 2 Mbaud and more together with the others use flow control. The plain one was not tried together at 2 Mbaud.
+
+## Speed, all three at once
+
+kB/s on the wires, seed `letterpress`, with flow control. In brackets SPI against SPI alone. Alone: UART out 11.5, 91.3 and 224.2, in 11.5, 99.8 and 234.5. SPI 89.1 at 1 MHz and 226.1 at 15 MHz. I2C 10.6 and 40.5. Together the count begins a little later, because all three start in the same moment. The percentages do not have this.
+
+| UART, SPI, I2C | UART out | UART in | RTS# high | SPI | I2C | port busy |
+|---|---|---|---|---|---|---|
+| 115200, 1 MHz, 100 kHz | 11.2 | 11.5 | 0 % | 82.8 (97 %) | 10.4 | 48 % |
+| 115200, 1 MHz, 400 kHz | 11.2 | 11.5 | 0 % | 75.3 (90 %) | 39.6 | 62 % |
+| 115200, 15 MHz, 100 kHz | 11.2 | 11.5 | 0 % | 213.4 (90 %) | 10.4 | 91 % |
+| 115200, 15 MHz, 400 kHz | 11.2 | 11.5 | 0 % | 176.1 (73 %) | 39.6 | 91 % |
+| 1 Mbaud, 1 MHz, 100 kHz | 88.7 | 99.8 | 0 % | 73.5 (88 %) | 10.2 | 72 % |
+| 1 Mbaud, 1 MHz, 400 kHz | 88.7 | 99.8 | 0 % | 64.0 (79 %) | 38.9 | 80 % |
+| 1 Mbaud, 15 MHz, 100 kHz | 88.7 | 99.8 | 0 % | 149.4 (65 %) | 10.2 | 98 % |
+| 1 Mbaud, 15 MHz, 400 kHz | 88.7 | 99.8 | 0 % | 112.1 (52 %) | 38.9 | 98 % |
+| 3 Mbaud, 1 MHz, 100 kHz | 186.5 | 197.7 | 34 % | 51.7 (64 %) | 9.9 | 98 % |
+| 3 Mbaud, 1 MHz, 400 kHz | 182.5 | 184.7 | 39 % | 37.3 (55 %) | 34.0 | 100 % |
+| 3 Mbaud, 15 MHz, 100 kHz | 192.0 | 208.0 | 31 % | 64.0 (28 %) | 9.9 | 100 % |
+| 3 Mbaud, 15 MHz, 400 kHz | 166.7 | 182.0 | 40 % | 58.7 (27 %) | 34.6 | 100 % |
+
+**The strict rule of the bench still says no everywhere:** each of the three needs at most 1 % more time than alone. Up to 1 Mbaud UART and I2C hold it, and SPI misses it at every rate that was tried. The clock of a controller may rest, so nothing is lost by it. At 2 Mbaud with SPI at 1 MHz and I2C at 400 kHz RTS# was high for 17 % of the time.
+
+## On the gates
+
+`test/gate_level_netlist.v` with Icarus: 10 of 10, once with flow control and once without. 24 characters out and 40 in at 3 Mbaud, two selects at 15 MHz and 11 events of I2C at 400 kHz.
+
+## Error of the bench, found after its first run on this UART
+
+With `letterpress` the first run had 168 of 189 in edges and 7 of 10 in the order at every moment. The new check for silence in the blocks of the plain UART took the block size of the streams, and these tests send blocks of 24 and 6 frames. So the pause between two blocks counted as silence in one. With this corrected the order holds 10 of 10. The edges gave 184 of 189, and the overrun above, which the wrong check had hidden, is two of these. All other parts of `letterpress` are from the first run.
+
+Later two lines were added that only measure: the rate in the frames with the silence after them, and why a user stopped. The cases with a no ran again with them, with the same noes.
+
+## Not done
+
+* The plain UART at 2 Mbaud next to the others.
+* I2C at 1 MHz, a second controller on the bus and a target that stretches, while the others work. SPI and I2C as targets next to the others.
+* A stop in the middle of a block, a select or a list.
+* A real host. This one needs no time to think. With 2 us after each transfer SPI at 15 MHz had 10 to 15 % less, and UART in and I2C nearly the same.
+
+# Before: the first verdict, with UART a3ada6e
+
+Programs `tools/core/uart.py` a3ada6e with flow control, `spi.py` f60050e and `i2c.py` bdb0b42. The bench of this part is the one of commit 27d6d4b. `PAIR` and its tests are gone since then, because the order of two words is gone.
 
 ## In short
 
@@ -108,10 +198,3 @@ Each no in 2 and 4 is the rate that is said above. Those in 3 are explained belo
 ## On the gates
 
 `test/gate_level_netlist.v` with Icarus, the host as the notes say: 5 of 5, in 7 minutes. 24 characters out and 40 in at 3 Mbaud, two selects at 15 MHz, 11 events of I2C at 400 kHz, all in 646 us.
-
-## Not done
-
-* UART without flow control (55 and 79 words). Then the sender has no silence between frames.
-* I2C at 1 MHz, a second controller on the bus and a target that stretches, while the others work. SPI and I2C as targets next to the others.
-* A stop in the middle of a block, a select or a list.
-* A real host. This one needs no time to think. With 2 us after each transfer SPI at 15 MHz had 10 to 15 % less, and UART in and I2C nearly the same.

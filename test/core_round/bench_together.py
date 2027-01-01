@@ -386,7 +386,7 @@ class Uart(User, Port):
             if steps > 2:
                 got.append(steps * 1e12 / (edge - start))
             if last is not None:
-                silence.append((start - last) / US - self.frame / US)
+                silence.append((start - last - (n + self.form.stop) * self.bit) / US)
             last = start
         close = sorted(gap for gap in silence if gap < 3)
         if got and close:
