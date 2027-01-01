@@ -33,5 +33,9 @@ tools/box.sh "cd test && export SEED='${SEED:-letterpress}' WRONG=$WRONG LONG=$L
     done
     grep -v "^ok" "$root/sigrok.log"
   fi
+  exit ${bad:-0}
 } 2>&1 | tee "$root/verdict.txt"
+[ "${PIPESTATUS[0]}" = 0 ] || exit 1                     # what bench_check.py and sigrok say
+# the judges that refuse what has the mistake are an AssertionError, and only that one may be there
+[ "$WRONG" = yes ] && { ! grep -v "AssertionError" "$root/verdict.txt" | grep -qE "NOT|WRONG|Error"; exit; }
 [ -z "$(grep -E "NOT|WRONG|Error" "$root/verdict.txt")" ]
