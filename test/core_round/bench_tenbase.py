@@ -264,8 +264,8 @@ async def tenbase_sent(dut, part):
             station.well(1)
             same(station.frames()[-1].body, body)
     if part == 0:
-        with point("note: 345 program words with the loader"):
-            same(station.chip.top, 345)
+        with point("note: 363 program words with the loader"):
+            same(station.chip.top, 363)
     point.end()
 
 
@@ -376,20 +376,75 @@ async def tenbase_margin(dut, ppm):
     assert out[0][1] > 0, "nothing is heard at all"
 
 
+def mixed(rng):
+    """A length: most are short, some are long."""
+    return rng.choice((rng.randrange(60, 200), rng.randrange(60, 200), rng.randrange(60, 200), rng.randrange(200, 600), rng.randrange(200, 600), rng.randrange(600, 1515)))
+
+
+async def stream(station, rng, count, ppm, shake, spoiled=0.0):
+    """`count` frames of mixed length, in parts. Gives (good ones sent, good ones lost, told and never sent as good)."""
+    good = lost = false = 0
+    for _ in range(0, count, 50):
+        bodies, before = [content(rng, mixed(rng), rng.choice((station.own, EVERYBODY))) for _ in range(50)], len(station.told)
+        spoils = {k: rng.choice(SPOILS) for k in range(50) if rng.random() < spoiled}
+        end = station.talk(schedule(rng, bodies, ps() + 5 * US, gap=30 * US, options=loose(rng, ppm, shake * NS), spoils=spoils))
+        await station.serve(end + 1500 * US)
+        want, got = [model.filled(body) for k, body in enumerate(bodies) if k not in spoils], [told.data for told in station.told[before:]]
+        place = came = 0
+        for data in got:                                   # in their order, and none twice
+            if data in want[place:]:
+                place, came = want.index(data, place) + 1, came + 1
+            else:
+                false += 1
+        good, lost = good + len(want), lost + len(want) - came
+        station.said, station.told = station.said[-1:], []
+    return good, lost, false
+
+
 @cocotb.test()
-@cocotb.parametrize(ppm=[-100, 100])
-async def tenbase_loss(dut, ppm):
-    """Added after the first run: how many of 200 frames are lost near the end of the tolerance. No test fails here."""
-    rng, out = draw(f"loss {ppm}"), []
+@cocotb.parametrize(ppm=[-100, 100], shake=[11, 12, 12.5, 13, 13.5])
+async def tenbase_thousand(dut, ppm, shake):
+    """Added for correction 1: 1000 frames of mixed length at one place of the tolerance. The note promises 12 ns, the sheet asks for 13.5."""
+    point, rng = Points(dut), draw(f"thousand {ppm} {shake}")
     station = Station(dut, rng)
     await station.open()
-    for shake in (12.5, 13, 13.5):
-        bodies, before = [content(rng, rng.randrange(60, 200), station.own) for _ in range(200)], len(station.told)
-        end = station.talk(schedule(rng, bodies, ps() + 5 * US, gap=30 * US, options=loose(rng, ppm, shake * NS)))
-        await station.serve(end + 500 * US)
-        got = {told.data for told in station.told[before:]}
-        out.append((shake, sum(model.filled(body) not in got for body in bodies)))
-    dut._log.info(f"MEASURED at {ppm:+d} ppm, as (ns that an edge is off at most, frames of 200 that were lost): {out}")
+    good, lost, false = await stream(station, rng, 1000, ppm, shake)
+    dut._log.info(f"MEASURED at {ppm:+d} ppm and {shake} ns: {lost} of {good} frames lost, {false} told that nobody sent")
+    with point(f"6 nothing false in 1000 frames at {ppm:+d} ppm and {shake} ns"):
+        same(false, 0)
+    with point(f"{'note:' if shake <= 12 else '5'} 1000 frames at {ppm:+d} ppm and {shake} ns", soft=shake in (12.5, 13)):
+        need(not lost, f"{lost} of {good} are lost")
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(ppm=[-280, 120])
+async def tenbase_clocks(dut, ppm):
+    """Added for correction 1: the simulated chip is 80 ppm slow. With these far ends the two clocks are 200 ppm apart, as far as they
+    can be when both are 100 ppm off. 12 ns, 500 frames."""
+    point, rng = Points(dut), draw(f"clocks {ppm}")
+    station = Station(dut, rng)
+    await station.open()
+    good, lost, false = await stream(station, rng, 500, ppm, 12)
+    with point(f"6 nothing false at 12 ns and {ppm + 80:+d} ppm between the clocks"):
+        same(false, 0)
+    with point(f"beyond: 500 frames at 12 ns and {ppm + 80:+d} ppm between the clocks", soft=True):
+        need(not lost, f"{lost} of {good} are lost")
+    point.end()
+
+
+@cocotb.test()
+@cocotb.parametrize(ppm=[-100, 100], shake=[12, 13.5])
+async def tenbase_false(dut, ppm, shake):
+    """Added for correction 1: 600 frames near the end of the tolerance, half of them with a fault. None of these is ever told."""
+    point, rng = Points(dut), draw(f"false {ppm} {shake}")
+    station = Station(dut, rng)
+    await station.open()
+    good, lost, false = await stream(station, rng, 600, ppm, shake, spoiled=0.5)
+    dut._log.info(f"MEASURED at {ppm:+d} ppm and {shake} ns, with {600 - good} damaged ones between them: {lost} of {good} good frames lost, {false} false ones told")
+    with point(f"6 none of {600 - good} damaged frames is told at {ppm:+d} ppm and {shake} ns"):
+        same(false, 0)
+    point.end()
 
 
 @cocotb.test()
@@ -870,6 +925,78 @@ async def tenbase_late(dut):
         out.append((before, seen))
     await host.stop()
     dut._log.info(f"MEASURED as (us from the start of the collision to the end of the frame, of 8 collisions the chip saw): {out}")
+
+
+LATE = 65534                                               # the answer of correction 1 to a hit that was seen too late
+
+
+@cocotb.test()
+@cocotb.parametrize(size=["short", "middle", "long"], region=["tail", "whole"])
+async def tenbase_hits(dut, size, region):
+    """Added for correction 1: one hit for each frame. tail: at every place of the last 8 us, and until 1 us after it, whole: anywhere.
+    The signal that hits is a frame or the shortest piece that a station leaves after a collision, 96 bits."""
+    point, rng, title = Points(dut), draw(f"hits {size} {region}"), f"{size} frames, {region}"
+    station = Station(dut, rng)
+    await station.open()
+    low, high = {"short": (14, 62), "middle": (150, 400), "long": (1400, 1515)}[size]
+    clock, real = 16.668 * NS, BIT * 1.00008               # the clock of the chip, and its bit
+    if region == "tail":
+        places = [(8 - 0.1 * k - 0.1 * rng.random()) * US for k in range(80)] + [(k + rng.random()) * clock for k in range(-60, 72)]
+    else:
+        places = [None] * 80
+    rng.shuffle(places)
+    host, seen, wrong, sent_to_us = Host(station), [], [], []
+    for place in places:
+        body, since, count, said = content(rng, rng.randrange(low, high)), ps(), len(station.replies), len(station.said)
+        length = (8 + max(60, len(body)) + 4) * 8 * real
+        station.send(body)
+        start = await begins(station, since)
+        await until(start + (length - place if place is not None else rng.uniform(0.2 * US, length)))
+        other = content(rng, 60 + rng.randrange(20), rng.choice((station.own, EVERYBODY)))
+        if rng.random() < 0.5:
+            sent_to_us.append(model.filled(other))
+            other = model.wave(other, ps() + 1, rng=rng)
+        else:
+            other = model.signal([1, 0] * 32 + [rng.randrange(2) for _ in range(32)], ps() + 1, idle=300 * NS)
+        await station.say(other)
+        while len(station.replies) == count:
+            need(ps() < since + 30 * MS, "no completion")
+            await Timer(5, "us")
+        while station.td.trace[-1][1] or ps() - station.td.trace[-1][0] < US:
+            await Timer(1, "us")
+        reply, hit = station.replies[-1], other[0][0]
+        good = reply.word == reply.at + 1 + (reply.size + 1) // 2
+        parts = [part for part in model.bursts([step for step in station.td.trace[1:] if step[0] >= since]) if len(part) > 2]
+        left = (model.halves(parts[0])[2] if len(parts) == 1 else start + length) - hit
+        what = "again" if good and len(parts) > 1 else "success" if good else "late" if reply.word == LATE and len(parts) == 1 else f"{reply.word} after {len(parts)} tries"
+        seen.append((left / US, what))
+        try:
+            same(model.read_frame(parts[-1]).body, bytes(body) + bytes(max(0, 60 - len(body))))      # also a late one went out whole
+            if what == "again":
+                model.collisions([(since - 1, 0)] + [step for part in parts for step in part], [(since - 1, 0), *station.said[said:]])
+            need(what in ("again", "success", "late"), what)
+        except AssertionError as why:
+            wrong.append(f"{left / US:+.3f} us left, {what}: {str(why)[:100]}")
+        station.td.trace = station.td.trace[-1:]           # the host has nothing to send, so the wire is silent here but for a link pulse
+        await Timer(20, "us")
+    await host.stop()
+    await station.serve(ps() + 300 * US)
+    groups = {what: [left for left, this in seen if this == what] for what in ("again", "late", "success")}
+    dut._log.info(f"MEASURED {title}: " + ", ".join(f"{len(all_of)} {what} with {min(all_of):+.3f} to {max(all_of):+.3f} us left" for what, all_of in groups.items() if all_of))
+    with point(f"13 {title}: the wire and the answer of every hit"):
+        need(not wrong, f"{len(wrong)} of {len(seen)} are wrong: {wrong[:3]}")
+    with point(f"13 {title}: no success for a frame that was hit"):
+        silent = sorted(left for left in groups["success"] if left > 0)
+        need(not silent, f"{len(silent)}, with {[round(left, 3) for left in silent[:8]]} us left")
+    with point(f"13 {title}: no late collision for a frame that was over, with its start of idle"):
+        early = sorted(left for left in groups["late"] if left < -0.301)
+        need(not early, f"{len(early)}, with {[round(left, 3) for left in early[:8]]} us left")
+    with point(f"13 {title}: a new try after every hit, as the sheet asks"):
+        told = sorted(left for left in groups["late"] if left > 0)
+        need(not told, f"{len(told)} hits were told and not repeated, with {told[0] if told else 0:.3f} to {told[-1] if told else 0:.3f} us left")
+    with point(f"6 {title}: only whole frames of somebody are told"):
+        need(all(told.data in sent_to_us for told in station.told), "a frame is told that nobody sent")
+    point.end()
 
 
 @cocotb.test()
