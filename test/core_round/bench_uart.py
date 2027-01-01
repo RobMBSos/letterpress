@@ -1075,12 +1075,14 @@ async def uart_quiet(dut, part):
             await port.open(form, baud, flow=True)
             values = some(rng, form, 24)
             asked = form.stop != 1.5                       # point 6 is for 1 stop bit. 2 hold as well, 1.5 are measured in uart_half
+            frames = None
+            with point(f"3 with flow control, {name(form)} at {baud} baud, 24 bytes, sent"):
+                frames = port.sent(await port.duplex([values], []))
+                need(len(frames) == len(values), f"{len(frames)} frames came")
             with point(f"{'6' if asked else 'beyond:'} with flow control, {name(form)} at {baud} baud", soft=not asked):
-                heard = await port.duplex([values], [])
-                frames = port.sent(heard)
+                need(frames, "the wire could not be read")
                 silence = max(model.gaps(frames, baud))
                 most = max(most, (round(silence, 3), name(form), baud))
-                need(len(frames) == len(values), f"{len(frames)} frames came")
                 need(silence < 1, f"{silence:.2f} bits of silence between two frames of a block")
     dut._log.info(f"MEASURED with flow control, part {part}: the longest silence is {most[0]} bits, {most[1]} at {most[2]} baud")
     point.end()
