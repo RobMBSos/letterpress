@@ -347,8 +347,8 @@ async def tenbase_sent(dut, part):
             station.well(1)
             same(station.frames()[-1].body, body)
     if part == 0:
-        with point("note: 501 program words with the loader"):
-            same(station.chip.top, 501)
+        with point("note: 502 program words with the loader"):
+            same(station.chip.top, 502)
     point.end()
 
 
