@@ -89,7 +89,7 @@ class Station:
 
     async def look(self):
         """One turn of the host note: the ring, the state of the link, the mailbox of the sender."""
-        chip = self.chip
+        chip, begin = self.chip, ps()
         count = (await chip.read(DATA, 202))[0]
         self.most_waiting = max(self.most_waiting, count - self.seq & 0xFFFF)
         while self.seq != count:
@@ -104,6 +104,7 @@ class Station:
                     self.head = FIRST
             self.seq = self.seq + 1 & 0xFFFF
             self.told.append(Told(ps(), b"".join(word.to_bytes(2, "little") for word in words)[:n]))
+        self.read_up_to = begin                            # all that was told before is read
         up = (await chip.read(DATA, 192))[0]
         if not self.link or self.link[-1][1] != bool(up):
             self.link.append((ps(), bool(up)))
@@ -119,6 +120,7 @@ class Station:
                 await chip.write(DATA, at, words)
             await self.fire((at, size, None))
 
+    read_up_to = 0
     ahead = 1                                              # frames that the host has handed over at once
 
     def packet(self, body, at=None):
@@ -127,6 +129,12 @@ class Station:
             size = 1 + (len(body) + 1) // 2
             at = self.head - size if self.head - size >= FIRST else END - size
         return at, len(body), program.packet(bytes(body))
+
+    async def caught_up(self):
+        """While a Host runs: until it has read all that came in up to now."""
+        now = ps() + 40 * US
+        while self.read_up_to < now:
+            await Timer(1, "us")
 
     def clear(self, body, spare=42):
         """A place that stays clear of `spare` words of what may come in while the packet waits, as the host note asks, or None. What
@@ -957,14 +965,15 @@ async def tenbase_hits(dut, size, region):
     for place in places:
         body, since, count, said = content(rng, rng.randrange(low, high)), ps(), len(station.replies), len(station.said)
         length = (8 + max(60, len(body)) + 4) * 8 * real
+        await station.caught_up()
         while station.clear(body) is None:                 # a long one has a place only when the head is near the start of the ring. A
             words = (FIRST + rng.randrange(min(20, END - FIRST - 42 - (len(body) + 1) // 2)) - station.head) % (END - FIRST)      # frame from the far end moves the head there
             words = words if words in range(32, 760) else 400      # 42 words are the longest frame that hits here
             mover = content(rng, 2 * words - 4, station.own)
             sent_to_us.append(model.filled(mover))
             await station.say(model.wave(mover, ps() + 1, rng=rng))
-            await Timer(150, "us")
-            since, count, said = ps(), len(station.replies), len(station.said)
+            await station.caught_up()
+        since, count, said = ps(), len(station.replies), len(station.said)
         station.send(body, station.clear(body))
         start = await begins(station, since)
         await until(start + (length - place if place is not None else rng.uniform(0.2 * US, length)))
@@ -1021,30 +1030,40 @@ async def tenbase_hits(dut, size, region):
 
 
 @cocotb.test()
-async def tenbase_shared(dut):
+@cocotb.parametrize(sizes=[(78, 1514), (400, 1190), (1000, 590), (1514, 76), (100, 1514), (400, 1514), (1000, 1000), (1514, 1514)])
+async def tenbase_shared(dut, sizes):
     """Added after the first run with correction 1: a packet waits while a frame for somebody else goes by, as on a shared wire. The note
-    says that also this one is written to the ring, so both have to fit. beyond: they do not fit."""
-    point, rng = Points(dut), draw("shared")
+    says that also this one is written to the ring, so both have to fit. beyond: they do not fit, and the test tells what is sent then."""
+    point, (own, foreign) = Points(dut), sizes
+    rng = draw(f"shared {own} {foreign}")
     station = Station(dut, rng)
     await station.open()
-    for own, foreign in ((78, 1514), (400, 1190), (1000, 590), (1514, 76), (100, 1514), (400, 1514), (1000, 1000), (1514, 1514)):
-        fits = 1 + (own + 1) // 2 + (foreign + 5) // 2 <= END - FIRST
-        with point(f"{'note:' if fits else 'beyond:'} {own} bytes wait while {foreign} bytes for somebody else go by", soft=not fits):
-            for _ in range(2):
-                need(station.head == FIRST, "something was told")
-                body, since = content(rng, own), ps()
-                packet = await station.prepare(body, END - 1 - (own + 1) // 2)
-                end = station.talk([model.wave(content(rng, foreign, b"\x02" + rng.randbytes(5)), ps() + US, rng=rng)])
-                await until(since + 10 * US if since + 10 * US > ps() else ps() + 10 * US)
-                await station.fire(packet)
-                await station.serve(end + 60 * US + (own + 30) * 8 * BIT)
-                await station.finish()
-                station.well(1)
-                parts = [part for part in model.bursts([step for step in station.td.trace[1:] if step[0] >= since]) if len(part) > 2]
-                need(len(parts) == 1, f"{len(parts)} frames are sent")
-                need(parts[0][0][0] >= end, "it does not wait")
-                need(model.read_frame(parts[0]).body == model.filled(body)[:-4],
-                     "the host hears success, but the frame went out with wrong contents and a right check sequence")
+    fits = 1 + (own + 1) // 2 + (foreign + 5) // 2 <= END - FIRST
+    with point(f"{'note:' if fits else 'beyond:'} {own} bytes wait while {foreign} bytes for somebody else go by", soft=not fits):
+        for _ in range(2):
+            need(station.head == FIRST, "something was told")
+            body, since, count = content(rng, own), ps(), len(station.replies)
+            packet = await station.prepare(body, END - 1 - (own + 1) // 2)
+            end = station.talk([model.wave(content(rng, foreign, b"\x02" + rng.randbytes(5)), ps() + 2 * US, rng=rng)])
+            await Timer(5, "us")
+            await station.fire(packet)
+            while len(station.replies) == count and ps() < end + 70 * MS:
+                await station.look()
+                await Timer(20, "us")
+            await Timer(20, "us")
+            steps = [step for step in station.td.trace[1:] if step[0] >= since]
+            first = next((when for when, level in steps if level == -1), None)
+            last, word = (steps[-1][0] if steps else 0), (station.replies[-1].word if len(station.replies) > count else "nothing")
+            if not fits:
+                dut._log.info(f"MEASURED {own} bytes wait while {foreign} bytes go by: " + ("nothing is sent" if first is None else
+                              f"{'still sending after' if steps[-1][1] else 'sent for'} {((ps() if steps[-1][1] else last) - first) / US:.0f} us")
+                              + f", {(own + 12) * 0.8:.0f} are right, and the host gets {word}, {packet[0] + 1 + (own + 1) // 2} is success")  # fmt: skip
+            station.well(1)
+            parts = [part for part in model.bursts(steps) if len(part) > 2]
+            need(len(parts) == 1, f"{len(parts)} frames are sent")
+            need(parts[0][0][0] >= end, "it does not wait")
+            need(model.read_frame(parts[0]).body == model.filled(body)[:-4],
+                 "the host hears success, but the frame went out with wrong contents and a right check sequence")  # fmt: skip
     point.end()
 
 
