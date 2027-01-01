@@ -35,7 +35,7 @@ async def delay(ps):
     await Timer(round(ps), "ps")
 
 
-async def start(dut, sense=True, broken=False):
+async def start(dut, sense=True, broken=False, calm=None):
     dut.spi.value = 4
     dut.pull.value = 255
     dut.ext_oe.value = dut.ext_o.value = 0
@@ -45,7 +45,10 @@ async def start(dut, sense=True, broken=False):
     sizes = []
     for i, source in enumerate((eth.transmit(sense), eth.receive(), eth.monitor(), eth.link())):
         sizes.append(await chip.load(i, source))
-    await chip.write(DATA, 0, eth.config(OWN, GROUP, broken=broken))
+    page = eth.config(OWN, GROUP, broken=broken)
+    if calm is not None:
+        page[64+58] = int(calm) << 8 | 3
+    await chip.write(DATA, 0, page)
     await chip.run(15)
     await delay(30 * US)
     print("Station words", sizes, "including loader", chip.top)
@@ -461,3 +464,78 @@ async def turnaround(dut):
         assert await chip.read(DATA, 202) == [1]
         await fetch(chip, 224, 0, rx)
     print("9.6 us TX to RX, corrupt polynomial refused")
+
+
+@cocotb.test()
+async def jitter_sweep(dut):
+    """Count losses at one clock offset. Verify each delivered byte and FCS."""
+    chip = await start(dut, calm=os.getenv("CALM"))
+    await link_by_frame(dut, chip)
+    ppm = int(os.getenv("PPM", "100"))
+    jitter = float(os.getenv("JITTER", "13.5"))
+    count = int(os.getenv("COUNT", "1000"))
+    rng = random.Random(SEED)
+    head, seq = 224, 0
+    for i in range(count):
+        size = 1514 if i % 100 == 99 else 60 + i % 15
+        frame = make(rng, size, (OWN, BROADCAST, GROUP)[i % 3])
+        await signal(dut, frame, ppm, jitter, i % 6, (250, 300, 450)[i % 3])
+        published = (await chip.read(DATA, 202))[0]
+        if published == seq + 1:
+            head = await fetch(chip, head, seq, frame)
+            seq = published
+        else:
+            assert published == seq
+            # This is scratch after rejection. A second lock inside
+            # the damaged frame can already have overwritten it.
+            expected = eth.words(body(frame))
+            n = min(len(expected), 1024-head)
+            got = await chip.read(DATA, head, n)
+            if n < len(expected):
+                got += await chip.read(DATA, 224, len(expected)-n)
+            matched = next((k for k, v in enumerate(expected) if got[k] != v), len(expected))
+            print("Dropped", i, size, "matched words", matched, "of", len(expected), flush=True)
+        if i % 100 == 99 or i+1 == count:
+            print("Jitter", jitter, "ppm", ppm, "verified", seq, "of", i+1, flush=True)
+    assert seq == count
+
+
+@cocotb.test()
+async def collision_tail(dut):
+    """Sweep a new carrier up to the last ns of FCS. Never report false success."""
+    chip = await start(dut)
+    await link_by_frame(dut, chip)
+    rng = random.Random(SEED)
+    for size in (17, 61, 200):
+        tx = make(rng, size)
+        await chip.write(DATA, 700, eth.packet(tx))
+        for remain in (7500, 6000, 5000, 3000, 1500, 1000, 900, 800, 700, 500, 300, 100, 50, 20, 1):
+            trace = []
+            capture = cocotb.start_soon(observe(dut, trace))
+            await chip.write(DATA, 62, [2])
+            await chip.send(0, 700)
+            while not trace[-1][1]:
+                await dut.uo_out.value_change
+                await ReadOnly()
+            end = trace[1][0] + (max(size, 60)+12) * 8 * 6 * 16668
+            await delay(end - remain*1000 - now())
+            await signal(dut, make(rng, 60), damage="cut")
+            reply = await chip.receive(0)
+            capture.cancel()
+            seen = list(frames(trace))
+            collisions = (await chip.read(DATA, 60))[0]
+            print("Late", size, remain, "ns before end", reply, collisions, len(seen), flush=True)
+            assert collisions == 1
+            if reply == 65534:
+                assert remain < 1000
+                first, = seen
+                assert ethernet_frame(first) == tx.ljust(60, b'\x00')
+            else:
+                assert reply == 701 + (size+1)//2
+                first, retry = seen
+                assert ethernet_frame(retry) == tx.ljust(60, b'\x00')
+                assert retry[0][0] - first[-1][0] + 300 >= 9600
+                for i in range(64):
+                    sample = first[-1][0] - 300 - (63.5-i)*50
+                    level = next(s for t, s in reversed(first) if t <= sample)
+                    assert level == (-1, 1, 1, -1)[i % 4]
