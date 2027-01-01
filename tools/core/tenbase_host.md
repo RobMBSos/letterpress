@@ -28,10 +28,9 @@ before reading it. All addresses are 16-bit words, first octet low.
 
 ## Split and link
 
-Keep one split for as many packets as you like. RX uses [224,A) with
-one guard word. TX uses [A,1024). Default A=1024 is RX only. A=224 is
-TX only. A=264 fits maximum TX plus one short RX. A=984 fits maximum
-RX plus one short TX. Two full-length frames cannot fit together.
+RX uses [224,A) with one guard word. TX uses [A,1024). A=1024 (default)
+is RX only, A=224 TX only. A=264 fits maximum TX plus one short RX.
+A=984 fits maximum RX plus one short TX. Two full frames cannot fit.
 
 DATA[192] is 1 for link up, 0 for down. Two positive pulses 7 to 25 ms
 apart or a valid frame bring it up. The establishing frame is discarded.
@@ -49,9 +48,8 @@ below 1024. The chip adds padding to 60, preamble, SFD and FCS.
 Hold until `reply = await chip.receive(0, tries=200000)`. Success gives
 B+1+ceil(count/2), no link 0, bad packet or address 65533, late hit 65534,
 16 collisions 65535. A full reply mailbox stalls replies and idle pulses.
-Deferral through two link pulses ends the order with 65532. The buffer
-is yours again. No frame bits went out on that attempt. Earlier attempts
-may have collided. A queued order proceeds. Resubmit when clear.
+Deferral through two link pulses gives 65532. The buffer is free and the
+queue advances. Only earlier attempts could have sent bits or collided.
 
 In half duplex DATA[60] counts collisions and DATA[63] holds backoff in
 51.2 us slots (mask up to 1023). TX remembers a hit through queued bits,
@@ -82,19 +80,21 @@ and write the new A to DATA[187] last. Frames may drop during the change.
 ## RTL limits
 
 Three clocks per half bit, 300 ns positive at idle, 100 ns link pulses
-every 16.386 ms. Queued TX gap 25.34 us, TX to RX 9.6 us, RX gaps down to 300 ns.
+every 16.386 ms. Queued TX gap 25.34 us, TX to RX 9.6 us. The crossed
+bench received 10/10 frames at 500 ns gaps. Our own test reached 300 ns.
 Point 13 partial. Jam ended up to 9.6 us after a hit during preamble
 and 7.2 us after one in the last 8 us. Fragments of 1 to 6.4 us in the
-preamble gave retry. In a 175-byte test, hits from about 0.86 us before
-FCS end to 0.40 us after gave 65534. Later hits left success intact.
-Point 6 partial. RX accepted all 256 cuts halfway through the last FCS
-bit. All bytes and FCS matched.
+preamble gave retry. Hits from about 0.87 us before FCS end to 0.40 us
+after gave 65534 in a 175-byte test. Noise shorter than 1 us starting
+less than 1 us before the first TX edge can end before that edge yet
+cause one jam and retry. A targeted test saw 12/4560, no frames lost.
+Point 6 partial. RX accepted 256/256 cuts halfway through the last FCS bit.
 At nominal rate 0, 8 and 12 ns skew lost 0/128. At 16.668 ns the crossed
-bench lost 0/128 (another run 1/128) at nominal and 3 to 6/128 at +100 ppm.
+bench lost 0/128 (another run 1/128) at nominal and 3 to 7/128 at +100 ppm.
 Point 5 partial. ±10 ns was the largest jitter step with no loss in 6000
-mixed frames (3000 each at ±100 ppm, three seeds). At ±11 ns the crossed
-bench lost 2/6000 mixed frames and 0/18000 short ones. Both letters tied at
-distance 4, above the limit of 3. A 3 ns shift saved both frames.
-Per 1000 mixed frames at −100 and +100 ppm respectively, losses ranged
-from 0 to 1 and 1 to 3 at ±12 ns, and 25 to 39 and 75 to 93 at ±13.5 ns.
+mixed frames (3000 each at ±100 ppm, three seeds). At ±11 ns, losses
+were 2/6000 on 7a3bd00, 1/6000 on dd9f2d7 and 0/4000 in repeat runs.
+Both original losses recur at the same clock phases. Short frames lost 0/18000.
+Losses per 1000 mixed frames at ±12 ns were 0–1 at −100 ppm and 0–3 at
++100 ppm. At ±13.5 ns they were 19–39 at −100 ppm and 70–93 at +100 ppm.
 SYNC has 8.27 us after lock. RX renews a 6.4 us watchdog.
