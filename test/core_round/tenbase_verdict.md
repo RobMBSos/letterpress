@@ -4,7 +4,7 @@ Program `tools/core/tenbase.py`. Bench `bench_tenbase.py` with `tenbase_model.py
 
 By mistake the author of the bench saw the first 53 lines of the program, its helpers for the host, before the bench was written. No check is based on them.
 
-The final state is the last part of this file: **works in part**, with points 5, 6 and 13 in part. What comes before it are the verdicts of each version as they came.
+The final state is the last part of this file: **works in part**, with points 5, 6, 12 and 13 in part. What comes before it are the verdicts of each version as they came.
 
 # First version, commit fd71241
 
@@ -231,7 +231,7 @@ Both were given to the author, with the pins and the transfers of the host, and 
 
 With 200 ppm between the two clocks and 12 ns, `letterpress` lost 1 of 500 at each end, `core-2` and `core-3` none.
 
-**Point 13, works in part.** `tenbase_hits` hits 876 frames in each seed. Those with 0.87 us or more left are followed by a new try. Hits with less left get 65534 and no new try, a silent success was never told. 18 frames in each seed were already over and were hit 0.30 to 0.40 us later, in their start of idle: they get 65534 too.
+**Point 13, works in part.** `tenbase_hits` hits 876 frames in each seed. Those with 0.87 us or more left are followed by a new try. Hits with less left get 65534 and no new try, a silent success was never told. (The signals that hit were 9.6 us or longer. Shorter ones came later, see the end.) 18 frames in each seed were already over and were hit 0.30 to 0.40 us later, in their start of idle: they get 65534 too.
 
 **Point 6, works in part.** The first half of the last bit already says what it is, so the bytes that are told are right. The sheet asks that such a frame is refused.
 
@@ -261,10 +261,45 @@ Nothing was told that nobody sent.
 | 5 a frame is heard | **in part**: 10 ns without a loss in 6000 frames, 11 ns loses 2 of 6000, the 13.5 ns that are asked lose 25 to 39 of 1000 at -100 ppm and 75 to 93 at +100 ppm |
 | 6 told | **in part**: a frame that is cut inside of its last bit is told in 90 of 96 cases, with the right bytes. All else that is bad is refused |
 | 7 after anything bad, 8 filter, 9 link state | works |
-| 10 together, 11 many, 12 carrier sense | works |
-| 13 collision | **in part**: a hit with less than about 0.87 us left, or up to 0.4 us after the end, gets 65534 and no new try. Earlier ones work |
+| 10 together, 11 many | works |
+| 12 carrier sense | **in part**, corrected below: the chip waits for a frame, but not for every short signal |
+| 13 collision | **in part**, corrected below: a short signal can hit a frame, and the host is told a success. A hit with less than about 0.87 us left, or up to 0.4 us after the end, gets 65534 and no new try. Earlier ones of 9.6 us or more work |
 | 14 full duplex, 15 bursts, 16 exchanged pair | works |
 
 **Why 11 ns stays as it is.** The chip takes three samples in each half bit. The author played the two lost frames and found one edge in each that falls 77 ps and 23 ps beside a sample. The samples of that bit are then equally far from a zero and from a one, and the program takes it for the end of the frame. This is the finding of the author, the bench did not look into the program. It agrees with what the bench measured from outside: both frames are lost only in a place of the clock that is about 0.1 and 0.3 ns wide, and told at all others that were tried. It is a limit of this way to sample, so the sheet names it.
 
 **The sheet against this verdict.** Its losses at 11, 12 and 13.5 ns, its skew, and its points 5, 6 and 13 in part are what the bench found. One number is narrower than it reads: "longest stop delay 6.85 us" belongs to the 66 hits of the author near the end of a frame. Here the chip stopped up to 7.2 us after a hit in the last 8 us of a frame, and up to 9.6 us after one at its start, where the preamble has to go out first.
+
+## Added after the final state: short signals. Point 13 does not hold for them, and point 12 only in part
+
+Another seed of `tenbase_collision` found a signal of 3.2 us that began 2.69 us after the first edge of the chip and was over inside of its preamble. The whole frame went out, and the host was told a success. The three seeds here did not meet such a case. So "no success for a frame that was hit" **does not hold on 7a3bd00**.
+
+`tenbase_preamble` was written for it and committed before its first run (commit 54158de). One signal 1010... of 0.4 to 6.4 us meets each frame: inside of the preamble, just before the first edge, in the gap after a frame of somebody else, and behind the preamble. Point 12 gives the chip 1000 ns to know of a signal, so the checks ask for signals of 1 us and more. An ideal station passes all parts, and one that does not look during its preamble, or looks too slowly, is refused.
+
+**First verdict, as it came:** no part passes with any seed. In all of them the wire and the answers are right apart from the points below, and nothing is told that nobody sent.
+
+| Signals that met the chip for 1 us or more and ended in a success | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| begin 0.2 to 2.2 us after the first edge | **81 of 560** | **83 of 560** | **81 of 560** |
+| 2.2 to 4.2 us | **139 of 560** | **135 of 560** | **137 of 560** |
+| 4.2 to 6.3 us | **43 of 588** | **43 of 588** | **42 of 588** |
+| about 3 us before it to 0.2 us after it | **144 of 383** | **187 of 472** | **153 of 390** |
+| in the gap | **26 of 71** | **27 of 73** | **26 of 72** |
+| behind the preamble | **17 of 532** | **30 of 526** | **36 of 539** |
+
+**What is lost,** all three seeds together:
+
+| The signal begins, from the first edge | Lost | Seen |
+|---|---|---|
+| -1.5 to 1.9 us | when it is over before 2.9 us. The longest had 4.4 us | all that last beyond 2.92 us |
+| 1.9 to 2.6 us | none | all |
+| 2.7 to 5.0 us | when it is over before 6.1 us. The longest had 3.4 us | all that last beyond 6.12 us |
+| 5.1 to 5.8 us | none | all |
+| 5.9 to 6.3 us | up to 1.8 us long | from 2.0 us on |
+| behind the preamble | 77 of 230 with 1.0 to 1.6 us, and up to 2.8 us in the last 4 us of a frame | all from 3.0 us on |
+
+It makes no difference whether the signal begins with a one or a zero.
+
+**Point 12.** After a frame of somebody else the chip begins about 11.7 us later, also when another signal came in that gap. Of the 707 signals that began in the first 6.4 us of the gap 632 did not put it off (213, 206 and 213), up to 6.4 us long: all that were over by 10.3 us after the frame, but for 10 short ones that began in its first 1.3 us. Those that began later in the gap are told apart (59 to 63 of each seed), because 4.2.3.2.1 lets a station go on there. On a wire that was silent for long, signals of 1.0 to 1.8 us that began 2.3 to 3.4 us before the first edge did not put it off, and none that began less than 1.5 us before it.
+
+**What it means on a real wire.** The shortest piece that a station leaves after a collision is 96 bits, 9.6 us. In `tenbase_hits` signals of 9.6 us and more were always seen, in 2628 frames. What is lost here is shorter than any station by the standard sends, unless a part of its start is lost on the way. The sheet does not make this difference, so the points are in part.
