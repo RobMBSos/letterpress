@@ -4,6 +4,8 @@ Program `tools/core/tenbase.py`. Bench `bench_tenbase.py` with `tenbase_model.py
 
 By mistake the author of the bench saw the first 53 lines of the program, its helpers for the host, before the bench was written. No check is based on them.
 
+The final state is the last part of this file: **works in part**, with points 5, 6 and 13 in part. What comes before it are the verdicts of each version as they came.
+
 # First version, commit fd71241
 
 ## First verdict, exactly as it came (seed `letterpress`, bench 9538699)
@@ -240,3 +242,29 @@ Seed `letterpress`, 107 tests: 69 send, and all of them fail by the wrong check 
 ## On the gates
 
 `tenbase_gates` and `tenbase_gates_ring`, Icarus, seed `letterpress`: 2 of 2 tests, 7 of 7 checks.
+
+# Final state: program 7a3bd00 with the sheet of 903cae4, works in part
+
+There is no correction 4. `tools/core/tenbase.py` is the same file in 7a3bd00, in 903cae4 and here (git blob 963b474). Only the sheet changed: it promises 10 ns now and names the losses from 11 ns on.
+
+`tenbase_thousand` got 10 ns as the claim that has to hold, before its run (commit 4184c0d). 11 ns is measured from now on, also in the two fixed cases. This is the limit that the new sheet gives, the verdict on the old one stays above.
+
+| Lost of 1000 at 10 ns, at -100 and +100 ppm | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| First run, the only one | 0, 0 | 0, 0 | 0, 0 |
+
+Nothing was told that nobody sent.
+
+| Point | Result with three seeds |
+|---|---|
+| 1 frames sent, 2 end, 3 gap, 4 link pulses | works |
+| 5 a frame is heard | **in part**: 10 ns without a loss in 6000 frames, 11 ns loses 2 of 6000, the 13.5 ns that are asked lose 25 to 39 of 1000 at -100 ppm and 75 to 93 at +100 ppm |
+| 6 told | **in part**: a frame that is cut inside of its last bit is told in 90 of 96 cases, with the right bytes. All else that is bad is refused |
+| 7 after anything bad, 8 filter, 9 link state | works |
+| 10 together, 11 many, 12 carrier sense | works |
+| 13 collision | **in part**: a hit with less than about 0.87 us left, or up to 0.4 us after the end, gets 65534 and no new try. Earlier ones work |
+| 14 full duplex, 15 bursts, 16 exchanged pair | works |
+
+**Why 11 ns stays as it is.** The chip takes three samples in each half bit. The author played the two lost frames and found one edge in each that falls 77 ps and 23 ps beside a sample. The samples of that bit are then equally far from a zero and from a one, and the program takes it for the end of the frame. This is the finding of the author, the bench did not look into the program. It agrees with what the bench measured from outside: both frames are lost only in a place of the clock that is about 0.1 and 0.3 ns wide, and told at all others that were tried. It is a limit of this way to sample, so the sheet names it.
+
+**The sheet against this verdict.** Its losses at 11, 12 and 13.5 ns, its skew, and its points 5, 6 and 13 in part are what the bench found. One number is narrower than it reads: "longest stop delay 6.85 us" belongs to the 66 hits of the author near the end of a frame. Here the chip stopped up to 7.2 us after a hit in the last 8 us of a frame, and up to 9.6 us after one at its start, where the preamble has to go out first.
