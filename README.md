@@ -73,15 +73,19 @@ The programmer's manual is [docs/ISA.md](docs/ISA.md).
 
 ## Programs
 
-| Protocol | Roles | Words of program |
-|---|---|---|
-| UART | send, receive | 16, 19 |
-| SPI, modes 0 to 3 | controller, target | 26, 26 or 27 |
-| I2C, 400 kHz, clock stretching | controller, target | 37, 48 |
-| USB low speed | host, device | 65, 75 |
-| 10BASE-T | send, receive | 35, 55 |
+| Protocol | What the program does | Words of program | Verdict |
+|---|---|---|---|
+| UART, 300 baud to 3 Mbaud | Both directions at once, all 75 formats, errors, breaks, flow control | 58 + 79, with flow control 108 + 90 | **OPEN** |
+| SPI, modes 0 to 3 | Controller up to 15 MHz with three selects. Target up to 4 MHz. A small flash memory at 500 kHz | 135, 39 to 77, 207 | holds |
+| I2C | Controller up to 1 MHz, also with a second controller. Target with 256 registers up to 400 kHz | 120, 67 | holds |
+| USB low speed | Device with control transfers and reports, or the host for one | 293, 319 | holds |
+| 10BASE-T | Station with address filter, link pulses, collisions, half or full duplex | 356 | **OPEN** |
 
-Each count includes the 10 words that load the alphabet, which the programs on one chip share. These programs are in [tools/programs.py](tools/programs.py).
+"Holds" means every point of a sheet that was written from the standard before the program, judged by another AI model than the author of the program, in simulation. [docs/CORE.md](docs/CORE.md) has the limits, and what failed at first. The programs are in [tools/core](tools/core), each with a note for the host. They share a loader of 7 words.
+
+UART, SPI controller and I2C controller fit in one load and run at the same time, up to 1 Mbaud without a loss. 10BASE-T needs all four threads.
+
+[tools/programs.py](tools/programs.py) holds the first, small programs for the same five, 16 to 75 words each. They do one case of each protocol and are good to read. The pictures and the first tests use them.
 
 ## Learned after the layout was finished
 
@@ -161,6 +165,7 @@ The short version is below. [docs/VERIFICATION.md](docs/VERIFICATION.md) has the
 - **Proofs.** No program in one thread can change what another thread does, or when. The matcher always reports the nearest letter. An abort lets go of the wires on the next clock. These hold for every program and every alphabet, not only for the ones we tried.
 - **Decoders that are not ours.** The sigrok decoders that engineers use on real logic analysers read the wires of the chip in 19 protocols, and print what the tests asked for in 110 of 110 readings. They found a late CAN acknowledge that our own nodes had accepted.
 - **A sealed round.** A public random number that did not exist when the files were published draws 256 line codes that nobody chose. The chip says and hears each one with the same two programs. It passed 256 of 256. [docs/SEALED.md](docs/SEALED.md) has the rules, and `tools/sealed.sh "any words"` draws your own.
+- **The five main protocols, crossed.** One AI model wrote the sheet and the bench, the other one the program. The first verdicts stay published, also the bad ones. [docs/CORE.md](docs/CORE.md) has them all.
 - **A public draw.** The same idea with protocols that people use. Of ten that a public random number drew, five work and five work in part. The judge of each one was written first, by another AI model than the program. [docs/DRAWN.md](docs/DRAWN.md) has the pool, the rules and the result.
 - **The same pins, twice.** `tools/five.sh` needs only Node and Python and takes less than a minute. A seed draws an alphabet, the chip says and hears bytes on clean and on damaged wires and sends a 10BASE-T frame, and the model gets the same pins. With 40 seeds they agree on 71 million clocks, 199,478 letters and every word. The 33 bytes that damage turned into other valid bytes are printed, wire by wire.
 - **Better ears, same gates.** After the layout was finished we improved only the words loaded into the chip. On bad wires, with line codes that nobody chose, it now loses 63 of 9,000 good frames, before 1,056. One wrong frame was reported as good, before none. [The test and its limits](docs/VERIFICATION.md#drawn-codes-on-bad-wires).
@@ -179,6 +184,7 @@ tools/judge.sh                 # every test, then the sigrok decoders read the w
 tools/more_a.sh                # six of the twelve later protocols
 SEEDS=5 tools/more_b.sh        # the other six
 tools/more_mistakes.sh         # the same tests with wrong programs, each one has to be noticed
+test/core_round/bench.sh uart  # a complete program. docs/CORE.md has the others
 tools/drawn_astra.sh           # five of the ten drawn protocols
 tools/drawn_opus.sh lpc        # one of the other five
 tools/sealed.sh "any words" 50  # protocols drawn from your seed, said and heard
@@ -197,6 +203,8 @@ The architecture, the RTL, the model, the tests and this text were written with 
 Later GPT-6.3 Astra (through Codex), Claude Opus 5.6 and Gemini 4 Neon each wrote an improvement of `tools/teach.py`, ranked on seeds they had not seen. Gemini's was the best and is the one published here.
 
 The twelve protocols in `tools/more` were crossed. GPT-6.3 Astra wrote the judges for S/PDIF, HDMI-CEC, MDIO, LIN, NEC and DShot600 from the standards, and Claude Opus 5.6 wrote the programs. For MIL-STD-1553, ARINC 429, DMX512, DALI, Modbus and USB Power Delivery it was the other way round. The judges came first and the author of a program could not change them. Each model also wrote the test bench around its own programs. One judge was changed after that, the one for HDMI-CEC: the author of the program reported a doubt, and the author of the judge decided it.
+
+The complete programs for the five main protocols were crossed too. Claude Opus 5.6 wrote I2C and USB, and GPT-6.3 Astra UART, SPI and 10BASE-T. The other model wrote the sheet, the model of the far end and the bench.
 
 The ten drawn protocols were crossed in the same way, five programs each. There the author of the judge also wrote the test bench, and the author of a program saw only a sheet of what it has to do.
 

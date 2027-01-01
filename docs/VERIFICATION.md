@@ -338,6 +338,23 @@ The layout run ends with 2,199 slew warnings and 12 load warnings in the slow co
 - **Slow edges.** 2,198 of them break the limit of 0.8 ns that we set in `src/config.json`. The cells themselves allow 2.5 ns. The median is 0.91 ns and the worst 1.80 ns.
 - **The memories.** 12 or 13 of their outputs, depending on the corner, drive up to 0.116 pF, and the tables of the memory library end at 0.064 pF. One input gets an edge of 0.69 ns where 0.60 is allowed. Outside its tables the timing tool extrapolates, so these times are less sure than all others. The worst slack of these outputs is 4.1 ns at 60 MHz.
 
+## The five main protocols, complete
+
+`tools/core` holds complete programs for UART, SPI, I2C, USB low speed and 10BASE-T. [CORE.md](CORE.md) has what each one does, its first and last verdict and its limits. Here is only how they are checked.
+
+- **A sheet and a model first.** The sheet says from the standard what has to hold. The model of the far end makes and reads signals. Both are older than the program.
+- **The bench by the same author.** It uses a program only as its host note says. It was committed before its first run, and the first verdict stays in the file of the bench.
+- **Three seeds** on the Verilog, and a short part on the gates of the layout.
+- **sigrok** reads the pins for all but 10BASE-T, for which it has no decoder.
+- **Programs with a mistake** have to be refused.
+- **Three at once.** UART, SPI and I2C run together, and each is judged by its own judge. A program with a mistake is refused, and the other two still hold.
+
+**OPEN: the verdicts on UART correction 2 and on 10BASE-T correction 1.**
+
+These tests found faults that the small tests could not see. Two in the flow control of the UART came out only when three protocols shared the port of the host. The judges had errors too. All are named in the files of the benches.
+
+GitHub runs them with one seed in `core.yaml`.
+
 ## What is not covered
 
 - **Nothing here has run on a chip.** No protocol, old or new, has run on a real board or with a real device. An FPGA board with the design or the finished chip could show that. Neither has been tried.
@@ -357,5 +374,6 @@ The layout run ends with 2,199 slew warnings and 12 load warnings in the slow co
 - The same pins, twice: the chip there is the RTL in Verilator, not the gates, and the wires are damaged by a program, not by a cable.
 - The eight memories take a write at once. A real memory is silent for some milliseconds after one. The run with wrong programs is on the model, not on the gates.
 - Hearing letters of one tick with a tick on every clock: the chip and the model differ, see above. The manual rules the case out.
-- 10BASE-T receives in one direction for each voice. There are no link pulses and no collision handling.
+- The small 10BASE-T program in `tools/programs.py` has no link pulses and no collision handling. The complete one has both, with the limits in [CORE.md](CORE.md#10base-t).
+- The complete programs: no other set than UART, SPI and I2C controllers was tried at the same time, and no real host.
 - The voltage drop is not measured. The connection of the power is. OpenROAD finds every shape of VGND connected, and no shape of VPWR left alone. It stops at VPWR with 18 marks, nine for each memory, where a stripe joins the two supply pins of the memory, `VDD!` and `VDDARRAY!`. Both belong to VPWR. The official memory example stops in the same place. LVS has no differences. The metrics file of the flow says 116 marks: it counts them before the stripes over the memories are drawn, and never again. The 52 overlaps that Magic counts lie at the same places, and the memory example has 28 of them.

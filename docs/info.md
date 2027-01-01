@@ -27,13 +27,23 @@ To see what the chip does before you have one, open [robmbsos.github.io/letterpr
 
 A first check without any wires: read control word 12. The answer is `4c50` hex.
 
-A second check with one wire: join P8 out (`uo[2]`) to P8 in (`ui[3]`), load the UART sender in thread 0 and the UART receiver in thread 1, and send bytes to the mailbox of thread 0. They come back in the mailbox of thread 1.
+**What to load first: the UART of `tools/core/uart.py`.** It needs one wire, from P8 out (`uo[2]`) to P8 in (`ui[3]`).
 
-`tools/programs.py` holds working programs for UART, SPI controller and target in the four modes, I2C controller and target, a USB low speed host and device, and 10BASE-T in both directions. `tools/taught.py` adds CAN, JTAG, SWD, 1-Wire, a PS/2 host, LED strips, a recorder of a wire and eight I2C memories in one program, all written after the layout was finished. `tools/more/` adds S/PDIF, HDMI-CEC, MDIO, LIN, NEC infrared, DShot600, MIL-STD-1553B, ARINC 429, DMX512, DALI, Modbus RTU and USB Power Delivery, each with a note of what it leaves out. `tools/drawn/` has programs for ten protocols that a public random number chose, of which five work and five work in part, see [DRAWN.md](DRAWN.md). `test/` runs all of them.
+1. Write the two pages that `uart.config(115200)` gives to data words 0 to 127.
+2. Load `uart.sender()` in thread 0 with its page at 0, and `uart.receiver()` in thread 1 with its page at 64 and its ring at 256. Set both run bits and wait 50 us.
+3. Write the characters to data word 512 and after, each as `uart.frame(value)`. Write the two words of `uart.order(512, count)` to data word 768.
+4. Send 768 to the mailbox of thread 0. The answer is the address after the last character.
+5. Data word 125 counts what came in. The characters are in the ring from 256 on, and `uart.received(word)` reads them.
+
+[uart_host.md](../tools/core/uart_host.md) has the same steps with code, and the other formats and rates. This was tried in simulation only.
+
+Then one of the others. Each has a note for the host in `tools/core`: SPI controller and target, I2C controller and target, a USB low speed device or host, and a 10BASE-T station (**OPEN: its verdict**). UART, SPI and I2C controllers fit together in one load. [CORE.md](CORE.md) says what each one can do and what it can not.
+
+`tools/programs.py` holds small examples for the same five protocols, good to read first. `tools/taught.py` adds CAN, JTAG, SWD, 1-Wire, a PS/2 host, LED strips, a recorder of a wire and eight I2C memories in one program, all written after the layout was finished. `tools/more/` adds S/PDIF, HDMI-CEC, MDIO, LIN, NEC infrared, DShot600, MIL-STD-1553B, ARINC 429, DMX512, DALI, Modbus RTU and USB Power Delivery, each with a note of what it leaves out. `tools/drawn/` has programs for ten protocols that a public random number chose, of which five work and five work in part, see [DRAWN.md](DRAWN.md). `test/` runs all of them.
 
 ## External hardware
 
-- UART and SPI: none, 3.3 V levels.
+- UART and SPI: none, 3.3 V levels. A pull-up on each select keeps a target quiet while the chip has no program.
 - I2C: pull-up resistors on both wires.
 - USB low speed: series resistors, and the 1.5 kilohm pull-up on D- when the chip is the device.
 - CAN: a transceiver.

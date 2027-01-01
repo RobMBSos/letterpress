@@ -22,7 +22,7 @@ Time on the wire is cut into **ticks**, the smallest step of a drawing. A **lett
 
 A bit of 10BASE-T lasts 100 ns, six ticks of one clock each. A 0 is `111000` on one wire and `000111` on the other. A 1 is the opposite. Our receiver compares only the four ticks around the middle of each wire, eight in all, and 0 and 1 differ in every one of them. So three may be wrong, and the nearest letter is still the right one. A wire that stands still agrees with half of either letter, so it is wrong in four. That is over the limit, so the chip knows that the frame has ended.
 
-The receiver has these commands at its centre:
+The receiver of our small example has these commands at its centre, and the complete one differs only in reading 16 bits at a time:
 
 ```
 hunt 3 1        ; lock on either bit, at most one wrong tick
@@ -40,19 +40,21 @@ The table turns bits into letters and back. USB, for example, adds a zero after 
 
 ![The letters of the five protocols](alphabets.svg)
 
-Each role takes one thread and one voice. The speeds are the ones we tested.
+The speeds are the highest ones we tested.
 
-| Protocol | Roles | Speed | Words of program | Not in these programs |
-|---|---|---|---|---|
-| UART | send, receive | 115,200 baud | 16, 19 | parity, other lengths than 8 bits |
-| SPI, 4 modes | controller, target | 2.5 MHz; target 4 MHz in modes 0 and 2, 1.6 in 1 and 3 | 26, 26 or 27 | other lengths than 32 bits |
-| I2C | controller, target | 400 kHz | 37, 48 | writing, a second controller |
-| USB low speed | host, device | 1.5 Mb/s | 65, 75 | everything but one IN transaction |
-| 10BASE-T | send, receive | 10 Mb/s | 35, 55 | link pulses, collisions |
+| Protocol | Roles | Speed | Words of program | First verdict | Now | Limits |
+|---|---|---|---|---|---|---|
+| UART | both directions at once | 3 Mbaud | 58 + 79, with flow control 108 + 90 | in part | **OPEN** | a short silence after each frame with flow control |
+| SPI, 4 modes | controller, target, small flash | 15 MHz, 4 MHz, 500 kHz | 135, 39 to 77, 207 | flash in part | holds | no dual or quad mode |
+| I2C | controller, target | 1 MHz, 400 kHz | 120, 67 | one goal in part | holds | mean clock up to 13 % lower |
+| USB low speed | device, host | 1.5 Mb/s | 293, 319 | holds | holds | one role at a time, no hubs, no suspend |
+| 10BASE-T | station | 10 Mb/s | 356 | **OPEN** | **OPEN** | takes all four threads |
+
+One AI model wrote from each standard what has to hold, and the test. Another one wrote the program. The first verdicts stay public, also the bad ones. [All of them, with the limits](CORE.md).
 
 SPI has four wires and a voice only two. As controller, the voice says clock and data and hears the answer, and the thread moves the select pin. As target, the clock wire makes the ticks and select ends the transfer.
 
-The test `four_protocols` runs all but SPI at once, between two chips with different clocks. It also passes on the gates of the layout, and so do the SPI tests.
+UART, SPI and I2C fit in one load. **Up to 1 Mbaud all three run at the same time and nothing is lost.** SPI then gets what the port of the host has left, about half its speed in the worst case. Above that the port is too slow, and the UART needs flow control.
 
 ## The layout
 
@@ -117,7 +119,8 @@ A test shares the blind spots of its author. This table says who judged what.
 
 | What | On the Verilog | On the gates of the layout | Judge |
 |---|---|---|---|
-| The first five, and six later protocols | 32 tests | the same 32 | our devices, written from the standards, and a second model of the chip |
+| The first five, complete | three seeds | a short part | written by another AI model than the program, and sigrok for all but 10BASE-T. **OPEN for two** |
+| Small programs for the first five, and six later protocols | 32 tests | the same 32 | our devices, written from the standards, and a second model of the chip |
 | Twelve later protocols | all | most in a shorter test | written by another AI model than the program |
 | Ten drawn protocols | all, five only in part | much shorter | the same |
 | 256 drawn codes, 256 unknown wires | all | not run | written without knowing the chip |
