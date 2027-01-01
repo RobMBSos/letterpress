@@ -153,3 +153,89 @@ All 19 lists of tests fail as they should, for the reason that TXD is turned ove
 What it does now: if the starts come more than 1 % too late, the edges inside the same frames have to show that a bit is at most 1 % too long, and their rate is given. If those frames have too few edges to show it, it stays a failure. Starts that come more than 1 % too early stay a failure in any case. The silence is its own number, `gaps()`. The limit of 1 %, the place of each edge and the earliest start of the next frame are as before. `check_models_opus.py` has a test for both sides: 0.26 bit of silence passes, bits that are 1.3 % too long or too short are refused with and without silence.
 
 No result above changes: each of them passed with the stricter reading.
+
+# Correction 2, commit e6e4e1f
+
+An order to the sender is one word now, the place of [address, count] in the data memory. One is active, one waits, one more is refused and the host sees it. Before, an order was two words, and the count could be lost when it came at the end of a block.
+
+## What changed in the bench, before the first run (commit 92a6ef0)
+
+1. The host gives the orders of the new note.
+2. New `uart_orders`: a second order, a third one, and a wake by CTS#, each at 640 phases of the last frame of a block, plain and with flow control, at 1 and 3 Mbaud. The judge reads the wire: no wrong, lost or doubled byte, and a refused order is never sent.
+3. New `uart_credit`: the limit of the receiver and FFFFh written far apart, at all phases around the full ring, also while a block is sent.
+4. New `uart_starts`: from start to start at 3 Mbaud, and it asks point 6 with flow control, which no test did before.
+5. `uart_gates_flow` has an order, a third one and a wake at the end of a block.
+6. 4.5 Mbaud is beyond the note now, which ends at 3 Mbaud. It is measured as before.
+
+## First run, exactly as it came (seed `letterpress`)
+
+| Test | Result |
+|---|---|
+| `uart_orders` | 10 of 10 tests |
+| `uart_credit` | **2 of 4**, an error of the bench, entry 1 below |
+| `uart_starts`, point 6 with flow control | **5 of 6** |
+| all others | all hold |
+
+## Errors of the bench, found after that
+
+1. In `uart_credit` with a block being sent the far end ran out of bytes, so RTS# was low and nothing came. It gets new ones in time now, and 4 of 4 hold.
+2. `uart_pace`, a new test that only measures, had 60 frames for each rate. In 5N1 that is too few for the judge to tell silence from slow bits, so it refused them. It has 240 there now. `uart_half` had the same error.
+3. `uart_quiet`, also new, asked point 6 of 1.5 stop bits too. The sheet asks it "with 1 stop bit". 1.5 is measured and no longer a check, 2 still is.
+
+No check that was there before was made weaker.
+
+## Verdict
+
+| Point | `letterpress` | `core-2` | `core-3` |
+|---|---|---|---|
+| 1, 2, 3, 5, 7 to 12, 14, 15, host note | all hold | all hold | all hold |
+| 4 tolerance, limits, long, between the rates | 442 of 442 | 442 of 442 | 442 of 442 |
+| 6 plain | holds | holds | holds |
+| 6 orders at the end of a block | 10 of 10 | 10 of 10 | 10 of 10 |
+| 6 with flow control up to 1.3 Mbaud | 200 of 200 | 200 of 200 | 200 of 200 |
+| 6 with flow control at 3 Mbaud | **2.00 bits of silence** | **2.00 bits** | **2.00 bits** |
+| 15 limit and FFFFh far apart | 4 of 4 | 4 of 4 | 4 of 4 |
+| 13 sigrok | 843 of 843 | 844 of 844 | 844 of 844 |
+| 6 long, `LONG=yes` | 6 of 6 | not run | not run |
+
+**Point 6 holds for the plain UART at every rate, and in part with flow control.** The sheet allows less than one bit between the frames of a block. With flow control this holds up to 1.3 Mbaud. Above it every byte is right, and none is lost or doubled, but the sender is slower than the wire.
+
+**All else that the sheet asks for works**, up to 3 Mbaud.
+
+## Measured
+
+From start to start at 3 Mbaud, 8N1, in bits, the same with all seeds:
+
+| | in a block | from block to block, the next order in time |
+|---|---|---|
+| plain | 10.00 | 14.40 |
+| with flow control | 12.00 | 18.00 |
+
+The longest silence between two frames of a block with flow control, in bits (`uart_pace`, steps of 50 kbaud from 1 to 2 Mbaud, the same with all seeds):
+
+| Baud | 8N1 | 5N1 | 9O1 |
+|---|---|---|---|
+| 115 200 | 0.08 | 0.07 | 0.07 |
+| 500 000 | 0.33 | 0.37 | 0.33 |
+| 1 000 000 | 0.67 | 0.67 | 0.67 |
+| 1 300 000 | 0.92 | 0.89 | 0.83 |
+| 1 350 000 | 0.98 | **1.01** | 0.96 |
+| 1 400 000 | **1.01** | 0.93 | 0.88 |
+| 2 000 000 | **1.47** | **1.40** | **1.33** |
+| 3 000 000 | **2.00** | **2.00** | **2.00** |
+
+* **The limit for flow control without gaps is 1.3 Mbaud with 1 or 2 stop bits.** All 50 of these formats were tried there, at 1.25 Mbaud and at two random rates from 0.9 to 1.3 Mbaud with each seed. The longest silence was 0.97 bits.
+* With 1.5 stop bits the silence depends much on the rate. Of 180 random rates from 300 kbaud to 1 Mbaud the lowest with one bit or more is 842 460 baud, 1.04 bits. Near 3 Mbaud it is up to 2.20 bits. The sheet has no limit for it.
+* Plain the silence is at most 0.04 bits with 1 stop bit, and with 1.5 stop bits at most 0.98 (1 273 869 baud).
+* A third order was refused in 180 to 290 of 640 phases plain, and in 348 to 384 with flow control. The host saw each of them, and none of them was sent.
+* The sentence of the host note "The single-word order restores gapless TX" is true for the plain UART only. With flow control it needs the limit above.
+* The tolerance of the far end and the time that the wire has to be high after an error are as with correction 1, or better by up to 0.05 bits.
+* Above 3 Mbaud, with 3/16 of a bit: 4.5 Mbaud held all, 5 Mbaud fails with a fast far end.
+
+## The program with a mistake
+
+All tests that judge the sender fail, because TXD is turned over. `bench_check.py` also names 13 checks of the receiver at 5 Mbaud and above as "not as it should be". They are outside of the sheet, and the good program fails at these rates too.
+
+## On the gates
+
+`uart_gates.*`, Icarus, seed `letterpress`: 2 of 2 tests, 17 of 17 checks, in 9 minutes, with an order, a third one and a wake at the end of a block.
