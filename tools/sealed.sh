@@ -4,7 +4,7 @@
 #   tools/sealed.sh <seed> [count] [make variables]     any text is a seed, 20 protocols if not given
 #   tools/sealed.sh drand:<round> [count]               the seed is that round of the public drand beacon
 #
-# The report goes to test/sealed/.
+# The report goes to test/sealed/. It ends with an error if a test fails, or if none ran.
 cd "$(dirname "$0")/.." && mkdir -p build
 seed=${1:-rehearsal}
 if [[ $seed == drand:* ]]; then
@@ -18,4 +18,7 @@ if [[ $seed == drand:* ]]; then
   echo "seed: $seed"
 fi
 tools/box.sh "cd test && SIM=${SIM:-verilator} timeout ${LIMIT:-3000} make COCOTB_TEST_MODULES=sealed COCOTB_RESULTS_FILE=sealed.xml SEALED='$seed' COUNT=${2:-20} ${*:3} 2>&1" > build/sealed.log 2>&1
+status=$?
+grep -q "PASS=[1-9]" build/sealed.log || [ $status != 0 ] || status=1      # make says nothing if no test ran
 grep -E "^%Error|Assertion|Error:|WRONG|sealed round|\*\* TESTS" build/sealed.log | cut -c1-600
+exit $status
