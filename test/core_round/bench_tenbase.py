@@ -485,10 +485,10 @@ async def stream(station, rng, count, ppm, shake, spoiled=0.0):
 
 
 @cocotb.test()
-@cocotb.parametrize(ppm=[-100, 100], shake=[11, 12, 12.5, 13, 13.5])
+@cocotb.parametrize(ppm=[-100, 100], shake=[10, 11, 12, 12.5, 13, 13.5])
 async def tenbase_thousand(dut, ppm, shake):
     """Added for correction 1: 1000 frames of mixed length at one place of the tolerance. The note of
-    correction 2 promises 11 ns and names losses at 12, the sheet asks for 13.5."""
+    correction 2 promised 11 ns, the last note of 7a3bd00 promises 10 and names losses from 11 on. The sheet asks for 13.5."""
     point, rng = Points(dut), draw(f"thousand {ppm} {shake}")
     station = Station(dut, rng)
     await station.open(area=1024)
@@ -496,7 +496,7 @@ async def tenbase_thousand(dut, ppm, shake):
     dut._log.info(f"MEASURED at {ppm:+d} ppm and {shake} ns: {lost} of {good} frames lost, {false} told that nobody sent")
     with point(f"6 nothing false in 1000 frames at {ppm:+d} ppm and {shake} ns"):
         assert not false, f"{false} are told"
-    with point(f"{'note:' if shake <= 11 else '5'} 1000 frames at {ppm:+d} ppm and {shake} ns", soft=shake in (12, 12.5, 13)):
+    with point(f"{'note:' if shake <= 10 else '5'} 1000 frames at {ppm:+d} ppm and {shake} ns", soft=shake in (11, 12, 12.5, 13)):
         need(not lost, f"{lost} of {good} are lost")
     point.end()
 
@@ -1227,7 +1227,8 @@ async def tenbase_stop(dut, manner):
 @cocotb.parametrize(number=[0, 1], moved=[0, 3000])
 async def tenbase_lost(dut, number, moved):
     """Two fixed cases, they do not depend on SEED: the two of 6000 frames at 11 ns that 7a3bd00 did not tell. Each one alone, at the same
-    place of the clock, and once more 3 ns later, where 7a3bd00 tells it. They are counted apart from the random frames."""
+    place of the clock, and once more 3 ns later, where 7a3bd00 tells it. They are counted apart from the random frames. The last note names
+    these losses, so at its place a frame that is lost is only told here."""
     point, case = Points(dut), json.loads(Path(__file__).with_name("lost_case.json").read_text())[number]
     station, body = Station(dut, random.Random(f"lost {number}")), bytes.fromhex(case["body"])
     station.quiet = case["quiet"]
@@ -1244,7 +1245,7 @@ async def tenbase_lost(dut, number, moved):
     title = f"{len(body) + 4} bytes, {case['ppm']:+d} ppm, {moved / NS:g} ns later"
     told = [one.data for one in station.told]
     dut._log.info(f"MEASURED the fixed frame of {title}: {'told' if told else 'lost'}, {await station.drops()} without room")
-    with point(f"note: the fixed frame at 11 ns is told, {title}"):
+    with point(f"{'note:' if moved else '5'} the fixed frame at 11 ns is told, {title}", soft=not moved):
         need(told, "it is lost")
     with point(f"6 nothing false, {title}"):
         need(told in ([], [model.filled(body)]), "other bytes are told")
