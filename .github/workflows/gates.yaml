@@ -1,7 +1,8 @@
 name: gates
 run-name: gates of gds run ${{ inputs.run || github.event.workflow_run.id }}
 
-# Tests of the protocols in tools/more on the gate netlist that the workflow gds made. They have a workflow of their
+# Tests of the protocols in tools/more and of the complete programs in tools/core on the gate netlist that the workflow
+# gds made, and a look whether the repair of the layout is in it. They have a workflow of their
 # own because Tiny Tapeout takes no project whose gds action fails: a failure here is red, and gds stays as it is.
 # GitHub starts it only if this file is on the main branch. It shows the result in the list of runs, not at the commit.
 on:
@@ -44,7 +45,13 @@ jobs:
              {"name": "ARINC 429, MIL-STD-1553", "run": "tools/more_b.sh arinc429 && tools/more_b.sh mil1553"},
              {"name": "DMX512, USB PD", "run": "tools/more_b.sh dmx512 && tools/more_b.sh usbpd"},
              {"name": "Modbus 19200", "run": "tools/more_b.sh modbus19200"},
-             {"name": "Modbus 115200", "run": "tools/more_b.sh modbus115200"}]
+             {"name": "Modbus 115200", "run": "tools/more_b.sh modbus115200"},
+             {"name": "UART", "run": "test/core_round/bench.sh uart 'uart_gates.*'"},
+             {"name": "SPI", "run": "test/core_round/bench.sh spi 'spi_gates.*'"},
+             {"name": "10BASE-T", "run": "test/core_round/bench.sh tenbase 'tenbase_gates.*'"},
+             {"name": "I2C", "run": "cd test && make SIM=icarus COCOTB_TEST_MODULES=core_round.bench_i2c"},
+             {"name": "USB", "run": "cd test && make SIM=icarus COCOTB_TEST_MODULES=core_round.usb_device_checks,core_round.usb_host_checks"},
+             {"name": "UART, SPI and I2C together", "run": "test/core_round/bench_together.sh gates"}]
         run: |
           [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "::error::The number of a run has only digits."; exit 1; }
           api="repos/$GITHUB_REPOSITORY/actions/runs/$RUN"
@@ -63,6 +70,31 @@ jobs:
           esac
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "tests=$tests" >> "$GITHUB_OUTPUT"
+
+  # src/config.json asks for a step that puts 30 buffers into the layout (sram_buffers.tcl). If a name there does not fit, the
+  # step leaves the layout as it is, with a warning and without an error. So this job looks for the buffers. A layout from
+  # before the repair has none, and is red here.
+  buffers:
+    name: the 30 buffers of the repair
+    needs: netlist
+    if: needs.netlist.outputs.tests != ''
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Download the netlist
+        uses: actions/download-artifact@v8
+        with:
+          name: tt_submission
+          path: build/netlist
+          run-id: ${{ inputs.run || github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Look for them
+        run: |
+          grep -hoE 'sg13cmos5l_buf_[0-9]+ +\\?eco_[A-Za-z0-9_]+' build/netlist/tt_submission/*.v | sort -u > found.txt || true
+          cat found.txt
+          memories=$(grep -cE 'eco_(data|program)_' found.txt || true) registers=$(grep -c 'eco_hold_' found.txt || true)
+          echo "$memories at the memories, 22 expected. $registers before registers, 8 expected."
+          [ "$memories $registers" = "22 8" ] || { echo "::error::The repair of the layout is not in this netlist."; exit 1; }
 
   gates:
     name: gates (${{ matrix.name }})
@@ -120,12 +152,18 @@ jobs:
           wget -q https://github.com/TinyTapeout/iverilog/releases/download/v13.0/iverilog_13.0-1_amd64.deb
           sudo apt-get update && sudo apt-get install -y ./iverilog_13.0-1_amd64.deb
 
+      # The benches of test/core_round want the repository at /w, where Docker has it.
       - name: Run
-        run: ${{ matrix.run }}
+        run: |
+          sudo ln -s "$GITHUB_WORKSPACE" /w
+          ${{ matrix.run }}
 
       - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: gates ${{ matrix.name }}
-          path: build/more_*_gates/*/gate.log
+          path: |
+            build/more_*_gates/*/gate.log
+            build/core_bench/**/*.log
+            build/core_bench/**/*.txt
