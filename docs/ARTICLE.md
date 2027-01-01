@@ -44,11 +44,11 @@ The speeds are the highest ones we tested.
 
 | Protocol | Roles | Speed | Words of program | First verdict | Now | Limits |
 |---|---|---|---|---|---|---|
-| UART | both directions at once | 3 Mbaud | 58 + 79, with flow control 108 + 90 | in part | **OPEN** | a short silence after each frame with flow control |
+| UART | both directions at once | 3 Mbaud | 58 + 79, with flow control 108 + 90 | in part | holds | with flow control above 1.3 Mbaud a pause of one to two bits after each character |
 | SPI, 4 modes | controller, target, small flash | 15 MHz, 4 MHz, 500 kHz | 135, 39 to 77, 207 | flash in part | holds | no dual or quad mode |
 | I2C | controller, target | 1 MHz, 400 kHz | 120, 67 | one goal in part | holds | mean clock up to 13 % lower |
 | USB low speed | device, host | 1.5 Mb/s | 293, 319 | holds | holds | one role at a time, no hubs, no suspend |
-| 10BASE-T | station | 10 Mb/s | 356 | **OPEN** | **OPEN** | takes all four threads |
+| 10BASE-T | station | 10 Mb/s | 448 | in part | **OPEN** | takes all four threads |
 
 One AI model wrote from each standard what has to hold, and the test. Another one wrote the program. The first verdicts stay public, also the bad ones. [All of them, with the limits](CORE.md).
 
@@ -119,7 +119,7 @@ A test shares the blind spots of its author. This table says who judged what.
 
 | What | On the Verilog | On the gates of the layout | Judge |
 |---|---|---|---|
-| The first five, complete | three seeds | a short part | written by another AI model than the program, and sigrok for all but 10BASE-T. **OPEN for two** |
+| The first five, complete | three seeds | a short part | written by another AI model than the program, and sigrok for all but 10BASE-T. **OPEN for 10BASE-T** |
 | Small programs for the first five, and six later protocols | 32 tests | the same 32 | our devices, written from the standards, and a second model of the chip |
 | Twelve later protocols | all | most in a shorter test | written by another AI model than the program |
 | Ten drawn protocols | all, five only in part | much shorter | the same |

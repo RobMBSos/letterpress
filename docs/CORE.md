@@ -4,17 +4,17 @@ The chip was made for UART, SPI, I2C, USB low speed and 10BASE-T. The first prog
 
 Nothing in the chip changed for them. `src/` is the same as in commit `9ddc23c`. **All of this is simulation.** No program has run on a real chip or with a real device.
 
-<!-- OPEN: two verdicts are missing, UART correction 2 and 10BASE-T correction 1. Search for OPEN in this file, README.md, info.md, ARTICLE.md and VERIFICATION.md. -->
+<!-- OPEN: one verdict is missing, 10BASE-T correction 2. Search for OPEN in this file, README.md, info.md, ARTICLE.md, VERIFICATION.md and core.yaml. -->
 
 ## In short
 
 | Protocol | Roles | Tested up to | Words of program | First verdict | Corrections | Now |
 |---|---|---|---|---|---|---|
-| [UART](#uart) | both directions at once | 3 Mbaud | 58 + 79, with flow control 108 + 90 | works in part | 2 | **OPEN** |
+| [UART](#uart) | both directions at once | 3 Mbaud | 58 + 79, with flow control 108 + 90 | works in part | 2 | all points hold, one in part with flow control above 1.3 Mbaud |
 | [SPI](#spi) | controller, target, small flash memory | 15 MHz, 4 MHz, 500 kHz | 135, 39 to 77, 207 | controller and target work, memory in part | 1 | all points hold |
 | [I2C](#i2c) | controller, target | 1 MHz, 400 kHz | 120, 67 | works, one goal in part | 1 | all points hold |
 | [USB low speed](#usb-low-speed) | device, host | 1.5 Mb/s | 293, 319 | all points hold, after corrections of the bench | 0 | all points hold |
-| [10BASE-T](#10base-t) | station, both directions | 10 Mb/s | 356 | **OPEN** | 1 | **OPEN** |
+| [10BASE-T](#10base-t) | station, both directions | 10 Mb/s | 448 | works in part | 2 | **OPEN** |
 
 The words do not include the loader, 7 words that all programs on one chip share. The chip has 512.
 
@@ -24,7 +24,7 @@ Two AI models shared the work, GPT-6.3 Astra and Claude Opus 5.6.
 
 1. First a sheet from the standard says what "works" means, point by point. Then comes a model of the far end. Both existed before the program.
 2. The other AI model writes the program and a note for the host. It gets the sheet.
-3. The author of the sheet writes the test bench, and uses the program only as the note says. The bench is committed before its first run.
+3. The author of the sheet writes the test bench, and uses the program only as the note says. For 10BASE-T this author saw the first 53 lines of the program by mistake, and says so in the verdict. The bench is committed before its first run.
 4. The first verdict stays as it came. Errors of the bench are named beside it. The benches of UART, SPI, I2C and USB all had some in their first run.
 5. The author of the program corrects it after that, and the bench judges again. Each correction is counted.
 
@@ -34,7 +34,7 @@ Two AI models shared the work, GPT-6.3 Astra and Claude Opus 5.6.
 | SPI | Opus | Astra | [sheet](../test/core_round/spi_scope.md), [verdicts](../test/core_round/spi_verdict.md), [host note](../tools/core/spi_host.md) |
 | I2C | Astra | Opus | [sheet](../test/core_round/i2c_scope.md), [verdicts](../test/core_round/i2c_results.md), [host note](../tools/core/i2c_host.md) |
 | USB low speed | Astra | Opus | [sheet](../test/core_round/usb_scope.md), [verdicts](../test/core_round/usb_results.md), [host note](../tools/core/usb_host.md) |
-| 10BASE-T | Opus | Astra | [sheet](../test/core_round/tenbase_scope.md), verdicts **OPEN**, [host note](../tools/core/tenbase_host.md) |
+| 10BASE-T | Opus | Astra | [sheet](../test/core_round/tenbase_scope.md), [verdicts](../test/core_round/tenbase_verdict.md), [host note](../tools/core/tenbase_host.md) |
 
 The benches ran with three seeds on the Verilog. A short part of each ran on the gates of the layout. The decoders of sigrok read the pins too, but for 10BASE-T they have none.
 
@@ -45,7 +45,7 @@ Sends and receives at the same time, each in its own thread. 5 to 9 data bits, f
 * **First verdict: works in part.** At 2.5 to 2.95 Mbaud some bytes were wrong when the far end was at the fast end of its tolerance. At 3 Mbaud a byte directly after a short break was wrong. RTS# did not go low while CTS# stopped the sender.
 * **Correction 1** repaired these three. All points held.
 * The test of three protocols at once then found two faults in flow control: an order of two words could lose its second word, and RTS# could go low while the ring was full.
-* **Correction 2** repairs both. The test at once does not find them any more. **OPEN: the verdict of the UART bench on correction 2.** Point 6, no silence between frames, is in part with flow control.
+* **Correction 2** repairs both, with one word for each order. Every point holds with three seeds and on the gates, but one: with flow control above 1.3 Mbaud point 6 is in part. The sheet allows less than one bit of silence between two frames, and at 3 Mbaud it is two. No byte is wrong or lost there, the sender is only slower than the wire.
 
 Limits: with flow control the sender leaves about 0.65 us of silence after a frame. The host has to read the ring of 256 characters in time. Line drivers for RS-232 or RS-485 are outside.
 
@@ -86,13 +86,17 @@ Limits: one role at a time on a chip. No hubs, no suspend and resume, no full sp
 
 ## 10BASE-T
 
-A station on a twisted pair. It sends and receives frames, pads short ones, adds and checks the check sequence, and filters by address. It sends link pulses and tells the state of the link. In half duplex it waits for silence, notices collisions and tries again. Full duplex is another setting. It needs all four threads.
+A station on a twisted pair. It sends and receives frames, pads short ones, adds and checks the check sequence, and filters by address. It sends link pulses and tells the state of the link. In half duplex it waits for silence, notices collisions and tries again. Full duplex is another setting. It needs all four threads and 448 of the 512 words.
 
-* **OPEN: first verdict, and the verdict on correction 1.** The author of the program names two points as in part after the correction:
-  * Point 5: with edges moved by up to 12.5 ns or more some frames are lost. In the author's own test 1,000 frames passed at 12 ns, and 7 of 500 were lost at 13.5 ns, which is what the sheet asks for.
-  * Point 13: if a collision begins in the last 800 ns of a frame, the chip does not send it again. It tells the host.
+* **First verdict: works in part**, 39 of 42 tests. A frame was lost when its edges were moved by up to 13.5 ns. After a collision near the end of a frame the host heard success, and no new try came.
+* **Correction 1:** the host never hears success for a frame that was hit. Two points are still in part:
+  * Point 5, moved edges. With 13.5 ns, which the sheet asks for, 2.0 to 7.5 % of the frames are lost. With 12 ns it is up to 2 of 1,000. With 11 ns none of 6,000 was lost.
+  * Point 13, collisions. With less than about 0.87 us left in a frame the chip does not send it again. It tells the host. It also stops later than the sheet asks.
+* No damaged frame was told as good, in 3,570 tries.
+* The bench then found a limit that no point of the sheet has: a packet that waits could be overwritten by frames for other stations.
+* **Correction 2** protects a waiting packet and shortens the time to stop. **OPEN: the verdict on correction 2.**
 
-Limits: the memory has room for 800 words of frames, both directions together, so two frames of full length do not fit at the same time. The line driver, the receiver, the transformer and a clock within 100 ppm are outside. There is no negotiation of the speed.
+Limits: the memory has room for 800 words of frames, both directions together, so two frames of full length do not fit at the same time. The host sets how the room is divided. The line driver, the receiver, the transformer and a clock within 100 ppm are outside. There is no negotiation of the speed.
 
 ## Three at the same time
 

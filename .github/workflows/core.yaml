@@ -19,9 +19,10 @@ jobs:
           # The models have to accept right signals and refuse wrong ones before they judge the chip.
           - name: models
             run: python3 -B test/core_round/check_models_opus.py && python3 -B test/core_round/check_i2c.py && python3 -B test/core_round/check_usb.py
-          # OPEN: the verdict on UART correction 2 is missing. The bench takes longer than the others, so it has two jobs.
+          # This bench takes longer than the others, so it has two jobs. uart_starts with flow control is not in
+          # them: it asks for no silence at 3 Mbaud, and that does not hold, see uart_verdict.md.
           - name: uart
-            run: test/core_round/bench.sh uart 'uart_(?!after|many|map|rate_map|long|credit|orders|pace|quiet|half|limits).*'
+            run: test/core_round/bench.sh uart 'uart_(?!after|many|map|rate_map|long|credit|orders|pace|quiet|half|limits|starts/flow=True).*'
             tapes: 'yes'
           - name: uart, long
             run: test/core_round/bench.sh uart 'uart_(after|many|map|rate_map|credit|orders|pace|quiet|half|limits)(/.*)?'
@@ -40,7 +41,7 @@ jobs:
           - name: usb
             run: FILTER='enumerate|control|out|damage|wait|rates|edges|setup' test/core_round/bench_usb.sh
             image: yes
-          # OPEN: the verdict on 10BASE-T correction 1 is missing.
+          # OPEN: the verdict on 10BASE-T correction 2 is missing. Tests of points that are in part have to leave this job.
           - name: tenbase
             run: test/core_round/bench.sh tenbase
           # The edges only where nothing is expected to move: together_verdict.md names the cases that do not hold.

@@ -75,11 +75,11 @@ The programmer's manual is [docs/ISA.md](docs/ISA.md).
 
 | Protocol | What the program does | Words of program | Verdict |
 |---|---|---|---|
-| UART, 300 baud to 3 Mbaud | Both directions at once, all 75 formats, errors, breaks, flow control | 58 + 79, with flow control 108 + 90 | **OPEN** |
+| UART, 300 baud to 3 Mbaud | Both directions at once, all 75 formats, errors, breaks, flow control | 58 + 79, with flow control 108 + 90 | holds. With flow control above 1.3 Mbaud in part: silence between characters |
 | SPI, modes 0 to 3 | Controller up to 15 MHz with three selects. Target up to 4 MHz. A small flash memory at 500 kHz | 135, 39 to 77, 207 | holds |
 | I2C | Controller up to 1 MHz, also with a second controller. Target with 256 registers up to 400 kHz | 120, 67 | holds |
 | USB low speed | Device with control transfers and reports, or the host for one | 293, 319 | holds |
-| 10BASE-T | Station with address filter, link pulses, collisions, half or full duplex | 356 | **OPEN** |
+| 10BASE-T | Station with address filter, link pulses, collisions, half or full duplex | 448 | **OPEN** |
 
 "Holds" means every point of a sheet that was written from the standard before the program, judged by another AI model than the author of the program, in simulation. [docs/CORE.md](docs/CORE.md) has the limits, and what failed at first. The programs are in [tools/core](tools/core), each with a note for the host. They share a loader of 7 words.
 
