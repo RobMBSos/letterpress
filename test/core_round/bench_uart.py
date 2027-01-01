@@ -1060,6 +1060,28 @@ async def uart_pace(dut, flow, form):
     point.end()
 
 
+@cocotb.test()
+@cocotb.parametrize(part=[0, 1, 2])
+async def uart_quiet(dut, part):
+    """Point 6 with flow control up to the limit that uart_pace found, 1.3 Mbaud: less than one bit of silence in all formats, there,
+    at 1.25 Mbaud and at two random rates below."""
+    point, rng, most = Points(dut), draw(f"quiet {part}"), (0, "", 0)
+    port = Port(dut, rng)
+    for form in FORMS[part::3]:
+        for baud in (1_300_000, 1_250_000, rng.randrange(900_000, 1_300_000), rng.randrange(900_000, 1_300_000)):
+            await port.open(form, baud, flow=True)
+            values = some(rng, form, 24)
+            with point(f"6 with flow control, {name(form)} at {baud} baud"):
+                heard = await port.duplex([values], [])
+                frames = port.sent(heard)
+                silence = max(model.gaps(frames, baud))
+                most = max(most, (round(silence, 3), name(form), baud))
+                need(len(frames) == len(values), f"{len(frames)} frames came")
+                need(silence < 1, f"{silence:.2f} bits of silence between two frames of a block")
+    dut._log.info(f"MEASURED with flow control, part {part}: the longest silence is {most[0]} bits, {most[1]} at {most[2]} baud")
+    point.end()
+
+
 async def step_of_orders(port, kind, phase, lag):
     """One block, and at a certain phase of its last frame the next word for the sender. Gives (refused, bits from the last start of the
     first block to the first start of the second). phase: when the word is in the mailbox, in frames after the end of the block.
