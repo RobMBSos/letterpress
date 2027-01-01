@@ -87,14 +87,14 @@ Point 13 partial. Of 66 hits, 900 ns to 7.5 us left gave jam and retry,
 1 to 800 ns gave 65534. No silent success. Longest stop delay 6.85 us.
 Point 6 partial. All 256 frames cut halfway through the final FCS bit
 were delivered. The first half fixed the bit. All bytes and FCS matched.
-With both wires equal around each edge, 128/128 passed at 0, 8 and 12 ns
-of skew and 127/128 at 16.668 ns, with either equal level, nominal rate.
+With both wires equal around each edge, all 128 passed at 0, 8 and 12 ns
+of skew at nominal rate. At 16.668 ns the crossed bench lost 0/128 at
+nominal rate and 4 to 6/128 at +100 ppm. A separate nominal run lost 1/128.
 
-Point 5 remains partial. With three samples per half bit a displaced edge
-can leave four equal inner samples, indistinguishable from idle. Before
-correction 2 the crossed bench lost none of 6000 at ±11 ns. At ±12 ns it lost
-1/2, 0/1 and 1/2 per 1000 at −100/+100 ppm for the three seeds. At
-±13.5 ns it lost 20 to 32 per 1000 at −100 ppm and 69 to 75 at +100.
-Correction 3 checks both halves of a read and never waits on an empty
-queue. After lock, SYNC has 8.27 us and RX renews a 6.4 us watchdog.
-With CORE_SEED=core-1, JITTER=11 passed 1000 frames each at ±100 ppm.
+Point 5 partial. ±10 ns was the largest jitter step with no loss in 6000
+mixed frames (3000 each at ±100 ppm, three seeds). At ±11 ns the crossed
+bench lost 2/6000 mixed frames and 0/18000 short ones. Both letters tied at
+distance 4, above the limit of 3. A 3 ns shift saved both frames.
+Per 1000 mixed frames at −100 and +100 ppm respectively, losses ranged
+from 0 to 1 and 1 to 3 at ±12 ns, and 25 to 39 and 75 to 93 at ±13.5 ns.
+SYNC has 8.27 us after lock. RX renews a 6.4 us watchdog.
