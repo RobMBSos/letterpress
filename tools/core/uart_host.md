@@ -2,7 +2,6 @@
 
 The separate input and output on P8 are RXD and TXD. For flow control
 P9 in is CTS# and P9 out RTS#. Thread numbers, pins and RAM are examples.
-One TX and one RX thread let the two clocks run independently.
 
 ```python
 from core import uart
@@ -59,7 +58,8 @@ await chip.run(3)
   (consumer+254) & 65535 to RX BASE+63, then send 0xffff to TX between
   orders. A late wake lowers RTS# only if credit remains, even with CTS#
   high or an unread completion. Advance consumer only for actual reads.
-  Flow control can add idle between frames.
+  With flow control point 6 holds through 1.3 Mbaud. At 3 Mbaud 8N1
+  takes 12 bit times per frame including two extra idle bits.
 * On RP2350 generate or cache the data pages by format. Use SPI DMA
   at 10 MHz for the two bursts and mailbox writes. Budget 1.6 us per
   RAM word plus headers. Preload TX for long simultaneous bursts.
