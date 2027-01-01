@@ -74,6 +74,7 @@ a { color: var(--blue) }
     <button id="wires" aria-pressed="false">Use the second wire</button>
     <button id="better">Look for a stronger alphabet</button>
   </div>
+  <p class="soft">Stronger means one thing here: the two letters that are most alike, the start included, get further apart. The search knows nothing about short pulses or about the balance of high and low, and a real cable or a transformer may need both.</p>
   <div id="sorts"></div>
   <div class="verdict" id="verdict" role="status"></div>
 </section>
@@ -281,7 +282,7 @@ const PRESETS = [
   { name: "UART", length: 8, letters: [["00000000", "xxxxxxxx"], ["11111111", "xxxxxxxx"], ["00000000", "xxxxxxxx"], ["11111111", "xxxxxxxx"]],
     about: "One wire. A start bit is a zero, the rest is a one." },
   { name: "Manchester, as 10BASE-T", length: 6, letters: [["111000", "000111"], ["000111", "111000"], ["111111", "000000"], ["000000", "111111"]],
-    about: "Two wires that mirror each other. The edge in the middle is the bit. No bit has a flat letter, so the start is one." },
+    about: "Two wires that mirror each other. The edge in the middle is the bit. The flat start is ours, 6 ticks away from both bits. Real 10BASE-T has no such letter." },
   { name: "Pulse width, as an LED strip", length: 12, letters: [["111000000000", "xxxxxxxxxxxx"], ["111111111000", "xxxxxxxxxxxx"], ["000111000111", "xxxxxxxxxxxx"], ["000000000000", "xxxxxxxxxxxx"]],
     about: "Every bit starts with an edge up. How long the wire stays up is the bit." },
   { name: "Two tones", length: 16, letters: [["1100110011001100", "xxxxxxxxxxxxxxxx"], ["1111000011110000", "xxxxxxxxxxxxxxxx"], ["1111111111111111", "xxxxxxxxxxxxxxxx"], ["0000000000000000", "xxxxxxxxxxxxxxxx"]],
@@ -465,10 +466,10 @@ function better() {
     const s = size(next)
     if (!beats(score, s)) { best = next; score = s }
   }
-  const after = study(best, length)
+  const after = study(best, length), apart = set => distance(set[0], set[1], length)
   if (beats(size(best), size(letters))) {
+    about = `Found by changing a few ticks at a time and keeping what made the letters more different. Wrong ticks that every letter survives: ${before.most} before, ${after.most} now. Zero and one alone differed in ${apart(letters)} ticks and now differ in ${apart(best)}.`
     letters = best
-    about = `Found by changing a few ticks at a time and keeping what made the letters more different. Wrong ticks that every letter survives: ${before.most} before, ${after.most} now.`
   } else about = "No stronger alphabet found for this many ticks and wires. More ticks, or the second wire, give more room."
   draw()
 }

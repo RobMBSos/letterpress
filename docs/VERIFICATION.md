@@ -162,6 +162,30 @@ python3 tools/relay.py check              # normal wires, wrong drawings, and wi
 
 Earlier improvements sometimes reported a good frame where there was only a spike, noise or a cut frame. None was kept, and `check` now looks for that. This program passes. The [sealed round](SEALED.md) ran with the listener in `test/sealed.py`, not with this one.
 
+### Two alphabets on the same bad wire
+
+The [page](https://robmbsos.github.io/letterpress/play.html) has a button that looks for stronger letters. This test starts it with the 0 and 1 of Manchester code and a flat start, and flips 5 of 100 ticks. **The start is ours.** Real 10BASE-T has no such letter.
+
+![The same text over the same bad wire with two sets of letters. 14 of 18 bytes arrive with the first set, all 18 with the second](stronger.svg)
+
+The page shows one throw of the dice. These are the first 200, in the order in which its button gives them. `node web/dice.mjs` repeats them in about a minute, with the chip of the page and nothing to install but Node.
+
+| Letters | 0 and 1 differ in | Bytes right, of 3,600 | Refused | Accepted but wrong |
+|---|---|---|---|---|
+| Manchester, with our start | 12 ticks | 3,109 | 491 | 0 |
+| Found by the page | 8 ticks | 3,523 | 74 | 3 |
+
+A letter has 12 ticks here, six on each wire. The nearest letter is surely the right one while fewer than half of the ticks are wrong in which two letters differ. The 0 and 1 of Manchester differ in all 12, so alone they allow 5 wrong ticks. Our flat start is only 6 ticks from both, and that brings the limit for the three down to 2. The search makes the two closest letters as different as it can. The new letters all differ in 8, so the limit is 3, but 0 and 1 came closer. In each of the 3 wrong bytes one bit was taken for the other one, with 3 wrong ticks. A check sum would find that.
+
+**This does not say that the new letters are better than 10BASE-T.** The search counts ticks and knows nothing else. Its letters have pulses of one tick, and their high and low do not balance, so they could not pass the transformer of an Ethernet port. The test shows one thing: for these three letters the page finds a set with a larger smallest distance, and the chip takes it without a new gate. The 10BASE-T program for the chip has no such start. It compares 8 of the 12 ticks and allows 3 wrong ones.
+
+The same command also throws the dice for the letters that somebody draws in [the video](VIDEO.md), and fails if the first throw is not what the video shows, 13 and then 18 of 18 bytes:
+
+| Letters | 0 and 1 differ in | Bytes right, of 3,600 | Refused | Accepted but wrong | Throws without a loss, of 200 |
+|---|---|---|---|---|---|
+| Drawn in the video | 14 of 16 ticks | 2,552 | 1,048 | 0 | 1 |
+| Found from that drawing | 10 of 16 ticks | 3,577 | 22 | 1 | 178 |
+
 ### The picture of a wire
 
 The recorder program keeps 14,080 samples of a pin, one every 33.3 ns. `tools/picture.py` reads from them the time of a bit and how much the edges shake. The chip records and the host counts.
@@ -305,6 +329,15 @@ GATES=yes tools/more_b.sh dali
 
 GitHub runs all of this with every push, in `drawn.yaml`, on the Verilog with one seed.
 
+## Slow edges and heavy loads in the layout
+
+**Open.** An experiment with a repaired layout is running, and these numbers may change. They are of [run 52940983451](https://github.com/RobMBSos/letterpress/actions/runs/52940983451).
+
+The layout run ends with 2,199 slew warnings and 12 load warnings in the slow corner. No path misses its time, but the warnings are of two kinds.
+
+- **Slow edges.** 2,198 of them break the limit of 0.8 ns that we set in `src/config.json`. The cells themselves allow 2.5 ns. The median is 0.91 ns and the worst 1.80 ns.
+- **The memories.** 12 or 13 of their outputs, depending on the corner, drive up to 0.116 pF, and the tables of the memory library end at 0.064 pF. One input gets an edge of 0.69 ns where 0.60 is allowed. Outside its tables the timing tool extrapolates, so these times are less sure than all others. The worst slack of these outputs is 4.1 ns at 60 MHz.
+
 ## What is not covered
 
 - **Nothing here has run on a chip.** No protocol, old or new, has run on a real board or with a real device. An FPGA board with the design or the finished chip could show that. Neither has been tried.
@@ -325,4 +358,4 @@ GitHub runs all of this with every push, in `drawn.yaml`, on the Verilog with on
 - The eight memories take a write at once. A real memory is silent for some milliseconds after one. The run with wrong programs is on the model, not on the gates.
 - Hearing letters of one tick with a tick on every clock: the chip and the model differ, see above. The manual rules the case out.
 - 10BASE-T receives in one direction for each voice. There are no link pulses and no collision handling.
-- The voltage drop is not measured. The connection of the power is. OpenROAD finds every shape of VGND connected, and no shape of VPWR left alone. It stops at VPWR with 18 marks, nine for each memory, where a stripe joins the two supply pins of the memory, `VDD!` and `VDDARRAY!`. Both belong to VPWR. The official memory example stops in the same place. LVS has no differences.
+- The voltage drop is not measured. The connection of the power is. OpenROAD finds every shape of VGND connected, and no shape of VPWR left alone. It stops at VPWR with 18 marks, nine for each memory, where a stripe joins the two supply pins of the memory, `VDD!` and `VDDARRAY!`. Both belong to VPWR. The official memory example stops in the same place. LVS has no differences. The metrics file of the flow says 116 marks: it counts them before the stripes over the memories are drawn, and never again. The 52 overlaps that Magic counts lie at the same places, and the memory example has 28 of them.
