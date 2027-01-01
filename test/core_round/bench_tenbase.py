@@ -411,7 +411,7 @@ async def tenbase_thousand(dut, ppm, shake):
     good, lost, false = await stream(station, rng, 1000, ppm, shake)
     dut._log.info(f"MEASURED at {ppm:+d} ppm and {shake} ns: {lost} of {good} frames lost, {false} told that nobody sent")
     with point(f"6 nothing false in 1000 frames at {ppm:+d} ppm and {shake} ns"):
-        same(false, 0)
+        assert not false, f"{false} are told"
     with point(f"{'note:' if shake <= 12 else '5'} 1000 frames at {ppm:+d} ppm and {shake} ns", soft=shake in (12.5, 13)):
         need(not lost, f"{lost} of {good} are lost")
     point.end()
@@ -427,7 +427,7 @@ async def tenbase_clocks(dut, ppm):
     await station.open()
     good, lost, false = await stream(station, rng, 500, ppm, 12)
     with point(f"6 nothing false at 12 ns and {ppm + 80:+d} ppm between the clocks"):
-        same(false, 0)
+        assert not false, f"{false} are told"
     with point(f"beyond: 500 frames at 12 ns and {ppm + 80:+d} ppm between the clocks", soft=True):
         need(not lost, f"{lost} of {good} are lost")
     point.end()
@@ -443,7 +443,7 @@ async def tenbase_false(dut, ppm, shake):
     good, lost, false = await stream(station, rng, 600, ppm, shake, spoiled=0.5)
     dut._log.info(f"MEASURED at {ppm:+d} ppm and {shake} ns, with {600 - good} damaged ones between them: {lost} of {good} good frames lost, {false} false ones told")
     with point(f"6 none of {600 - good} damaged frames is told at {ppm:+d} ppm and {shake} ns"):
-        same(false, 0)
+        assert not false, f"{false} are told"
     point.end()
 
 

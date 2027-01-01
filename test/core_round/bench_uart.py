@@ -1051,10 +1051,13 @@ async def uart_pace(dut, flow):
     point, rng, out = Points(dut), draw(f"pace {flow}"), []
     port = Port(dut, rng)
     for form in (N81, Format(5, "none", 1), Format(9, "odd", 1)):
-        for baud in (115_200, 250_000, 500_000, 750_000, 1_000_000, 1_250_000, 1_400_000, 1_500_000, 1_750_000, 2_000_000, 2_500_000, 3_000_000):
+        for baud in (115_200, 250_000, 500_000, 750_000, *range(1_000_000, 2_000_000, 50_000), 2_000_000, 2_250_000, 2_500_000, 2_750_000, 3_000_000):
             await port.open(form, baud, flow=flow)
-            heard = await port.duplex([some(rng, form, 30)], [])
+            heard = await port.duplex([some(rng, form, 60)], [])
             out.append((name(form), baud, round(max(model.gaps(port.sent(heard), baud)), 2)))
+    for form in (N81, Format(5, "none", 1), Format(9, "odd", 1)):
+        over = [baud for label, baud, silence in out if label == name(form) and silence >= 1]
+        dut._log.info(f"MEASURED {'with flow control' if flow else 'plain'}, {name(form)}: a silence of one bit or more at {over or 'no rate'}")
     dut._log.info(f"MEASURED {'with flow control' if flow else 'plain'}, the longest silence between two frames of a block as (format, baud, bits): {out}")
     point.end()
 
