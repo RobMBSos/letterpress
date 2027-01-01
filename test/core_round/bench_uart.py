@@ -1169,11 +1169,11 @@ async def uart_credit(dut, busy, baud):
                 await port.chip.write(DATA, WORDS, [program.frame(v, form.bits, form.parity, form.stop) for v in values])
             await port.drain()
             await port.chip.write(DATA, RX + 63, [port.consumer + 254 & 0xFFFF])
-            told, limit = ps(), port.consumer + 254        # the ring is full after so many frames of the far end
-            more = given(some(rng, form, 256))
+            told, limit = ps(), seen + len(port.old) + 254  # the ring is full after so many frames of the far end
+            more = given(some(rng, form, max(0, 700 - len(far.talker.items))))
             items += more
-            far.talker.add(*more)
-            need(port.out(3) == 0 and len(far.begun) < limit, "the bench came too late")
+            far.talker.add(*more)                          # it never runs out of them
+            need(port.out(3) == 0 and len(far.begun) < limit, f"{title}: the bench came too late, {len(far.begun)} frames and the limit is {limit}")
             full = far.begun[-1] + (limit - len(far.begun) + 1) * frame
             if busy:                                       # it begins long before the ring is full and ends long after it
                 place = await port.describe(WORDS, 200)
@@ -1194,7 +1194,7 @@ async def uart_credit(dut, busy, baud):
             except Overrun as why:
                 bad.append(f"{title}: {why}")
                 break
-            need(new >= 254, f"{title}: only {new} words are there")
+            need(new >= 254, f"{title}: only {new} words are there. {bad[-1:]}")
             got = port.told()
             same(got, model.told(items[seen : seen + len(got)]))
             seen += len(got)
