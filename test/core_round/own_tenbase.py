@@ -7,6 +7,17 @@ relative to ideal 10 Mb/s. REF_PPM=80 uses the simulated 16,668 ps clock.
 Set IDLE=0 or 3 for repeatable phases in jitter_sweep. SKEW is the
 equal-wire interval in ns centered on each differential transition.
 SILENCE_LETTERS=1 tries the two extra letters rejected for poor skew tolerance.
+
+Correction 4. Separate RTL sweep of a 175-byte TX with 1010... on RD.
+Widths in ns were 1000, 1200, 1600, 2400, 3200, 4800 and 6400.
+Start relative to first TX edge          Silent hits on 7a3bd00 / fixed
+    200..6300 ns every 50 ns              276 / 0 of 861
+   6400..9900 ns every 100 ns              44 / 0 of 252
+Start after foreign TP_IDL               Gaps under 9.6 us
+      0..6400 ns every 64 ns              598 / 0 of 707
+On a quiet wire, starts 3400..2300 and 1500..1000 ns before TX every
+25 ns, widths 1000..1800 ns every 100 ns ending by the first TX edge,
+gave 327 / 0 short gaps in 471 trials. The tests below sample these windows.
 """
 
 import os
@@ -547,6 +558,134 @@ async def ending(dut):
         assert await chip.read(DATA, 202) == [seq + 1], phase
         head = await fetch(chip, head, seq, frame)
     print("TP_IDL phases", seq + 1, "verified")
+
+
+async def fragment(dut, ns):
+    """A 1010... fragment without SFD or idle pulse."""
+    pins = getattr(dut, "in")
+    for half in range(ns // 50):
+        pins.value = (2, 1, 1, 2)[half % 4]
+        await delay(50000)
+    pins.value = 0
+
+
+@cocotb.test()
+async def fragment_hits(dut):
+    """Short carrier inside a queued command, including both ends of TX."""
+    rng = random.Random(SEED)
+    tx = make(rng, 175)
+    period = 6 * 16668
+    end = (len(tx) + 12) * 8 * period
+    for width in (1000, 1200, 1600, 2400, 3200, 4800, 6400):
+        chip = await start(dut, tx_start=935)
+        await link_by_frame(dut, chip)
+        await chip.write(DATA, 935, eth.packet(tx))
+        # Sweep from the first bit through SFD into the payload. The
+        # 2690 ns case used to disappear before either carrier check.
+        offsets = [2690, *range(200, 6400, 100), 6400, 6650, 7500, 8200, 9100]
+        cases = [(t * 1000, "jam") for t in offsets]
+        if width in (1000, 3200):
+            cases += [(end + ns * 1000, action) for ns, action in (
+                (-900, "jam"), (-850, "late"), (-1, "late"),
+                (1, "late"), (390, "late"), (410, "sent"))]
+        for offset, action in cases:
+            await chip.write(DATA, 62, [2])  # zero backoff slots
+            trace = []
+            capture = cocotb.start_soon(observe(dut, trace))
+            await chip.send(0, 935)
+            while not trace[-1][1]:
+                await dut.uo_out.value_change
+                await ReadOnly()
+            first = trace[1][0]
+            await delay(first + offset - now())
+            await fragment(dut, width)
+            await delay(max(0, end - offset) + 45 * US)
+            reply = await chip.receive(0)
+            capture.cancel()
+            seen = list(frames(trace))
+            hits = (await chip.read(DATA, 60))[0]
+            case = (width, offset, action, reply, hits, len(seen))
+            assert hits == (action != "sent"), case
+            assert reply == (65534 if action == "late" else 1024), case
+            assert len(seen) == 1 + (action == "jam"), case
+            assert ethernet_frame(seen[-1]) == tx
+            if action == "jam":
+                stop = seen[0][-1][0] - 18 * 16.668
+                assert 3200 <= stop - (first + offset)/1000 <= 9601, case
+                assert seen[1][0][0] - stop >= 9600, case
+                for i in range(64):
+                    sample = stop - (63.5-i)*50
+                    level = next(s for t, s in reversed(seen[0]) if t <= sample)
+                    assert level == (-1, 1, 1, -1)[i % 4], case
+        print("Fragment ns", width, "passed", len(cases), flush=True)
+
+
+@cocotb.test()
+async def fragment_gap(dut):
+    """An old carrier must restart deferral, never cause a spurious jam."""
+    chip = await start(dut, tx_start=935)
+    await link_by_frame(dut, chip)
+    tx = make(random.Random(SEED), 175)
+    await chip.write(DATA, 935, eth.packet(tx))
+    # Measure idle send latency on the pins. An earlier received frame
+    # leaves a pending carrier on the first order, so calibrate on the second.
+    lead = 0
+    deferred = collided = 0
+    for offset in [None, None, *range(-11500, -2000, 250), *range(-2000, 1, 50)]:
+        await chip.write(DATA, 62, [2])
+        trace = []
+        capture = cocotb.start_soon(observe(dut, trace))
+        await chip.send(0, 935)
+        sent = now()
+        if offset is not None:
+            await delay(lead + offset * 1000)
+            hit = now()
+            await fragment(dut, 1000)
+        await delay(210 * US)
+        assert await chip.receive(0) == 1024
+        capture.cancel()
+        hits = (await chip.read(DATA, 60))[0]
+        seen = list(frames(trace))
+        assert ethernet_frame(seen[-1]) == tx
+        if offset is None:
+            assert hits == 0 and len(seen) == 1
+            lead = trace[1][0] - sent
+        elif trace[1][0] >= hit + US:
+            assert trace[1][0] - hit - US >= 9600000, offset
+            assert hits == 0 and len(seen) == 1, offset
+            deferred += 1
+        else:
+            assert hits == 1 and len(seen) == 2, offset
+            collided += 1
+    assert deferred and collided
+    print("Gap fragments deferred", deferred, "jammed and retried", collided)
+
+
+@cocotb.test()
+async def fragment_after_frame(dut):
+    """Carrier in the first two thirds of the gap restarts the quiet time."""
+    chip = await start(dut, tx_start=935)
+    await link_by_frame(dut, chip)
+    rng = random.Random(SEED)
+    tx = make(rng, 175)
+    await chip.write(DATA, 935, eth.packet(tx))
+    for width in (1000, 1800, 3200, 6400):
+        for gap in (0, 64, 128, 256, 512, 800, 1000, 1600, 2400, 3200, 4800, 6400):
+            trace = []
+            capture = cocotb.start_soon(observe(dut, trace))
+            await chip.send(0, 935)
+            await signal(dut, make(rng, 60, b'ABCDEF'), gap=0)
+            if gap:
+                await delay(gap * 1000)
+            await fragment(dut, width)
+            quiet = now()
+            await delay(190 * US)
+            assert await chip.receive(0) == 1024
+            capture.cancel()
+            wave, = frames(trace)
+            assert trace[1][0] - quiet >= 9600000, (gap, width)
+            assert await chip.read(DATA, 60) == [0]
+            assert ethernet_frame(wave) == tx
 
 
 @cocotb.test()
