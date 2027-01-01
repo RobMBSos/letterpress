@@ -1045,20 +1045,18 @@ async def uart_starts(dut, flow):
 
 
 @cocotb.test()
-@cocotb.parametrize(flow=[False, True])
-async def uart_pace(dut, flow):
-    """Added after the first run with correction 2: the silence between the frames of a block at many rates. No test fails here."""
-    point, rng, out = Points(dut), draw(f"pace {flow}"), []
-    port = Port(dut, rng)
-    for form in (N81, Format(5, "none", 1), Format(9, "odd", 1)):
-        for baud in (115_200, 250_000, 500_000, 750_000, *range(1_000_000, 2_000_000, 50_000), 2_000_000, 2_250_000, 2_500_000, 2_750_000, 3_000_000):
-            await port.open(form, baud, flow=flow)
-            heard = await port.duplex([some(rng, form, 60)], [])
-            out.append((name(form), baud, round(max(model.gaps(port.sent(heard), baud)), 2)))
-    for form in (N81, Format(5, "none", 1), Format(9, "odd", 1)):
-        over = [baud for label, baud, silence in out if label == name(form) and silence >= 1]
-        dut._log.info(f"MEASURED {'with flow control' if flow else 'plain'}, {name(form)}: a silence of one bit or more at {over or 'no rate'}")
-    dut._log.info(f"MEASURED {'with flow control' if flow else 'plain'}, the longest silence between two frames of a block as (format, baud, bits): {out}")
+@cocotb.parametrize(flow=[False, True], form=[N81, Format(5, "none", 1), Format(9, "odd", 1)])
+async def uart_pace(dut, flow, form):
+    """Added after the first run with correction 2: the silence between the frames of a block at many rates. No limit for it here."""
+    point, rng, out = Points(dut), draw(f"pace {flow} {name(form)}"), []
+    port, title = Port(dut, rng), f"{'with flow control' if flow else 'plain'}, {name(form)}"
+    count = 240 if form.bits == 5 else 60                  # with 60 short frames the judge can not tell silence from slow bits
+    for baud in (115_200, 250_000, 500_000, 750_000, *range(1_000_000, 2_000_000, 50_000), 2_000_000, 2_250_000, 2_500_000, 2_750_000, 3_000_000):
+        await port.open(form, baud, flow=flow)
+        heard = await port.duplex([some(rng, form, count)], [])
+        out.append((baud, round(max(model.gaps(port.sent(heard), baud)), 2)))
+    dut._log.info(f"MEASURED {title}: a silence of one bit or more at {[baud for baud, silence in out if silence >= 1] or 'no rate'}")
+    dut._log.info(f"MEASURED {title}, the longest silence between two frames of a block as (baud, bits): {out}")
     point.end()
 
 
