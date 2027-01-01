@@ -1053,8 +1053,11 @@ async def uart_pace(dut, flow, form):
     count = 240 if form.bits == 5 else 60                  # with 60 short frames the judge can not tell silence from slow bits
     for baud in (115_200, 250_000, 500_000, 750_000, *range(1_000_000, 2_000_000, 50_000), 2_000_000, 2_250_000, 2_500_000, 2_750_000, 3_000_000):
         await port.open(form, baud, flow=flow)
-        heard = await port.duplex([some(rng, form, count)], [])
-        out.append((baud, round(max(model.gaps(port.sent(heard), baud)), 2)))
+        with point(f"3 {title} at {baud} baud, {count} bytes, sent"):
+            heard = await port.duplex([some(rng, form, count)], [])
+            out.append((baud, round(max(model.gaps(port.sent(heard), baud)), 2)))
+    if not out:
+        point.end()
     dut._log.info(f"MEASURED {title}: a silence of one bit or more at {[baud for baud, silence in out if silence >= 1] or 'no rate'}")
     dut._log.info(f"MEASURED {title}, the longest silence between two frames of a block as (baud, bits): {out}")
     point.end()
@@ -1072,12 +1075,14 @@ async def uart_quiet(dut, part):
             await port.open(form, baud, flow=True)
             values = some(rng, form, 24)
             asked = form.stop != 1.5                       # point 6 is for 1 stop bit. 2 hold as well, 1.5 are measured in uart_half
+            frames = None
+            with point(f"3 with flow control, {name(form)} at {baud} baud, 24 bytes, sent"):
+                frames = port.sent(await port.duplex([values], []))
+                need(len(frames) == len(values), f"{len(frames)} frames came")
             with point(f"{'6' if asked else 'beyond:'} with flow control, {name(form)} at {baud} baud", soft=not asked):
-                heard = await port.duplex([values], [])
-                frames = port.sent(heard)
+                need(frames, "the wire could not be read")
                 silence = max(model.gaps(frames, baud))
                 most = max(most, (round(silence, 3), name(form), baud))
-                need(len(frames) == len(values), f"{len(frames)} frames came")
                 need(silence < 1, f"{silence:.2f} bits of silence between two frames of a block")
     dut._log.info(f"MEASURED with flow control, part {part}: the longest silence is {most[0]} bits, {most[1]} at {most[2]} baud")
     point.end()
@@ -1090,10 +1095,13 @@ async def uart_half(dut, flow, part):
     point, rng, out = Points(dut), draw(f"half {flow} {part}"), []
     port, forms = Port(dut, rng), [form for form in FORMS if form.stop == 1.5]
     for k in range(60):
-        form, baud = rng.choice(forms), round([100_000, 1_000_000][part] * [10, 3][part] ** ((k + rng.random()) / 60))
+        form, baud = rng.choice(forms), round([300_000, 1_000_000][part] * [10 / 3, 3][part] ** ((k + rng.random()) / 60))
         await port.open(form, baud, flow=flow)
-        frames = port.sent(await port.duplex([some(rng, form, 24)], []))
-        out.append((baud, round(max(model.gaps(frames, baud)), 2)))
+        with point(f"3 {'with flow control' if flow else 'plain'}, {name(form)} at {baud} baud, 240 bytes, sent"):      # fewer do not tell
+            frames = port.sent(await port.duplex([some(rng, form, 240)], []))      # silence from slow bits
+            out.append((baud, round(max(model.gaps(frames, baud)), 2)))
+    if not out:
+        point.end()
     title = f"{'with flow control' if flow else 'plain'}, 1.5 stop bits, {out[0][0]} to {out[-1][0]} baud"
     dut._log.info(f"MEASURED {title}: a silence of one bit or more at {[pair for pair in out if pair[1] >= 1] or 'no rate'}")
     dut._log.info(f"MEASURED {title}: the longest silence is {max(pair[::-1] for pair in out)[0]} bits, all as (baud, bits): {out}")

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 The Letterpress authors
 # SPDX-License-Identifier: Apache-2.0
-"""10BASE-T station. Four resident threads, one 800-word receive ring."""
+"""10BASE-T station. Four resident threads share 800 words between RX and TX."""
 
 from alphabet import PLAIN, voice
 from programs import ethernet
@@ -17,8 +17,15 @@ def packet(frame):
     return [len(frame)] + words(frame)
 
 
+def credits(head, seq, tx_start=1024):
+    """Write both to DATA[189:191] after consuming up to (head, seq)."""
+    if not 224 <= tx_start <= 1024 or not 224 <= head < max(tx_start, 225):
+        raise ValueError("head outside the receive ring")
+    return [(seq + 16) & 65535, (head if head != 224 else tx_start) - 1]
+
+
 def config(address, multicast=None, filtering=True, tx=(8, 9), rx=(8, 9), broken=False,
-           seed=None):
+           seed=None, tx_start=1024):
     """Write all 224 words at DATA 0 before starting the station."""
     if len(address) != 6 or (multicast is not None and len(multicast) != 6):
         raise ValueError("six octet address")
@@ -45,6 +52,7 @@ def config(address, multicast=None, filtering=True, tx=(8, 9), rx=(8, 9), broken
     detector = voice(16, marks, PLAIN, hear=rx, track=False, most=0)
     detector[49] = 12
     memory[128:187] = detector
+    memory[187:191] = [tx_start, 0, *credits(224, 0, tx_start)]
     memory[194:201] = [int(filtering), *words(address), *words(multicast or address)]
     memory[201] = 224
     memory[206] = 9  # Saturated age. Nine coarse ticks guarantee eight whole ticks.
@@ -64,6 +72,9 @@ jam_ready:
         say 2 2 2
         say 3
         wait voice
+        ; Count the first slot while computing the backoff.
+        ldi r0 192
+        timer set r0
         ldi r0 59
         ld r2 r0 1
         addi r2 1
@@ -91,7 +102,6 @@ jam_ready:
         st r1 r0 4
         br zero retry
         ldi r0 192
-        timer set r0
         ldi r2 255
 slot:   wait timer
         timer add r0
@@ -127,15 +137,24 @@ def transmit(sense=True):
         st r3 r0 4
 """ if sense else ""
     collision = "br flag2 jam" if sense else ""
-    # PUTL waits for the FCS to leave the command queue. At 60 MHz
-    # its 32 bits then span 48 instruction slots. Preload jam, decide
+    # Wait for the last queued data command before committing to FCS.
+    fcs = """
+        putl r0
+        br flag2 jam
+        spell 16 sendcrc
+        putl r0
+        br flag2 jam
+        spell 16 sendcrc
+""" if sense else "spell 32 sendcrc"
+    # PUTL waits for the final half of the FCS to leave the queue.
+    # Its 16 bits span 24 slots. Preload jam, decide
     # near the end and leave enough time to queue either JAM or TP_IDL.
     fcs_check = """
         ldi r0 85
         ldih r0 85
         putl r0
         puth r0
-        ldi r0 41
+        ldi r0 17
 tail:   dbnz r0 tail
         br flag2 jam_ready
 """ if sense else ""
@@ -186,8 +205,41 @@ request:
         {carrier}
         in r1
         {save}
+        jmp load_frame
+invalid:
+        ldi r0 2
+        not r0
+        out r0
+        jmp restart
 load_frame:
+        ; Check every attempt before enabling the transmitter.
+        mov r0 r1
+        shr r0 10
+        br nonzero invalid
+        ldi r0 187
+        ld r0 r0
+        mov r0 r0
+        br zero invalid
+        cmp r1 r0
+        br negative invalid
         ld r2 r1 +
+        mov r0 r2
+        br negative invalid
+        ldi r0 14
+        cmp r2 r0
+        br negative invalid
+        ldi r0 234
+        ldih r0 5
+        cmp r0 r2
+        br negative invalid
+        mov r0 r2
+        addi r0 1
+        shr r0 1
+        add r0 r1
+        ldi r3 0
+        ldih r3 4
+        cmp r3 r0
+        br negative invalid
         ldi r3 60
         sub r3 r2
         br negative enough
@@ -231,7 +283,7 @@ pad:    {collision}
         spell 8 crc
         dbnz r3 pad
 check:  {collision}
-        spell 32 sendcrc
+        {fcs}
         {fcs_check}
         say 2 2 2
         say 3
@@ -247,107 +299,160 @@ refuse: in r1
 
 
 def receive():
-    """Queue each 16-bit read ahead. Publish a descriptor only after FCS and filtering."""
+    """Filter six bytes in scratch. Publish only after CRC and capacity checks."""
     source = """
         ldi r1 64
         call teach
         state 0
 hunt:   abort
         crc 32
-        ldi r3 192
-        ld r1 r3 9
+        ldi r3 187
+        ldi r0 0
+        st r0 r3 1
         hunt 3 1
         sync 1 1
         read 16 crc
         getl r0 pop
         br bad hunt
-"""
-    # The first three words also go to scratch for the address check.
-    for offset in range(11, 14):
-        if offset > 11:
-            source += f"""
-        mov r0 r1
-        shr r0 10
-        br zero mac{offset}
+        ; Mark busy before sampling the split. Zero never permits a store.
+        st r3 r3 1
+        ld r0 r3
+        st r0 r3 1
         ldi r1 224
-mac{offset}:
-"""
-        source += f"""
+        cmp r1 r0
+        br negative enabled
+        ldi r0 0
+enabled: ld r1 r3 2
+        ld r2 r3 15
+        cmp r1 r2
+        br nonzero room
+        ldi r0 0
+room:   st r0 r3 20
         read 16 crc
         geth r0 pop
         br bad hunt
-        st r0 r3 {offset}
-        st r0 r1 +
-"""
-    source += """
-        ldi r2 6
-more:   mov r0 r1
-        shr r0 10
-        br zero ready
-        ldi r1 224
-ready:  read 16 crc
+        st r0 r3 16
+        ld r1 r3 8
+        xor r1 r0
+        ld r2 r3 11
+        xor r2 r0
+        read 16 crc
         geth r0 pop
+        br bad hunt
+        st r0 r3 17
+        ld r3 r3 9
+        xor r3 r0
+        or r1 r3
+        ldi r3 187
+        ld r3 r3 12
+        xor r3 r0
+        or r2 r3
+        ldi r3 187
+        read 32 crc
+        geth r0 pop
+        br bad hunt
+        read 32 crc
+        st r0 r3 18
+        ld r3 r3 10
+        xor r3 r0
+        or r1 r3
+        br zero accept
+        ldi r3 187
+        ld r3 r3 13
+        xor r3 r0
+        or r2 r3
+        br zero accept
+        ldi r3 187
+        ld r1 r3 7
+        mov r1 r1
+        br zero accept
+        ld r1 r3 16
+        ld r2 r3 17
+        and r1 r2
+        and r1 r0
+        not r1
+        br zero accept
+        ; Read to the actual end, even on a foreign destination. A
+        ; second HUNT here could take payload bytes for a new frame.
+        ldi r1 0
+        not r1
+        mov r3 r1
+        jmp body
+accept: ldi r2 187
+        ld r1 r2 20
+        mov r1 r1
+        br nonzero space
+        ldi r3 0
+        jmp body
+space:  ld r1 r2 14
+        ld r3 r2 3
+        ld r0 r2 16
+        call store
+        ld r0 r2 17
+        call store
+        ld r0 r2 18
+        call store
+body:
+"""
+    # Two queued 32-bit reads give the thread time to copy the header.
+    # Stay ahead of the matcher, then return to 16 bits for the tail.
+    for width in (32, 16, 16):
+        source += f"""
+        getl r0
+        br bad reject
+        call store
+        geth r0 pop
+        call store
+        read {width} crc
+"""
+    return source + """
+        ldi r2 18
+more:   geth r0 pop
         br bad end
-        st r0 r1 +
+        call store
         addi r2 2
         ldi r0 238
         ldih r0 5
         cmp r0 r2
-        br negative hunt
+        br negative reject
+        ; Another read is already in flight. If it ended on TP_IDL,
+        ; keep its result. Restarting here can hear the fall to silence
+        ; as an extra zero and overwrite the end of a good frame.
+        br busy ahead
         jmp more
-end:    br crcbad hunt
+ahead:  read 16 crc
+        jmp more
+reject: jmp hunt
+end:    br crcbad reject
         stat r3
         shl r3 4
         shr r3 10
         br zero full
         addi r3 -8
-        br nonzero hunt
-        shr r0 8
-        st r0 r1 +
+        br nonzero reject
         addi r2 1
+        mov r1 r1
+        br negative full
+        br zero full
+        shr r0 8
+        ldi r3 190
+        ld r3 r3
+        call store
 full:   ldi r3 192
         ldi r0 64
         cmp r2 r0
-        br negative hunt
+        br negative reject
         ldi r0 238
         ldih r0 5
         cmp r0 r2
-        br negative hunt
+        br negative reject
         ld r0 r3
         signal 0
         mov r0 r0
-        br zero hunt
-        ld r0 r3 2
-        mov r0 r0
-        br zero accept
-        st r1 r3 15
-        ld r0 r3 11
-        ld r1 r3 12
-        and r0 r1
-        ld r1 r3 13
-        and r0 r1
-        not r0
-        br zero matched
-"""
-    for name, offset, fail in (("own", 3, "group"), ("group", 6, "hunt")):
-        source += name + ":\n"
-        for k in range(3):
-            source += f"""
-        ld r0 r3 {11+k}
-        ld r1 r3 {offset+k}
-        cmp r0 r1
-        br nonzero {fail}
-"""
-        source += "        jmp matched\n"
-    # Descriptor address = 208 + (sequence & 15), using signed ADDI.
-    # Publish the sequence last so an SPI reader never sees a partial frame.
-    return source + """
-matched: ld r1 r3 15
-accept: mov r0 r1
-        shr r0 10
-        br zero publish
-        ldi r1 224
-publish:
+        br zero reject
+        mov r1 r1
+        br negative reject
+        br zero drop
         st r1 r3 9
         ld r1 r3 10
         mov r0 r1
@@ -359,6 +464,28 @@ publish:
         addi r1 1
         st r1 r3 10
         jmp hunt
+drop:   ldi r3 191
+        ld r0 r3
+        addi r0 1
+        st r0 r3
+        jmp hunt
+
+        ; r1 points to the next word. r3 is one before the consumer.
+        ; On exhaustion latch zero. Foreign frames use -1 for both.
+store:  cmp r1 r3
+        br zero stop
+        st r0 r1 +
+        ldi r0 188
+        ld r0 r0
+        cmp r1 r0
+        br nonzero done
+        ldi r1 224
+done:   ret
+stop:   mov r1 r1
+        br negative done
+        ldi r1 0
+        ldi r3 0
+        ret
 """
 
 
