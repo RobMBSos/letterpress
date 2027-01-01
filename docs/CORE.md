@@ -126,3 +126,21 @@ test/core_round/bench_together.sh                      # three at once
 ```
 
 The scripts for I2C and USB also let sigrok read the pins. The first one does it with `TAPES=yes` in front, and the last one does it in its part `tape`. 10BASE-T has no decoder. `core.yaml` runs them on GitHub, on the Verilog with one seed.
+
+**What is not in that job.** A green `core.yaml` says nothing about these:
+
+| Left out | Why | Command |
+|---|---|---|
+| UART: silence between characters with flow control at 3 Mbaud | Fails as documented: 2 bits, less than 1 is asked | `test/core_round/bench.sh uart 'uart_starts/flow=True.*'` |
+| UART: long wires at 300 and 1200 baud, and more than 65536 bytes | Takes too long. All 6 checks held, with one seed | `LONG=yes test/core_round/bench.sh uart 'uart_long.*'` |
+| USB: the old claim of 5 % for the clock of the other side, in both roles | Fails as documented: 2.5 % was measured | `FILTER=claim test/core_round/bench_usb.sh` |
+| Three at once: edges of the UART with flow control, and without it at 3 Mbaud | Fails as documented: frames start up to 80 clocks later, and received bytes are lost | `test/core_round/bench_together.sh edges` runs all edges |
+| The programs with a mistake on purpose | They have to fail. Only the three at once have theirs in the job, in the part `tape` | `WRONG=yes test/core_round/bench.sh uart`, also `spi` and `tenbase`. `BROKEN=yes` before `bench_i2c.sh` and `bench_usb.sh`, which then end with an error |
+| I2C: another controller holds SDA low, or goes on with a zero, where ours wants a STOP or a repeated START | A promise of the host note that goes beyond the standard, with a script of its own. It held | `test/core_round/bench_i2c_boundary.sh`, also with `WINNER=yes` |
+| USB: how far the clock of the other side may be off | Only measures | `MARGINS=yes test/core_round/bench_usb.sh` |
+| The short runs on the gates | Take too long, and need the netlist of a layout | `GATES=yes test/core_round/bench.sh uart 'uart_gates.*'`, also `spi` and `tenbase`. `GATES=yes` before `bench_i2c.sh` and `bench_usb.sh`. `bench_together.sh gates` |
+| The other two seeds | Take too long | `SEED=core-2` or `core-3`. For I2C and USB it is `CORE_SEED` |
+
+The reasons are in the verdict of each protocol. The quick tests that the authors of the programs made for themselves (`own_*.py`) are not in the job either. They are no judges.
+
+OPEN: 10BASE-T. What is in the job and what is in this list is decided after the verdict on correction 3.

@@ -1,7 +1,7 @@
 name: core
 
 # The complete programs of the five main protocols (docs/CORE.md): the benches with one seed, on the Verilog, and the sigrok
-# decoders on the pins. It is a workflow of its own, like drawn.yaml. A failure is red.
+# decoders on the pins. It is a workflow of its own, like drawn.yaml. A failure is red. What is left out is in docs/CORE.md, "Run it".
 on: [push, workflow_dispatch]
 
 permissions:

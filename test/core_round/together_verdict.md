@@ -59,6 +59,8 @@ The part `change` ran again with the new judge and three seeds: 12 of 12, **11 o
 
 So no fault of the program is seen here, but by the rule of the judge it is not proved either.
 
+A remark for later: the judge could ask that the difference and its uncertainty together stay below 1 %. Here they are 0.263 % and 0.440 %, so both cases would hold. It was not changed a second time after the results were known.
+
 With the same benches merged, tape, mixed, rates, plain and edges ran again with `letterpress`. The results are those of the table above.
 
 ## The plain UART

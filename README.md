@@ -1,6 +1,6 @@
 # Letterpress
 
-**A protocol chip that you teach an alphabet.** One design, written once, speaks UART, SPI, I2C, USB low speed and 10BASE-T Ethernet, four at a time. After its layout was finished it learned 18 more, from CAN, JTAG and SWD to HDMI-CEC, S/PDIF and DMX512. Not one gate changed.
+**A protocol chip that you teach an alphabet.** One design, written once, speaks UART, SPI, I2C, USB low speed and 10BASE-T Ethernet. Several run at the same time: UART, SPI and I2C as complete programs, or four small ones. After its layout was finished it learned 18 more, from CAN, JTAG and SWD to HDMI-CEC, S/PDIF and DMX512. Not one gate changed.
 
 ![The letters of five protocols](docs/alphabets.svg)
 
