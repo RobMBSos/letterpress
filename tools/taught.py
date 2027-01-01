@@ -1,6 +1,6 @@
 # Copyright (c) 2026 The Letterpress authors
 # SPDX-License-Identifier: Apache-2.0
-"""Protocols taught after the layout was finished. The chip did not change for any of them.
+"""Protocols taught after the first layout. The chip did not change for any of them.
 
 Each entry gives the source and the alphabet, like programs.py."""
 

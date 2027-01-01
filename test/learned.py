@@ -1,6 +1,6 @@
 # Copyright (c) 2026 The Letterpress authors
 # SPDX-License-Identifier: Apache-2.0
-"""Protocols that the chip learned after its layout was finished (tools/taught.py), each against
+"""Protocols that the chip learned after its first layout (tools/taught.py), each against
 a device written from its standard (standards.py)."""
 
 import random

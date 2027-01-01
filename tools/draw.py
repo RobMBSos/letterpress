@@ -79,7 +79,7 @@ def draw(sets, file, label):
 
 def main():
     draw(SETS, "alphabets.svg", "The letters of five protocols as two wires over time")
-    draw(LEARNED, "learned.svg", "The letters of the six protocols learned after the layout was finished")
+    draw(LEARNED, "learned.svg", "The letters of the six protocols learned after the first layout")
 
 
 if __name__ == "__main__":
