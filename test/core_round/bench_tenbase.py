@@ -1332,6 +1332,48 @@ async def tenbase_unhit(dut, after):
 
 
 @cocotb.test()
+@cocotb.parametrize(width=[60, 100, 200])
+async def tenbase_inside(dut, width):
+    """Measured only: one link pulse of `width` ns somewhere inside of a frame of the chip. A partner sends one every 16 ms while it has nothing
+    to send, also when it hears something, so this happens without a collision. Link pulses are no carrier, but no clause of the sheet says
+    what the chip does with one that comes in while it sends. What has to hold: the wire is right, and the answer says what happened."""
+    point, rng, count = Points(dut), draw(f"inside {width}"), 160
+    station, rows, wrong = Station(dut, rng), [], []
+    await station.open(area=700)
+    for turn in range(count):
+        if turn % 30 == 0:
+            await station.say(model.wave(content(rng, 60, station.own), ps() + US, rng=rng))
+            await station.serve(ps() + 120 * US)
+        body = content(rng, rng.randrange(40, 61))
+        packet, since, answers = await station.prepare(body), ps(), len(station.replies)
+        station.td.trace = station.td.trace[-1:]
+        await station.fire(packet)
+        start = await begins(station, since)
+        place = 0.3 + (turn + rng.random()) * 56.5 / count
+        await station.say(model.pulse(start + place * US, width * NS))
+        while len(station.replies) == answers:
+            need(ps() < since + 40 * MS, "no completion")
+            await station.look()
+            await Timer(3, "us")
+        while station.td.trace[-1][1] or ps() - station.td.trace[-1][0] < US:
+            await Timer(1, "us")
+        parts, reply = [part for part in model.bursts([step for step in station.td.trace[1:] if step[0] >= since]) if len(part) > 2], station.replies[-1]
+        good = reply.word == reply.at + 1 + (reply.size + 1) // 2
+        what = "success" if good and len(parts) == 1 else "again" if good else "late" if reply.word == LATE and len(parts) == 1 else f"{reply.word} after {len(parts)} tries"
+        rows.append((round(place, 1), what))
+        if what not in ("success", "again", "late") or reads(parts[-1]) != bytes(body) + bytes(60 - len(body)):
+            wrong.append(rows[-1])
+        await Timer(20, "us")
+    dut._log.info(f"MEASURED one link pulse of {width} ns inside of a frame: " + ", ".join(
+        f"{sum(w == what for _, w in rows)} {what} ({min(p for p, w in rows if w == what)} to {max(p for p, w in rows if w == what)} us after the first edge)" for what in sorted({w for _, w in rows})))
+    with point(f"13 a link pulse of {width} ns inside of a frame is no collision", soft=True):
+        need(all(what == "success" for _, what in rows), f"{sum(what != 'success' for _, what in rows)} of {count} are not a plain success")
+    with point(f"13 a link pulse of {width} ns inside of a frame: the whole frame goes out in the end, and the answer is one of the sheet"):
+        need(not wrong, f"{len(wrong)} are wrong: {wrong[:4]}")
+    point.end()
+
+
+@cocotb.test()
 async def tenbase_sixteen(dut):
     """Point 13: a collision at every try. After 16 the host is told, and the next frame goes out."""
     point, rng = Points(dut), draw("sixteen")
