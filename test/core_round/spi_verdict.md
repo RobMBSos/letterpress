@@ -138,3 +138,9 @@ All 109 tests of the bench were tried with `broken=True`. All fail, and each for
 # Change of the bench after correction 1: what sigrok says after an unknown command
 
 A repeat of 399fa1c with another seed, by somebody else, held all 1719 checks, and 133 of 134 readings by sigrok. The one that differed is an error of the bench. In `spi_mem_random` a raw order sent `FF 95 06`. The decoder `spiflash` does not know FFh and takes the next byte for a command, inside of the same select, so it printed "Write enable" for the last byte. The chip and the model ignore it, as a memory has to. `spi_model.printed` follows the decoder now. The bytes behind an unknown command stay as random as before, because a chip that takes one of them for a command has to be found. `check_models_opus.py` lets sigrok itself read five such orders in two modes. No check of the chip changed.
+
+# The gates again, on the repaired layout
+
+The layout was repaired on 1 January 2027: 30 buffers more, the same logic ([why](../../docs/VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout)). The short part ran again on its netlist, `gate_level_netlist.v` with the SHA-1 `2f6a56cfd3bdf7e2e747f9b18ccd6eabf52b3afc`. All gate results above are from the netlist before the repair, `b3b2afbff64fa299c31cfbe2df8202fcaddeba01`.
+
+`spi_gates.*`, Icarus, seed `letterpress`, program f60050e: 5 of 5 tests, 16 of 16 checks, as before.

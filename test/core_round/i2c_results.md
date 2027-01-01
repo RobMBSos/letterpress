@@ -280,3 +280,9 @@ below are ns relative to the rising edge of the shared ACK.
 | 100 | 5817.132 | 14584.500 |
 | 400 | 1600.128 | 3800.304 |
 | 1000 | 750.060 | 1650.132 |
+
+## The gates again, on the repaired layout
+
+The layout was repaired on 1 January 2027: 30 buffers more, the same logic ([why](../../docs/VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout)). The short part ran again on its netlist, `gate_level_netlist.v` with the SHA-1 `2f6a56cfd3bdf7e2e747f9b18ccd6eabf52b3afc`. All gate results above are from the netlist before the repair, `b3b2afbff64fa299c31cfbe2df8202fcaddeba01`.
+
+`GATES=yes test/core_round/bench_i2c.sh`, Icarus, core-1 at 400 kHz: the smoke test passed, the other 13 are left out on the gates. sigrok matched 3 transfers and 37 annotations, as before.

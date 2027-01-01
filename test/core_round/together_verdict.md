@@ -92,6 +92,10 @@ kB/s on the wires, seed `letterpress`, with flow control. In brackets SPI agains
 
 `test/gate_level_netlist.v` with Icarus: 10 of 10, once with flow control and once without. 24 characters out and 40 in at 3 Mbaud, two selects at 15 MHz and 11 events of I2C at 400 kHz.
 
+**Again, on the repaired layout.** The layout was repaired on 1 January 2027: 30 buffers more, the same logic ([why](../../docs/VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout)). The short part ran again on its netlist, `gate_level_netlist.v` with the SHA-1 `2f6a56cfd3bdf7e2e747f9b18ccd6eabf52b3afc`. The run above and the one of the first verdict are from the netlist before the repair, `b3b2afbff64fa299c31cfbe2df8202fcaddeba01`.
+
+`bench_together.sh gates`, Icarus, seed `letterpress`: 10 of 10, once with flow control and once without, as before.
+
 ## Error of the bench, found after its first run on this UART
 
 With `letterpress` the first run had 168 of 189 in edges and 7 of 10 in the order at every moment. The new check for silence in the blocks of the plain UART took the block size of the streams, and these tests send blocks of 24 and 6 frames. So the pause between two blocks counted as silence in one. With this corrected the order holds 10 of 10. The edges gave 184 of 189, and the overrun above, which the wrong check had hidden, is two of these. All other parts of `letterpress` are from the first run.

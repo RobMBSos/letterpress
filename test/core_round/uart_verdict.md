@@ -239,3 +239,9 @@ All tests that judge the sender fail, because TXD is turned over, also the three
 ## On the gates
 
 `uart_gates.*`, Icarus, seed `letterpress`: 2 of 2 tests, 17 of 17 checks, in 9 minutes, with an order, a third one and a wake at the end of a block.
+
+# The gates again, on the repaired layout
+
+The layout was repaired on 1 January 2027: 30 buffers more, the same logic ([why](../../docs/VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout)). The short part ran again on its netlist, `gate_level_netlist.v` with the SHA-1 `2f6a56cfd3bdf7e2e747f9b18ccd6eabf52b3afc`. All gate results above are from the netlist before the repair, `b3b2afbff64fa299c31cfbe2df8202fcaddeba01`.
+
+`uart_gates.*`, Icarus, seed `letterpress`, program e6e4e1f: 2 of 2 tests, 17 of 17 checks, as before.

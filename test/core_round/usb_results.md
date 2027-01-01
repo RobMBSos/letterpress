@@ -142,3 +142,9 @@ docker run --rm -v "$PWD":/w -w /w letterpress-sigrok python3 \
 docker run --rm -v "$PWD":/w -w /w letterpress-sigrok python3 \
     test/core_round/read_usb.py build/usb-core-1-no-yes-no/pins.jsonl --smoke
 ```
+
+## The gates again, on the repaired layout
+
+The layout was repaired on 1 January 2027: 30 buffers more, the same logic ([why](../../docs/VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout)). The short part ran again on its netlist, `gate_level_netlist.v` with the SHA-1 `2f6a56cfd3bdf7e2e747f9b18ccd6eabf52b3afc`. All gate results above are from the netlist before the repair, `b3b2afbff64fa299c31cfbe2df8202fcaddeba01`.
+
+`GATES=yes test/core_round/bench_usb.sh`, Icarus, core-1: one descriptor read in each role passed, the other 16 tests are left out on the gates. sigrok matched ten chip packets, ten peer packets and the peer reset, as before.
