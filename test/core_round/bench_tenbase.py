@@ -1227,6 +1227,15 @@ def reads(part):
         return None
 
 
+def carries(part, body):
+    """True if this is a whole frame with these bytes, whatever its check sequence says."""
+    try:
+        bits = model.bits_in(model.halves(part)[0])
+    except AssertionError:
+        return False
+    return len(bits) == 64 + 8 * (len(body) + 4) and model.bytes_of(bits[64:])[:-4] == body
+
+
 AFTER = ["frame", "foreign", "broken", "piece", "gap", "pulse", "hit", "late", "tail"]
 
 
@@ -1296,11 +1305,15 @@ async def tenbase_unhit(dut, after):
         while station.td.trace[-1][1] or ps() - station.td.trace[-1][0] < US:
             await Timer(1, "us")
         parts = [part for part in model.bursts([step for step in station.td.trace[1:] if step[0] >= since]) if len(part) > 2]
+        before = None
         if pair:                                           # the parts of the first order end with its whole frame
-            whole = [k for k, part in enumerate(parts) if reads(part) == first + bytes(60 - len(first))]
-            parts = parts[whole[0] + 1:] if whole else []
+            whole = [k for k, part in enumerate(parts) if carries(part, first + bytes(60 - len(first)))]
+            before, parts = (parts[whole[0]], parts[whole[0] + 1:]) if whole else (None, [])
         reply, signs = station.replies[-1], [(a, b) for trace in other for _, a, b in model.activity(trace)]
         try:
+            need(before or not pair, "the frame before did not go out")
+            if before:
+                model.read_frame(before)
             need(parts, "the frame did not go out")
             shared = [(a, b) for a, b in signs if a < parts[0][-1][0] and b > parts[0][0][0]]
             if shared and after == "pulse":
