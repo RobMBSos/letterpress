@@ -1,8 +1,8 @@
 # 10BASE-T station
 
-60 MHz, four threads and 455 words with loader. Use an external
-differential receiver and driver. P8/P9 are RD+/RD- in and TD+/TD- out.
-Equal inputs indicate silence. P10 output is carrier sense.
+60 MHz, four threads, 501 words with loader. P8/P9 are RD+/RD- in and
+TD+/TD- out via a differential receiver and driver. Equal inputs mean
+silence. P10 output is carrier sense.
 
 ```python
 from core import tenbase as eth
@@ -43,20 +43,20 @@ own, broadcast and the optional group, 0 for all. DATA[195..197] and
 
 ## Sending
 
-Write eth.packet(frame) at B >= A. This is a count of 14..1514 octets
-then the MAC header through payload. Fit the entire packet below 1024.
-The chip adds zero padding to 60, preamble, SFD and FCS.
-Use `await chip.write(DATA, B, eth.packet(frame))` then `await chip.send(0, B)`.
-Keep it until `reply = await chip.receive(0, tries=200000)`.
-Success gives B+1+ceil(count/2), no link 0, bad address, extent or length
-65533, late hit 65534, 16 collisions 65535. Drain replies promptly.
-A full reply mailbox can stall completions and idle pulses.
+At B >= A fit the count (14..1514 octets) then MAC header and payload
+below 1024. The chip adds padding to 60, preamble, SFD and FCS.
+`await chip.write(DATA, B, eth.packet(frame))` then `await chip.send(0, B)`.
+Hold until `reply = await chip.receive(0, tries=200000)`. Success gives
+B+1+ceil(count/2), no link 0, bad packet or address 65533, late hit 65534,
+16 collisions 65535. A full reply mailbox stalls replies and idle pulses.
+Deferral through two link pulses ends the order with 65532. The buffer
+is yours again. No frame bits went out on that attempt. Earlier attempts
+may have collided. A queued order proceeds. Resubmit when clear.
 
-In half duplex DATA[60] counts collisions and DATA[63] holds the last
-backoff in 51.2 us slots. The mask grows to 1023. A hit allows queued bits
-then 32 jam bits, backoff and retry. A hit first detected after idle gives
-65534 without jam or retry. This cutoff is independent of the 512-bit slot
-boundary. Resubmit only if duplicate delivery is safe.
+In half duplex DATA[60] counts collisions and DATA[63] holds backoff in
+51.2 us slots (mask up to 1023). A hit allows queued bits, then 32 jam
+bits and retry. Detection after idle gives 65534 without jam or retry,
+independent of slot boundaries. Retry only if duplicates are safe.
 
 ## Receiving
 
@@ -81,20 +81,20 @@ and write the new A to DATA[187] last. Frames may drop during the change.
 
 ## RTL limits
 
-TX uses three clocks per half bit. Idle starts with 300 ns positive.
-Link pulses are 100 ns wide every 16.386 ms. Carrier asserts and clears
-within 1 us. The 9.6 us turnaround from own TX to RX passed.
-With CORE_SEED=core-1 the queued TX gap was 25.34 us. Six group frames
-arrived at each gap tested down to 300 ns, including the idle pulse.
-
-Point 13 remains partial. Correction 2 checks carrier between FCS halves.
-At 900 ns to 7.5 us left the tests saw jam and retry. At 1 to 800 ns left
-they saw 65534. No silent success in 66 tests. Longest stop delay 6.85 us.
+Three clocks per half bit, 300 ns positive at idle, 100 ns link pulses
+every 16.386 ms. TX gap 25.60 us, TX to RX 9.6 us, RX gaps down to 300 ns.
+Point 13 partial. Of 66 hits, 900 ns to 7.5 us left gave jam and retry,
+1 to 800 ns gave 65534. No silent success. Longest stop delay 6.85 us.
+Point 6 partial. All 256 frames cut halfway through the final FCS bit
+were delivered. The first half fixed the bit. All bytes and FCS matched.
+With both wires equal around each edge, 128/128 passed at 0, 8 and 12 ns
+of skew and 127/128 at 16.668 ns, with either equal level, nominal rate.
 
 Point 5 remains partial. With three samples per half bit a displaced edge
 can leave four equal inner samples, indistinguishable from idle. Before
 correction 2 the crossed bench lost none of 6000 at ±11 ns. At ±12 ns it lost
 1/2, 0/1 and 1/2 per 1000 at −100/+100 ppm for the three seeds. At
 ±13.5 ns it lost 20 to 32 per 1000 at −100 ppm and 69 to 75 at +100.
-After correction 2, own_tenbase.jitter_sweep with CORE_SEED=core-1 and
-JITTER=11 verified all 1000 frames at each of PPM=-100 and PPM=100.
+Correction 3 checks both halves of a read and never waits on an empty
+queue. After lock, SYNC has 8.27 us and RX renews a 6.4 us watchdog.
+With CORE_SEED=core-1, JITTER=11 passed 1000 frames each at ±100 ppm.

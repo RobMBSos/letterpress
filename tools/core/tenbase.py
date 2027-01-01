@@ -100,6 +100,7 @@ jam_ready:
         st r1 r0 3
         and r1 r2
         st r1 r0 4
+        time r3
         br zero retry
         ldi r0 192
         ldi r2 255
@@ -107,6 +108,7 @@ slot:   wait timer
         timer add r0
         dbnz r2 step
         say 2 3
+        time r3
         ldi r2 255
 step:   dbnz r1 slot
 retry:  ldi r0 192
@@ -126,15 +128,46 @@ failed: out r0
 
 def transmit(sense=True):
     """Mailbox word is the RAM address of a packet. Keep sending link pulses while idle."""
-    carrier = "br flag2 poll" if sense else ""
-    recheck = "br flag2 defer" if sense else ""
+    recheck = "br flag2 blocked" if sense else ""
     save = """
         ldi r0 59
         st r1 r0
-        ldi r3 0
-        st r3 r0 1
-        st r3 r0 2
-        st r3 r0 4
+        ldi r2 0
+        st r2 r0 1
+        st r2 r0 2
+        st r2 r0 4
+        ldi r0 123
+        st r2 r0
+""" if sense else ""
+    # Keep sending link pulses through deferral. At most two pulse
+    # deadlines per order, even if the carrier keeps interrupting the gap.
+    blocked = """
+blocked:
+        time r0
+        sub r0 r3
+        shr r0 12
+        addi r0 -15
+        br nonzero defer
+        say 2 3
+        wait voice
+        time r3
+        ldi r0 123
+        ld r0 r0
+        mov r0 r0
+        br nonzero timeout
+        ldi r0 123
+        st r0 r0
+        jmp defer
+timeout:
+        ldi r0 3
+        not r0
+        jmp failed
+""" if sense else ""
+    check_link = """
+        ldi r0 192
+        ld r0 r0
+        mov r0 r0
+        br zero failed
 """ if sense else ""
     collision = "br flag2 jam" if sense else ""
     # Wait for the last queued data command before committing to FCS.
@@ -202,7 +235,6 @@ request:
         ld r0 r0
         mov r0 r0
         br zero refuse
-        {carrier}
         in r1
         {save}
         jmp load_frame
@@ -211,6 +243,7 @@ invalid:
         not r0
         out r0
         jmp restart
+        {blocked}
 load_frame:
         ; Check every attempt before enabling the transmitter.
         mov r0 r1
@@ -236,21 +269,21 @@ load_frame:
         addi r0 1
         shr r0 1
         add r0 r1
-        ldi r3 0
-        ldih r3 4
-        cmp r3 r0
-        br negative invalid
-        ldi r3 60
-        sub r3 r2
-        br negative enough
-        jmp defer
-enough: ldi r3 0
+        addi r0 -1
+        shr r0 10
+        br nonzero invalid
 defer:  {recheck}
         ldi r0 38
         timer set r0
         wait timer
         {recheck}
-        crc 32
+        {check_link}
+        ldi r3 60
+        sub r3 r2
+        br negative enough
+        jmp ready
+enough: ldi r3 0
+ready:  crc 32
         ldi r0 0x55
         ldih r0 0x55
         putl r0
@@ -309,11 +342,19 @@ hunt:   abort
         ldi r3 187
         ldi r0 0
         st r0 r3 1
+        timer set r0
         hunt 3 1
         sync 1 1
+        ; While HUNT listens, the queued SYNC keeps READ here. No
+        ; buffer is held. After lock allow a full preamble for SYNC,
+        ; then renew a shorter watch while bytes arrive.
         read 16 crc
+        ldi r0 31
+        timer set r0 watch
         getl r0 pop
         br bad hunt
+        ldi r0 24
+        timer set r0 watch
         ; Mark busy before sampling the split. Zero never permits a store.
         st r3 r3 1
         ld r0 r3
@@ -348,6 +389,8 @@ room:   st r0 r3 20
         xor r3 r0
         or r2 r3
         ldi r3 187
+        ldi r0 24
+        timer set r0 watch
         read 32 crc
         geth r0 pop
         br bad hunt
@@ -397,17 +440,24 @@ body:
     # Two queued 32-bit reads give the thread time to copy the header.
     # Stay ahead of the matcher, then return to 16 bits for the tail.
     for width in (32, 16, 16):
+        # A bad letter can replace the result between the two halves.
+        # It also cancels the queued read. Check both snapshots.
         source += f"""
+        ldi r0 24
+        timer set r0 watch
         getl r0
         br bad reject
         call store
         geth r0 pop
+        br bad reject
         call store
         read {width} crc
 """
     return source + """
         ldi r2 18
-more:   geth r0 pop
+more:   ldi r0 24
+        timer set r0 watch
+        geth r0 pop
         br bad end
         call store
         addi r2 2
@@ -419,11 +469,16 @@ more:   geth r0 pop
         ; keep its result. Restarting here can hear the fall to silence
         ; as an extra zero and overwrite the end of a good frame.
         br busy ahead
-        jmp more
+        ; With no active read only STAT bit 13 guarantees a result.
+        stat r0
+        shl r0 2
+        br negative more
+        jmp reject
 ahead:  read 16 crc
         jmp more
 reject: jmp hunt
-end:    br crcbad reject
+end:    bl 7 reject
+        br crcbad reject
         stat r3
         shl r3 4
         shr r3 10
@@ -491,6 +546,8 @@ stop:   mov r1 r1
 
 def monitor(carrier=10):
     """Mark sustained activity for carrier sense. Qualify pulses on either polarity."""
+    # Both HUNTs are live level detectors. Keep carrier high through
+    # continuous activity until three idle samples. Only we clear flag 2.
     return f"""
         pin {carrier} low
         ldi r1 128
@@ -526,17 +583,16 @@ active: signal 2
 
 def link():
     """A coarse tick is 1024 timer ticks plus polling latency, about 275 us."""
+    # Check time before flags even under a flood of pulses. Each WAIT
+    # consumes a flag already seen set, with this thread its only reader.
     return """
         ldi r3 192
         ldi r1 220
         time r0
-poll:   br flag0 frame
-        br flag1 pulse
-        br flag3 reverse
-        time r2
+poll:   time r2
         sub r2 r0
         shr r2 10
-        br zero poll
+        br zero events
         time r0
         ld r2 r3 14
         addi r2 -9
@@ -545,12 +601,15 @@ poll:   br flag0 frame
         st r2 r3 14
 age:    ldi r2 220
         cmp r1 r2
-        br zero poll
+        br zero events
         addi r1 1
         cmp r1 r2
-        br nonzero poll
+        br nonzero events
         ldi r2 0
         st r2 r3
+events: br flag0 frame
+        br flag1 pulse
+        br flag3 reverse
         jmp poll
 frame:  wait flag 0
         jmp up
