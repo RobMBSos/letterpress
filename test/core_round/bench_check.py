@@ -20,7 +20,7 @@ MISTAKES = {                    # broken=True of uart turns TXD over. Tests that
     # and the flash of the model hears another command and answers nothing, or zeros
     "spi_ctl_flash/.*": r"from number 0 on came \[0, 0(, 0)?\], asked \[(239|2),",
     # broken=True of tenbase spoils the check sequence of what is sent. All that is only heard stays right
-    "tenbase_(sent|gap|pulses/case=frames|link/case=refused|bursts|turn|many|duplex|defer|collision|hits|shared|busy|guard|full/area=(264|0)|nonsense/.*area=(264|900)|changed|move|sixteen|gates|gates_ring)(/.*)?": "wrong check sequence",
+    "tenbase_(sent|gap|pulses/case=frames|link/case=refused|bursts|turn|many|duplex|defer|collision|preamble|unhit|inside|hits|shared|busy|guard|full/area=(264|0)|nonsense/.*area=(264|900)|changed|move|sixteen|gates|gates_ring)(/.*)?": "wrong check sequence",
 }
 UNHURT = {                      # points that the mistake must not touch, by the end of their name
     "uart": ", heard",

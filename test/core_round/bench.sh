@@ -16,6 +16,7 @@ settings="SIM=verilator EXTRA_ARGS='--no-public-flat-rw --public-depth 1 -CFLAGS
 if [ "$GATES" = yes ]; then
   [ -s test/gate_level_netlist.v ] || { echo "test/gate_level_netlist.v is not there"; exit 1; }
   root=${root}_gates sim=${sim}_gates settings="SIM=icarus GATES=yes" LIMIT=${LIMIT:-14400}
+  netlist=$(shasum test/gate_level_netlist.v | cut -d' ' -f1)
 fi
 [ "$WRONG" = yes ] && root=${root}_wrong
 root=$root/${SEED:-letterpress} && root=${root// /_}
@@ -25,6 +26,7 @@ wake=$(($(echo "${SEED:-letterpress}" | cksum | cut -d' ' -f1) % 1000000 + 1))  
 tools/box.sh "cd test && export SEED='${SEED:-letterpress}' WRONG=$WRONG LONG=$LONG WAKE=$wake PYTHONPATH=/w/test/core_round; timeout ${LIMIT:-6000} env $settings \
   make COCOTB_TEST_MODULES=bench_$bench COCOTB_RESULTS_FILE=/w/$root/results.xml ${filter:+COCOTB_TEST_FILTER='$filter'} TAPES=$TAPES SIM_BUILD=/w/$sim 2>&1" > "$root/run.log" 2>&1
 {
+  [ "$GATES" = yes ] && echo "netlist sha1 $netlist"
   grep -E "^%Error|Error:|clash" "$root/run.log" | grep -v POINT | cut -c1-220
   python3 test/core_round/bench_check.py "$root/results.xml" "$root/run.log" "$WRONG" || bad=1
   if [ "$TAPES" = yes ]; then              # a folder of test/tapes is named after its samples a second
@@ -33,5 +35,9 @@ tools/box.sh "cd test && export SEED='${SEED:-letterpress}' WRONG=$WRONG LONG=$L
     done
     grep -v "^ok" "$root/sigrok.log"
   fi
+  exit ${bad:-0}
 } 2>&1 | tee "$root/verdict.txt"
+[ "${PIPESTATUS[0]}" = 0 ] || exit 1                     # what bench_check.py and sigrok say
+# the judges that refuse what has the mistake are an AssertionError, and only that one may be there
+[ "$WRONG" = yes ] && { ! grep -v "AssertionError" "$root/verdict.txt" | grep -qE "NOT|WRONG|Error"; exit; }
 [ -z "$(grep -E "NOT|WRONG|Error" "$root/verdict.txt")" ]

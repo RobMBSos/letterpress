@@ -143,6 +143,8 @@ def transmit(sense=True):
     # deadlines per order, even if the carrier keeps interrupting the gap.
     blocked = """
 blocked:
+        ; Only TX clears the carrier latch, before starting a fresh gap.
+        wait flag 2
         time r0
         sub r0 r3
         shr r0 12
@@ -276,20 +278,21 @@ defer:  {recheck}
         ldi r0 38
         timer set r0
         wait timer
-        {recheck}
         {check_link}
+        crc 32
+        ldi r0 0x55
+        ldih r0 0x55
+        putl r0
+        puth r0
+        ; Keep the deferral deadline in r3 until the last possible check.
+        {recheck}
+        spell 32
         ldi r3 60
         sub r3 r2
         br negative enough
         jmp ready
 enough: ldi r3 0
-ready:  crc 32
-        ldi r0 0x55
-        ldih r0 0x55
-        putl r0
-        puth r0
-        spell 32
-        putl r0
+ready:  putl r0
         ldih r0 0xd5
         puth r0
         spell 32
@@ -546,8 +549,8 @@ stop:   mov r1 r1
 
 def monitor(carrier=10):
     """Mark sustained activity for carrier sense. Qualify pulses on either polarity."""
-    # Both HUNTs are live level detectors. Keep carrier high through
-    # continuous activity until three idle samples. Only we clear flag 2.
+    # P10 follows the wire. Latch even a short hit while TX is queued,
+    # and keep setting the flag if TX clears it during sustained carrier.
     return f"""
         pin {carrier} low
         ldi r1 128
@@ -574,8 +577,8 @@ negative:
 active: signal 2
         pin {carrier} high
         hunt 192 0
-        wait voice
-        wait flag 2
+hold:   signal 2
+        br busy hold
         pin {carrier} low
         jmp next_mark
 """
