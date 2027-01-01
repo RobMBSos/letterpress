@@ -38,6 +38,8 @@ tools/box.sh "cd test && export SEED='${SEED:-letterpress}' WRONG=$WRONG LONG=$L
   exit ${bad:-0}
 } 2>&1 | tee "$root/verdict.txt"
 [ "${PIPESTATUS[0]}" = 0 ] || exit 1                     # what bench_check.py and sigrok say
+# A MEASURED line only tells a number, and may say that something does NOT keep up: it is no failure. What it measures is judged by points
+said=$(grep -v "^MEASURED " "$root/verdict.txt")
 # the judges that refuse what has the mistake are an AssertionError, and only that one may be there
-[ "$WRONG" = yes ] && { ! grep -v "AssertionError" "$root/verdict.txt" | grep -qE "NOT|WRONG|Error"; exit; }
-[ -z "$(grep -E "NOT|WRONG|Error" "$root/verdict.txt")" ]
+[ "$WRONG" = yes ] && said=$(grep -v "AssertionError" <<< "$said")
+! grep -qE "NOT|WRONG|Error" <<< "$said"
