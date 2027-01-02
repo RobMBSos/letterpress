@@ -58,7 +58,7 @@ UART, SPI and I2C fit in one load. **Up to 1 Mbaud all three run at the same tim
 
 ## The layout
 
-We built this layout here, with the versions that the Tiny Tapeout action uses. The workflow `gds` builds it again from every push. The numbers come from [the metrics of our run](metrics.csv).
+We built this layout here, and then [GitHub built the same one](https://github.com/RobMBSos/letterpress/actions/runs/53204861603): the same netlist, the same wiring and the same shapes, only the dates in the files differ. So anybody can build it again. The numbers come from [the metrics of our run](metrics.csv).
 
 ![The layout: four voices on the left and in the middle, threads and host port on the right, two memories at the right edge](area.png)
 
@@ -76,8 +76,6 @@ We built this layout here, with the versions that the Tiny Tapeout action uses. 
 **It is the second one.** In the first, 13 outputs of the memories had more load than their library allows, up to 115.82 fF where 64 is the limit, so the timing tool had to guess there. After the 18 protocols we repaired it once, with 30 buffers and the same logic. Now no pin is over the limit, and the worst pin of a memory has 40.93 fF.
 
 The slew warnings stay. All of them break a limit of our own, 0.8 ns. The cells allow 2.5, and the slowest edge has 1.87. [More](VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout).
-
-<!-- SLEW: filled for the repaired layout, from docs/metrics.csv. No run on GitHub has built it yet. When one has, link it here and compare the numbers. -->
 
 The host port has five pins of its own. It loads all 512 words of program in 0.82 ms.
 

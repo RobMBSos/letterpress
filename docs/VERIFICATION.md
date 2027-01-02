@@ -307,7 +307,7 @@ The tests of the second six draw new values in every round, and some cases come 
 
 For the first six we also compared every state of all output pins between RTL and gates of the repaired layout, 12,693 states in one run with one seed. They are the same, and the gates are later by 0 to 100 ps, the delay that every flip-flop has there.
 
-GitHub has two workflows for this. `test.yaml` runs both lists and the wrong programs in Verilator with every push. `gates.yaml` starts when a run of `gds` has made a netlist, looks for the buffers of the repair, and runs the shorter tests on it, also those of the five complete programs. It is not a part of `gds.yaml`, because Tiny Tapeout takes no project whose gds action fails. So a failure on the gates is red in the list of runs, under `gates`, and does not change the result of `gds`. **Both ran on GitHub for commit `4c8dfa6`, and all their jobs passed** (`test` run 52620424832, `gates` run 52659659166). That was before the repair of the layout, and `gates.yaml` had the twelve only. Before that, their commands ran in a container with the same Ubuntu, on our machine: both lists, and one test on the gates with a netlist that GitHub made.
+GitHub has two workflows for this. `test.yaml` runs both lists and the wrong programs in Verilator with every push. `gates.yaml` starts when a run of `gds` has made a netlist, looks for the buffers of the repair, and runs the shorter tests on it, also those of the five complete programs. It is not a part of `gds.yaml`, because Tiny Tapeout takes no project whose gds action fails. So a failure on the gates is red in the list of runs, under `gates`, and does not change the result of `gds`. **Both ran on GitHub for commit `4c8dfa6`, and all their jobs passed** (`test` run 52620424832, `gates` run 52659659166). That was before the repair of the layout, and `gates.yaml` had the twelve only. For the repaired layout, commit `f36271f`, all jobs passed too (`test` run 53204861607, `gates` run 53234111845). Before that, their commands ran in a container with the same Ubuntu, on our machine: both lists, and one test on the gates with a netlist that GitHub made.
 
 HDMI-CEC, NEC and DALI on the gates do not start by themselves. They are the slowest: 87, 142 and 123 minutes on our machine, with up to five other runs beside them. By hand, with the number of a `gds` run, or here with a copy of its netlist in `test/gate_level_netlist.v`:
 
@@ -348,10 +348,10 @@ The first layout ([run 52940983451](https://github.com/RobMBSos/letterpress/acti
 - **The repair.** A step after the global routing ([sram_buffers.tcl](../sram_buffers.tcl)) puts in 30 buffers: 20 at outputs of the memories, 2 at inputs, and 8 before registers that had little hold slack. The places were chosen from the results of the first layout. Before, the timing tool had to extrapolate at the memories, outside the tables of their library. Now all loads are inside.
 - **What stays: slow edges.** All 2,262 in the slow corner break the limit of 0.8 ns that we set ourselves. The cells allow 2.5 ns. The median is 0.91 ns and the worst 1.87 ns. That is no better than before. No path misses its time.
 - **The logic is the same.** A script took the 30 buffers, the filler and the antenna cells out of both netlists, and the rest was identical, cell by cell and wire by wire. That is a comparison of the structure and no formal proof. The tests ran again on the new gates, see below.
-- **Where it was built.** Here, with the versions of the Tiny Tapeout action: LibreLane 3.1.0 and its process kit. The numbers are in [metrics.csv](metrics.csv). All ten checks of the official precheck pass. The workflow `gds` builds the layout again from every push. No run on GitHub has done it with the repair yet.
+- **Where it was built.** Here, with the versions of the Tiny Tapeout action: LibreLane 3.1.0 and its process kit. The numbers are in [metrics.csv](metrics.csv). All ten checks of the official precheck pass. Then GitHub built the same layout from commit `f36271f` ([run 53204861603](https://github.com/RobMBSos/letterpress/actions/runs/53204861603)). The netlist is the same file, the wiring differs in the line with the date, and the shapes in the GDS differ in nothing but the dates of its records. So anybody can build it again. The workflow `gds` does it with every push.
 - **If a name does not fit** after a change of the Verilog, the step leaves the layout as it is, with a warning only. So `gates.yaml` looks for the 30 buffers in the netlist of every `gds` run and is red if they are missing.
 
-**The gates.** All gate tests ran again on 1 January 2027, on the netlist of the repaired layout, here and not on GitHub. Its file has the sha1 `2f6a56cfd3bdf7e2e747f9b18ccd6eabf52b3afc`. None failed:
+**The gates.** All gate tests ran again on 1 January 2027, on the netlist of the repaired layout. Its file has the sha1 `2f6a56cfd3bdf7e2e747f9b18ccd6eabf52b3afc`. None failed. These are the results here:
 
 | Test on the gates | Result on the repaired layout |
 |---|---|
@@ -363,6 +363,8 @@ The first layout ([run 52940983451](https://github.com/RobMBSos/letterpress/acti
 | I2C and USB low speed, the short part | 1 of 1 and 2 of 2 tests |
 | 10BASE-T, the short part | 2 of 2 tests, 7 of 7 checks |
 | Drawn codes on bad wires, a sample of 23 | The same records as on the Verilog. 20 wires have good frames, and 60 of 60 were heard. The other three have none, only spikes, noise or cut frames, and nothing there was reported as good |
+
+GitHub ran most of them again on the netlist that it built, and all passed. Run [53204861603](https://github.com/RobMBSos/letterpress/actions/runs/53204861603) has the 32 chip tests. Run [53234111845](https://github.com/RobMBSos/letterpress/actions/runs/53234111845) has nine of the twelve protocols, the short parts of the five main protocols and of the three at once, and the look for the 30 buffers. Only here ran HDMI-CEC, NEC and DALI, the comparison of the pins, the ten drawn protocols, and the sample on bad wires.
 
 Results on gates that are older than this day are from netlists before the repair, and they stay where they were written. The netlist of the first layout has the sha1 `b3b2afbff64fa299c31cfbe2df8202fcaddeba01`. The sealed round and the test with unknown wires have no part for the gates, so they did not run on either.
 
@@ -381,7 +383,7 @@ Results on gates that are older than this day are from netlists before the repai
 
 These tests found faults that the small tests could not see. Two in the flow control of the UART came out only when three protocols shared the port of the host. The judges had errors too. All are named in the files of the benches.
 
-GitHub runs them with one seed in `core.yaml`.
+GitHub runs them with one seed in `core.yaml`. In its [first run](https://github.com/RobMBSos/letterpress/actions/runs/53204861489) 10 of 11 jobs were green. The job of the three at once was red although all its tests passed: our script took a line that only tells a measured speed, "NOT all keep up", for a failure. The script is repaired.
 
 ## What is not covered
 

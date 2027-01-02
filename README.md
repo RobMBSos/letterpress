@@ -69,7 +69,7 @@ This is the layout after its repair, see below. Cells and memories fill 75 % of 
 
 A gate counts for the block whose registers it feeds. [tools/area.py](tools/area.py) makes the picture and the table.
 
-**The layout was repaired once, after the 18 protocols.** In the first one 13 outputs of the memories had more load than their library allows, the worst 115.82 fF where 64 is the limit. Now there are 30 buffers more, 22 at pins of the memories and 8 before registers. The logic is the same. No pin is over the limit any more, and the worst pin of a memory has 40.93 fF. We built this layout here, with the versions that the Tiny Tapeout action uses. The workflow `gds` builds it again from every push. [What was checked, and which warnings stay](docs/VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout).
+**The layout was repaired once, after the 18 protocols.** In the first one 13 outputs of the memories had more load than their library allows, the worst 115.82 fF where 64 is the limit. Now there are 30 buffers more, 22 at pins of the memories and 8 before registers. The logic is the same. No pin is over the limit any more, and the worst pin of a memory has 40.93 fF. We built this layout here, and then [GitHub built the same one](https://github.com/RobMBSos/letterpress/actions/runs/53204861603): the same netlist, the same wiring and the same shapes, only the dates in the files differ. So anybody can build it again. The workflow `gds` does it with every push. [What was checked, and which warnings stay](docs/VERIFICATION.md#slow-edges-and-heavy-loads-in-the-layout).
 
 The programmer's manual is [docs/ISA.md](docs/ISA.md).
 
