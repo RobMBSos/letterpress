@@ -59,13 +59,13 @@ jobs:
               exit ${bad:-0}
           - name: 10BASE-T, collisions
             run: |
-              for name in preamble unhit inside 'hits/size=long/region=whole' 'hits/size=short/region=whole' storm stop 'thousand/.*shake=10'; do
+              for name in preamble unhit inside 'hits/size=long/region=whole' 'hits/size=short/region=whole' storm stop; do
                 test/core_round/bench.sh tenbase "tenbase_$name.*" || bad=1
               done
               exit ${bad:-0}
           - name: 10BASE-T, moved edges
             run: |
-              for name in alive false lost; do
+              for name in alive false lost 'thousand/.*shake=10'; do
                 test/core_round/bench.sh tenbase "tenbase_$name.*" || bad=1
               done
               exit ${bad:-0}
